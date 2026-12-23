@@ -20,6 +20,7 @@
 #include <mach/vm_param.h>
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
+#include <vm/memory_types.h>
 #include <sys/board/input.h>
 #include <sys/systm.h>
 
