@@ -54,12 +54,22 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define ITEM_GLINK_THEIR_QUEUE  480
 
 #define BATTMGR_OWNER           32778
+#define PMIC_GLINK_OWNER_USBC   32779   /* 0x800b: UCSI / USBC on SoCCP */
 #define BATTMGR_REQUEST         1
 #define BATTMGR_NOTICE          2
+#define BATTMGR_GET_PRESENT_OP  0x00    /* 16B req -> 16B resp */
+#define BATTMGR_GET_STATUS_OP   0x01    /* 16B req -> 40B resp (SOC/I/V/T) */
+#define BATTMGR_GET_INFO_OP     0x09    /* 16B req -> 736B resp (full_cap at +20) */
 #define BATTMGR_BATTERY_GET     0x30
 #define BATTMGR_USB_GET         0x32
 #define BATTMGR_USB_SET         0x33
 #define BATTMGR_WLS_GET         0x34
+#define BATTMGR_INIT_OP         0x47    /* 12B req */
+
+#define USBC_UCSI_READ_OP       0x11    /* 64B req -> 64B resp */
+#define USBC_UCSI_WRITE_OP      0x12    /* 64B req -> 16B resp */
+#define USBC_STATUS_READ_OP     0x14    /* 48B req -> 48B resp */
+#define USBC_STATUS_WRITE_OP    0x15    /* 20B req -> 16B resp */
 
 #define BATT_STATUS             0
 #define BATT_HEALTH             1
@@ -360,7 +370,8 @@ static struct {
 
 static struct {
 	volatile uint32_t answers, notices;
-	uint32_t opcode, property, value, result, length;
+	uint32_t owner, opcode, property, value, result, length;
+	uint8_t rx_buf[1056];
 } battmgr;
 
 static bool
@@ -442,24 +453,26 @@ glink_offer(uint32_t size)
 static void
 battmgr_input(const uint8_t *data, uint32_t length)
 {
-	struct battmgr_message m;
+	uint32_t hdr[6] = { 0 };
+	uint32_t copy_len = length < sizeof(battmgr.rx_buf) ? length : sizeof(battmgr.rx_buf);
 
-	bzero(&m, sizeof(m));
-	memcpy(&m, data, length < sizeof(m) ? length : sizeof(m));
-	if (m.owner != BATTMGR_OWNER || length < 12) {
+	if (length < 12) {
 		return;
 	}
-	if (m.type == BATTMGR_NOTICE) {
-		if (battmgr.notices++ < 8) {
-			say("soccp: battmgr notice opcode %#x (%#x %#x %#x)\n",
-			    m.opcode, m.words[0], m.words[1], m.words[2]);
+	memcpy(hdr, data, length < sizeof(hdr) ? length : sizeof(hdr));
+	if (hdr[1] == BATTMGR_NOTICE) {
+		if (battmgr.notices++ < 16) {
+			say("soccp: notice owner %#x opcode %#x (%#x %#x %#x)\n",
+			    hdr[0], hdr[2], hdr[3], hdr[4], hdr[5]);
 		}
 		return;
 	}
-	battmgr.opcode = m.opcode;
-	battmgr.property = m.words[0];
-	battmgr.value = m.words[1];
-	battmgr.result = m.words[2];
+	memcpy(battmgr.rx_buf, data, copy_len);
+	battmgr.owner = hdr[0];
+	battmgr.opcode = hdr[2];
+	battmgr.property = hdr[3];
+	battmgr.value = hdr[4];
+	battmgr.result = hdr[5];
 	battmgr.length = length;
 	os_atomic_inc(&battmgr.answers, release);
 }
@@ -666,6 +679,39 @@ glink_send_pmic(const void *data, uint32_t length)
 }
 
 static bool
+soccp_glink_rpc(uint32_t owner, uint32_t opcode, const void *tx, uint32_t tx_len,
+    void *rx, uint32_t rx_cap, uint32_t *rx_len_out)
+{
+	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+
+	if (!glink_send_pmic(tx, tx_len)) {
+		return false;
+	}
+	for (unsigned ms = 0; ms < 1000; ms++) {
+		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+			if (battmgr.owner != owner || battmgr.opcode != opcode) {
+				before = battmgr.answers;
+				continue;
+			}
+			uint32_t n = battmgr.length;
+			if (rx != NULL && rx_cap > 0) {
+				uint32_t c = n < rx_cap ? n : rx_cap;
+				if (c > sizeof(battmgr.rx_buf)) {
+					c = sizeof(battmgr.rx_buf);
+				}
+				memcpy(rx, battmgr.rx_buf, c);
+			}
+			if (rx_len_out != NULL) {
+				*rx_len_out = n;
+			}
+			return true;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	return false;
+}
+
+static bool
 battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 {
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, 0 } };
@@ -681,8 +727,8 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 	}
 	for (unsigned ms = 0; ms < 1000; ms++) {
 		if (os_atomic_load(&battmgr.answers, acquire) != before) {
-			if (battmgr.opcode != opcode || battmgr.property != property ||
-			    battmgr.length < sizeof(struct battmgr_message)) {
+			if (battmgr.owner != BATTMGR_OWNER || battmgr.opcode != opcode ||
+			    battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
 				before = battmgr.answers;
 				continue;
 			}
@@ -712,8 +758,8 @@ battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
 	}
 	for (unsigned ms = 0; ms < 1000; ms++) {
 		if (os_atomic_load(&battmgr.answers, acquire) != before) {
-			if (battmgr.opcode != opcode || battmgr.property != property ||
-			    battmgr.length < sizeof(struct battmgr_message)) {
+			if (battmgr.owner != BATTMGR_OWNER || battmgr.opcode != opcode ||
+			    battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
 				before = battmgr.answers;
 				continue;
 			}
@@ -815,6 +861,41 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 	}
 
 	if (soccp_mode >= 2) {
+		uint32_t req16[4] = { BATTMGR_OWNER, BATTMGR_REQUEST, 0, 0 };
+		uint32_t usbc_req[16] = { 0 };
+		uint32_t resp[24] = { 0 };
+		uint32_t rlen = 0;
+
+		req16[2] = BATTMGR_GET_PRESENT_OP;
+		if (soccp_glink_rpc(BATTMGR_OWNER, BATTMGR_GET_PRESENT_OP, req16, 16, resp, sizeof(resp), &rlen)) {
+			say("soccp: op 0x0 len %u: %#x\n", rlen, resp[3]);
+		}
+		req16[2] = BATTMGR_INIT_OP;
+		if (soccp_glink_rpc(BATTMGR_OWNER, BATTMGR_INIT_OP, req16, 12, resp, sizeof(resp), &rlen)) {
+			say("soccp: op 0x47 len %u: %#x\n", rlen, resp[3]);
+		}
+		req16[2] = BATTMGR_GET_INFO_OP;
+		if (soccp_glink_rpc(BATTMGR_OWNER, BATTMGR_GET_INFO_OP, req16, 16, resp, sizeof(resp), &rlen)) {
+			say("soccp: op 0x9 len %u: %u %u %u %u %u %u\n",
+			    rlen, resp[3], resp[4], resp[5], resp[6], resp[7], resp[8]);
+		}
+		req16[2] = BATTMGR_GET_STATUS_OP;
+		if (soccp_glink_rpc(BATTMGR_OWNER, BATTMGR_GET_STATUS_OP, req16, 16, resp, sizeof(resp), &rlen)) {
+			say("soccp: op 0x1 len %u: %u %u %d %u %u %u %u\n",
+			    rlen, resp[3], resp[4], (int32_t)resp[5], resp[6], resp[7], resp[8], resp[9]);
+		}
+		usbc_req[0] = PMIC_GLINK_OWNER_USBC;
+		usbc_req[1] = BATTMGR_REQUEST;
+		usbc_req[2] = USBC_STATUS_READ_OP;
+		if (soccp_glink_rpc(PMIC_GLINK_OWNER_USBC, USBC_STATUS_READ_OP, usbc_req, 48, resp, sizeof(resp), &rlen)) {
+			say("soccp: usbc 0x14 len %u: %#x %#x %#x %#x %#x %#x\n",
+			    rlen, resp[3], resp[4], resp[5], resp[6], resp[7], resp[8]);
+		}
+		usbc_req[2] = USBC_UCSI_READ_OP;
+		if (soccp_glink_rpc(PMIC_GLINK_OWNER_USBC, USBC_UCSI_READ_OP, usbc_req, 64, resp, sizeof(resp), &rlen)) {
+			say("soccp: ucsi 0x11 len %u: %#x %#x %#x %#x\n",
+			    rlen, resp[3], resp[4], resp[5], resp[6]);
+		}
 		for (uint32_t p = 0; p < 32; p++) {
 			uint32_t v = 0;
 			bool ok = battmgr_get(BATTMGR_BATTERY_GET, p, &v);
@@ -843,7 +924,25 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 		uint32_t wls = 0, wls_type = 0, wls_volt = 0, wls_curr = 0;
 		uint32_t charge = 0;
 		static uint32_t full, design, cycles;
-		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
+		uint32_t req16[4] = { BATTMGR_OWNER, BATTMGR_REQUEST, BATTMGR_GET_STATUS_OP, 0 };
+		uint32_t st[12] = { 0 };
+		uint32_t rlen = 0;
+
+		if (full == 0 || round % 30 == 0) {
+			uint32_t info_req[4] = { BATTMGR_OWNER, BATTMGR_REQUEST, BATTMGR_GET_INFO_OP, 0 };
+			uint32_t info[16] = { 0 };
+			uint32_t ilen = 0;
+
+			if (soccp_glink_rpc(BATTMGR_OWNER, BATTMGR_GET_INFO_OP, info_req, 16, info, sizeof(info), &ilen) &&
+			    ilen >= 24 && info[5] > 0) {
+				full = info[5];
+			}
+		}
+
+		bool bulk_ok = soccp_glink_rpc(BATTMGR_OWNER, BATTMGR_GET_STATUS_OP, req16, 16, st, sizeof(st), &rlen) &&
+		    rlen >= 40;
+		bool good = !bulk_ok &&
+		    battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_PRESENT, &present) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_VOLT_NOW, &volt) &&
@@ -851,7 +950,38 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_TEMP, &temp) &&
 		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
 
-		if (good) {
+		if (bulk_ok) {
+			uint32_t rem = st[4];
+			int32_t rate = (int32_t)st[5];
+			uint32_t v_mv = st[6];
+			uint32_t t_dk = st[9];
+
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &present);
+			(void)battmgr_get(BATTMGR_WLS_GET, WLS_ONLINE, &wls);
+			(void)battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
+			(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
+			(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
+			soccp_input_limit(usb_icl, usb_volt, true);
+
+			b.percent_hundredths = (full > 0) ? (int32_t)((uint64_t)rem * 10000ULL / full) : 0;
+			b.voltage_uv = (int32_t)(v_mv * 1000U);
+			b.current_ua = (v_mv > 0) ? (int32_t)((int64_t)rate * 1000000LL / (int64_t)v_mv) : 0;
+			b.temperature_hundredths = (int32_t)t_dk * 10 - 27315;
+			b.present = (present != 0 || v_mv > 2000);
+			b.external = (usb != 0 || wls != 0 || st[3] != 0);
+			b.status = (int32_t)st[3];
+			b.charge_uah = (int32_t)rem;
+			b.full_uah = (int32_t)full;
+			hakios_battery_report(&b);
+			if (round < 3 || round % 12 == 0) {
+				say("soccp: bulk soc=%d.%02d%% v=%u mV i=%d uA t=%d.%02d C st=%u full=%u usb=%u wls=%u\n",
+				    b.percent_hundredths / 100, b.percent_hundredths % 100,
+				    v_mv, b.current_ua,
+				    b.temperature_hundredths / 100,
+				    (b.temperature_hundredths < 0 ? -b.temperature_hundredths : b.temperature_hundredths) % 100,
+				    st[3], full, usb, wls);
+			}
+		} else if (good) {
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
 			(void)battmgr_get(BATTMGR_WLS_GET, WLS_ONLINE, &wls);
 			if (usb) {
