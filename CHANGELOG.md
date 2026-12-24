@@ -122,6 +122,9 @@ tags yet, so the current work is one section.
 - Mobile data: more room for fast bursts, and the log says more when the modem crashes
 - LTE Only really switches 5G off
 - The network type changes without switching mobile data off and on
+- Settings > Battery shows its page and Battery Health
+- Two SIMs: each has its own ICCID and carrier name in About, and the Phone app can call from either
+- Sound of calls on SIM 2 (not confirmed on a phone yet)
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 

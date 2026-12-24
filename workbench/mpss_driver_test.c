@@ -96,7 +96,7 @@ void hakios_ipa_modem_crashed(void) { }
 bool hakios_ipa_data_ready(void) { return false; }
 bool hakios_ipa_transmit(uint8_t mux __unused, const void *packet __unused, size_t length __unused) { return false; }
 void hakios_ipa55_watch(const char *when __unused) { }
-void hakios_adsp_voice(bool on __unused) { }
+void hakios_adsp_voice_slot(bool on __unused, int slot __unused) { }
 void hakios_adsp_voice_speaker(bool on __unused) { }
 bool hakios_board_has(uint32_t feature __unused) { return true; }
 void loader_return(void) { }

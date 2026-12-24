@@ -244,8 +244,6 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-followup.dylib SpringBoard Preferences appleaccountd accountsd akd
 /hakios/lib/libhakios-edgeback-sb.dylib SpringBoard
 /hakios/lib/libhakios-edgeback-app.dylib @apps /var/containers/Bundle/Application/
-/hakios/lib/libhakios-batteryhealth.dylib Preferences
-/hakios/lib/libhakios-appstore-corner.dylib AppStore
 CONF
 # (12-01) libhakios-followup: no "Update Apple Account Settings" follow-up (Settings' main list, its icon's badge), refused
 # in the daemons that may post it, filtered in Settings, cleared by SpringBoard (components/apple-id/src/followup.m)
@@ -748,7 +746,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
-/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
 CONF

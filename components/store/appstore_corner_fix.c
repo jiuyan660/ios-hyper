@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /*
  * RedwoodAppStoreCornerFix.c -- Restores rounded squircle corners on App Store app icons.
  *
