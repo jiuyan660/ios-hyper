@@ -950,7 +950,7 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_TEMP, &temp) &&
 		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
 
-		if (bulk_ok) {
+		if (bulk_ok && st[6] >= 2500 && st[6] <= 5500 && full >= 1000) {
 			uint32_t rem = st[4];
 			int32_t rate = (int32_t)st[5];
 			uint32_t v_mv = st[6];
@@ -961,9 +961,9 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 			(void)battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
 			(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
 			(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
-			soccp_input_limit(usb_icl, usb_volt, true);
+			soccp_input_limit(usb_icl, usb_volt, usb != 0);
 
-			b.percent_hundredths = (full > 0) ? (int32_t)((uint64_t)rem * 10000ULL / full) : 0;
+			b.percent_hundredths = (int32_t)((uint64_t)rem * 10000ULL / full);
 			b.voltage_uv = (int32_t)(v_mv * 1000U);
 			b.current_ua = (v_mv > 0) ? (int32_t)((int64_t)rate * 1000000LL / (int64_t)v_mv) : 0;
 			b.temperature_hundredths = (int32_t)t_dk * 10 - 27315;
@@ -1022,12 +1022,14 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 			b.usb_voltage_uv = (int32_t)(usb ? usb_volt : wls_volt);
 			b.usb_current_ua = (int32_t)(usb ? usb_curr : wls_curr);
 			hakios_battery_report(&b);
-		}
-		if (round < 3 || round % 6 == 0 || !good) {
-			say("soccp: battmgr: %s cap=%u%% status=%u V=%d uV I=%d uA T=%d cC usb=%u(type=%u,real=%u,adap=%u,%u/%u uV,%u/%u uA,icl=%u) wls=%u(%u,%u uV,%u uA)\n",
-			    good ? "ok" : "FAIL", capacity / 100, status, (int)volt, (int)curr, (int)temp,
-			    usb, usb_type, usb_real, usb_adap, usb_volt, usb_vmax, usb_curr, usb_cmax, usb_icl,
-			    wls, wls_type, wls_volt, wls_curr);
+		} else {
+			if (round == 0) {
+				say("soccp: battmgr: unsupported on this SoCCP firmware (v=%u full=%u); leaving battery reporting to vbat\n",
+				    st[6], full);
+			}
+			if (round >= 1) {
+				break;
+			}
 		}
 		delay_for_interval(SOCCP_POLL_SECONDS * 1000, NSEC_PER_MSEC);
 	}
