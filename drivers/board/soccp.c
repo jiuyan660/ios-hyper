@@ -58,7 +58,8 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define BATTMGR_NOTICE          2
 #define BATTMGR_BATTERY_GET     0x30
 #define BATTMGR_USB_GET         0x32
-#define BATTMGR_WLS_GET         0x33
+#define BATTMGR_USB_SET         0x33
+#define BATTMGR_WLS_GET         0x34
 
 #define BATT_STATUS             0
 #define BATT_HEALTH             1
@@ -71,18 +72,28 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define BATT_CYCLE_COUNT        16
 #define BATT_CHG_FULL_DESIGN    17
 #define BATT_CHG_FULL           18
+#define BATT_TYPEC_CC_ORIENT    31
 
 #define USB_ONLINE              0
 #define USB_VOLT_NOW            1
+#define USB_VOLT_MAX            2
 #define USB_CURR_NOW            3
+#define USB_CURR_MAX            4
+#define USB_INPUT_CURR_LIMIT    5
 #define USB_TYPE                6
+#define USB_ADAP_TYPE           7
+#define USB_TEMP                10
+#define USB_REAL_TYPE           11
+#define USB_TYPEC_COMPLIANT     12
+#define USB_SCOPE               13
 
 #define WLS_ONLINE              0
 #define WLS_VOLT_NOW            1
 #define WLS_CURR_NOW            3
-#define WLS_TYPE                6
+#define WLS_TYPE                5
 
 #define SOCCP_POLL_SECONDS      10
+#define SOCCP_DEFAULT_ICL_MA    3000    /* boot-arg soccp_icl=MA (0: read-only, default 3000 mA with VBUS sag guard) */
 
 struct smem_table_entry {
 	uint32_t offset, size, flags;
@@ -660,6 +671,11 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, 0 } };
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
 
+	/* read-only probe: never a SET opcode (0x31 / 0x33 / 0x35) */
+	if (opcode != BATTMGR_BATTERY_GET && opcode != BATTMGR_USB_GET && opcode != BATTMGR_WLS_GET) {
+		return false;
+	}
+
 	if (!glink_send_pmic(&q, sizeof(q))) {
 		return false;
 	}
@@ -679,6 +695,81 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
 	return false;
+}
+
+static bool
+battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
+{
+	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
+	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+
+	/* Only allow setting USB_INPUT_CURR_LIMIT via BATTMGR_USB_SET */
+	if (opcode != BATTMGR_USB_SET || property != USB_INPUT_CURR_LIMIT) {
+		return false;
+	}
+	if (!glink_send_pmic(&q, sizeof(q))) {
+		return false;
+	}
+	for (unsigned ms = 0; ms < 1000; ms++) {
+		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+			if (battmgr.opcode != opcode || battmgr.property != property ||
+			    battmgr.length < sizeof(struct battmgr_message)) {
+				before = battmgr.answers;
+				continue;
+			}
+			return battmgr.result == 0;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	return false;
+}
+
+/*
+ * Ported from nx789j-hackios redwood_adsp.c (battmgr_input_limit):
+ * Unlock firmware's conservative 500 mA USB input current limit via BATTMGR_USB_SET(USB_INPUT_CURR_LIMIT),
+ * with VBUS sag backoff (< 4.4 V falls back to 500 mA) and refusal guard.
+ */
+static void
+soccp_input_limit(uint32_t usb_icl, uint32_t usb_volt, bool ext_now)
+{
+	static uint32_t wanted_ma = ~0u;
+	static bool backed_off;
+	static unsigned refused, writes;
+	uint32_t want_ua;
+
+	if (wanted_ma == ~0u) {
+		wanted_ma = SOCCP_DEFAULT_ICL_MA;
+		PE_parse_boot_argn("soccp_icl", &wanted_ma, sizeof(wanted_ma));
+		if (wanted_ma > 3000) {
+			wanted_ma = 3000;
+		}
+	}
+	if (wanted_ma == 0 || refused >= 3) {
+		return;
+	}
+	if (!ext_now) {
+		backed_off = false;
+		refused = 0;
+		return;
+	}
+	if (usb_volt > 0 && usb_volt < 4400000 && usb_icl >= 1500000 && !backed_off) {
+		backed_off = true;
+		say("soccp: battmgr: VBUS sagged to %u uV under %u uA; backing off to 500 mA\n", usb_volt, usb_icl);
+	}
+	want_ua = (backed_off ? (wanted_ma < 500 ? wanted_ma : 500) : wanted_ma) * 1000;
+	if (usb_icl + 25000 >= want_ua && usb_icl <= want_ua + 25000) {
+		return;
+	}
+	bool ok = battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, want_ua);
+	uint32_t now = 0;
+	(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &now);
+	if (!ok || now + 25000 < want_ua || now > want_ua + 25000) {
+		refused++;
+	}
+	if (writes++ < 6 || refused >= 3) {
+		say("soccp: battmgr: USB ICL %u -> %u uA: %s (now %u uA)%s\n", usb_icl, want_ua,
+		    ok ? "ok" : "FAIL", now, refused >= 3 ? " [stopped asking]" : "");
+	}
 }
 
 static void
@@ -748,6 +839,7 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 		struct hakios_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0;
 		uint32_t usb = 0, usb_type = 0, usb_volt = 0, usb_curr = 0;
+		uint32_t usb_vmax = 0, usb_cmax = 0, usb_icl = 0, usb_adap = 0, usb_real = 0;
 		uint32_t wls = 0, wls_type = 0, wls_volt = 0, wls_curr = 0;
 		uint32_t charge = 0;
 		static uint32_t full, design, cycles;
@@ -765,7 +857,15 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_MAX, &usb_vmax);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_MAX, &usb_cmax);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_ADAP_TYPE, &usb_adap);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real);
+				soccp_input_limit(usb_icl, usb_volt, true);
+			} else {
+				soccp_input_limit(0, 0, false);
 			}
 			if (wls) {
 				(void)battmgr_get(BATTMGR_WLS_GET, WLS_TYPE, &wls_type);
@@ -794,9 +894,10 @@ soccp_battmgr_thread(__unused void *param, __unused wait_result_t result)
 			hakios_battery_report(&b);
 		}
 		if (round < 3 || round % 6 == 0 || !good) {
-			say("soccp: battmgr: %s cap=%u%% status=%u V=%d uV I=%d uA T=%d cC usb=%u(%u,%u uV,%u uA) wls=%u(%u,%u uV,%u uA)\n",
+			say("soccp: battmgr: %s cap=%u%% status=%u V=%d uV I=%d uA T=%d cC usb=%u(type=%u,real=%u,adap=%u,%u/%u uV,%u/%u uA,icl=%u) wls=%u(%u,%u uV,%u uA)\n",
 			    good ? "ok" : "FAIL", capacity / 100, status, (int)volt, (int)curr, (int)temp,
-			    usb, usb_type, usb_volt, usb_curr, wls, wls_type, wls_volt, wls_curr);
+			    usb, usb_type, usb_real, usb_adap, usb_volt, usb_vmax, usb_curr, usb_cmax, usb_icl,
+			    wls, wls_type, wls_volt, wls_curr);
 		}
 		delay_for_interval(SOCCP_POLL_SECONDS * 1000, NSEC_PER_MSEC);
 	}
