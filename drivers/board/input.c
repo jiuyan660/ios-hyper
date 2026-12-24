@@ -22,6 +22,7 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <sys/board/edgeback.h>
 #include <sys/board/input.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
@@ -128,17 +129,41 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
-static void
-touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+void
+hakios_touch_inject_stamped(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach)
 {
 	struct hakios_touch *t;
 
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
+		touch_head++;
+	}
+	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
+	t->time = time_mach ? time_mach : mach_absolute_time();
+	t->type = type;
+	t->finger = finger;
+	t->x = x > 65535 ? 65535 : x;
+	t->y = y > 65535 ? 65535 : y;
+	count_fingers(type, finger);
+	lck_mtx_unlock(&touch_lock);
+	wakeup(&touch_queue);
+}
+
+static void
+touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+{
+	struct hakios_touch *t;
+	uint64_t now = mach_absolute_time();
+
+	if (hakios_edgeback_filter(type, finger, x, y, now, from_driver)) {
+		return;
+	}
+	lck_mtx_lock(&touch_lock);
+	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
-	t->time = mach_absolute_time();
+	t->time = now;
 	if (latency_lines()) {
 		uint64_t ns;
 

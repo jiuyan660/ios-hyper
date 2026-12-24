@@ -180,6 +180,7 @@ cp "$OBJ"/*.dylib "$T/lib/"
 [ -d "$OBJ/arm64-apps" ] && cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
 # (11-28) ldid for the installer (external/procursus/build.sh; installerd signs an IPA's Mach-Os: dyld refuses unsigned frameworks)
 [ -f "$OBJ/arm64-bin/ldid" ] && mkdir -p "$T/bin" && cp "$OBJ/arm64-bin/ldid" "$T/bin/ldid" && chmod 755 "$T/bin/ldid"
+[ -f "$OBJ/rw-edgebackctl" ] && mkdir -p "$T/bin" && cp "$OBJ/rw-edgebackctl" "$T/bin/rw-edgebackctl" && chmod 755 "$T/bin/rw-edgebackctl"
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
@@ -241,6 +242,10 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
 /hakios/lib/libhakios-opengl.dylib GeometryJump minecraftpe jetpack SystemCheck
 /hakios/lib/libhakios-followup.dylib SpringBoard Preferences appleaccountd accountsd akd
+/hakios/lib/libhakios-edgeback-sb.dylib SpringBoard
+/hakios/lib/libhakios-edgeback-app.dylib @apps /var/containers/Bundle/Application/
+/hakios/lib/libhakios-batteryhealth.dylib Preferences
+/hakios/lib/libhakios-appstore-corner.dylib AppStore
 CONF
 # (12-01) libhakios-followup: no "Update Apple Account Settings" follow-up (Settings' main list, its icon's badge), refused
 # in the daemons that may post it, filtered in Settings, cleared by SpringBoard (components/apple-id/src/followup.m)

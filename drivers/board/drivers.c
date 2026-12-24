@@ -36,6 +36,7 @@ extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_peach_init(void);            /* bsd/dev/board/nw.c */
 extern void hakios_cam8_init(void);             /* bsd/dev/board/camera_sm8850.c */
 extern void hakios_haptic_cs40l26_init(void);   /* bsd/dev/board/haptic_cs40l26.c */
+extern void hakios_edgeback_init(void);         /* bsd/dev/board/edgeback.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -82,6 +83,7 @@ hakios_drivers_init(void)
 	}
 	/* what everything else reads */
 	hakios_input_init();           /* /dev/hakios-touch: the queue every source of touches and keys feeds */
+	hakios_edgeback_init();        /* /dev/redwood-edgeback: Android-style global edge-back gesture engine */
 	hakios_hid_init();             /* /dev/hakios-hid: the HID devices programs make (board/hid.c, MiniIOHIDResource.cpp) */
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
 

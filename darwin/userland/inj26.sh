@@ -214,6 +214,22 @@ xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O
 	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
 	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m"
+# Android-style global EdgeBack (SpringBoard overlay + in-app root/WebKit detection + CLI)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-sb.dylib -I"$RN/../include" \
+	-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-edgeback-sb.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dylib -I"$RN/../include" \
+	-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m" "$RN/../components/edgeback/RedwoodEdgeBackPrefsUI.m"
+xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O2 -I"$RN/../include" \
+	-o "$O/rw-edgebackctl" "$RN/../components/edgeback/rw_edgebackctl.c"
+"$LDID" -S "$O/rw-edgebackctl"
+# Ecosystem fixes: native Battery Health UI (7500 mAh) + App Store icon corner fix
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-batteryhealth.dylib \
+	-framework CoreFoundation -framework Foundation -lobjc \
+	-o "$O/libhakios-batteryhealth.dylib" "$RN/../components/batteryhealth/RedwoodBatteryHealth.m"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-appstore-corner.dylib -lobjc \
+	-o "$O/libhakios-appstore-corner.dylib" "$RN/../components/store/appstore_corner_fix.c"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here
