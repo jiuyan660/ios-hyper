@@ -4250,6 +4250,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				printf("mpss: link: THE MODEM SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
 				modem_dead = true;
+				hakios_ipa_modem_crashed();
 			}
 		}
 		for (;;) {

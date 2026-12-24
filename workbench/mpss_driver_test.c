@@ -92,6 +92,7 @@ void hakios_cell_session(bool up __unused, uint32_t ip __unused, uint32_t mask _
     uint32_t dns1 __unused, uint32_t dns2 __unused, uint32_t mtu __unused) { }
 bool hakios_ipa_data_setup(void) { return false; }
 void hakios_ipa_data_stop(bool leaving __unused) { }
+void hakios_ipa_modem_crashed(void) { }
 bool hakios_ipa_data_ready(void) { return false; }
 bool hakios_ipa_transmit(uint8_t mux __unused, const void *packet __unused, size_t length __unused) { return false; }
 void hakios_ipa55_watch(const char *when __unused) { }
