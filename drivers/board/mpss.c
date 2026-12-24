@@ -12028,6 +12028,15 @@ cellular_5g_mode_apply(void)
 		(void)hakios_nas_client_set_5g(&nas_sub2, nr_mode_for_sim(2));
 	}
 	cellular_5g_mode_applied = want;
+	/*
+	 * (2026-12-24, issue #19) The modem keeps the kind of network it is on while the data session is up: a tester's stayed
+	 * until mobile data was switched off and on. So the session is ended here as that switch does, and started again by
+	 * cellular_mode_apply() after WDS_RETRY_US, which leaves the modem time to change over. IMS has its own connection.
+	 */
+	if (wds_up || cellular_data) {
+		data_session_stop("5G/4G mode");
+		data_restart = data_wanted();
+	}
 }
 
 static void
@@ -12086,7 +12095,7 @@ static bool
 cellular_mode_pending(void)
 {
 	return (cellular_mode_effective(cellular_mode) != cellular_mode_applied && now_us() >= mode_retry_at) ||
-	    cellular_dds_pending() || cellular_voice_sim_pending();
+	    cellular_dds_pending() || cellular_voice_sim_pending() || cellular_5g_mode != cellular_5g_mode_applied;
 }
 
 static void

@@ -184,6 +184,8 @@ answer(uint8_t message, const struct tlv *tlvs, unsigned count)
 
 #define APPLY(state, message, ...) hakios_nas_apply(state, frame, answer(message, (const struct tlv[]){ __VA_ARGS__ }, \
 	sizeof((const struct tlv[]){ __VA_ARGS__ }) / sizeof(struct tlv)))
+#define RECEIVE(client, message, ...) nas_receive(client, 0, 7, frame, answer(message, (const struct tlv[]){ __VA_ARGS__ }, \
+	sizeof((const struct tlv[]){ __VA_ARGS__ }) / sizeof(struct tlv)))
 #define LTE_90  { 0x14, 6, { 0xc4, 0xf6, 0xa6, 0xff, 0, 0 } }           /* RSSI -60, RSRQ -10, RSRP -90 */
 #define NR_NONE { 0x17, 4, { 0x00, 0x80, 0, 0 } }                       /* the NR leg's strength: none (0x8000) */
 #define NR_81   { 0x17, 4, { 0xaf, 0xff, 0, 0 } }                       /* -81 dBm */
@@ -263,6 +265,9 @@ no_radio_no_signal(void)
  * (2026-12-23) SIM 1's client binds itself too. What is tested: it goes on by itself where the modem refuses the bind or
  * never answers it, sends no 5G setting nobody chose, and sends a chosen one once it can; SIM 2's never goes on unbound.
  */
+static int sent_mode_pref = -1, sent_duration = -1, sent_disable = -1, sent_domain = -1;
+static uint16_t sent_mode_transaction;
+static unsigned sent_mode_questions;
 static unsigned sent_binds, sent_questions, sent_modes;
 static int a_port;
 
@@ -272,9 +277,21 @@ modem_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const
 	const uint8_t *m = data;
 	uint16_t message = (uint16_t)(m[3] | m[4] << 8);
 
-	(void)port, (void)node, (void)to_port, (void)length;
+	(void)port, (void)node, (void)to_port;
 	if (message == 0x45) sent_binds++;
-	else if (message == 0x33) sent_modes++;
+	else if (message == 0x34) sent_mode_questions++;
+	else if (message == 0x33) {
+		sent_modes++;
+		sent_mode_pref = sent_duration = sent_disable = sent_domain = -1;
+		sent_mode_transaction = (uint16_t)(m[1] | m[2] << 8);
+		CHECK((size_t)(m[5] | m[6] << 8) == length - 7, "the length says %u, the message has %zu", m[5] | m[6] << 8, length - 7);
+		for (size_t at = 7; at + 3 <= length; at += 3 + (m[at + 1] | m[at + 2] << 8)) {
+			if (m[at] == 0x11) sent_mode_pref = m[at + 3] | m[at + 4] << 8;
+			if (m[at] == 0x17) sent_duration = m[at + 3];
+			if (m[at] == 0x2e) sent_disable = m[at + 3];
+			if (m[at] == 0x1c) sent_domain = m[at + 3];
+		}
+	}
 	else if (message == 0x24) sent_questions++;
 	return 0;
 }
@@ -349,6 +366,98 @@ bind_and_mode(void)
 	CHECK(sent_modes == 1 && sent_questions == 1, "then sent once (modes %u, questions %u)", sent_modes, sent_questions);
 }
 
+/* 4G only chosen: a cell that offers 5G is LTE, a measured leg is still 5G; 5G again once it is allowed */
+static void
+offered_but_switched_off(void)
+{
+	static struct hakios_nas_client one;
+	struct { uint8_t mode, radio; } steps[] = { { 0, 12 }, { 3, 8 }, { 1, 12 }, { 3, 8 } };
+
+	CHECK(hakios_nas_client_open(&one, &modem, NULL, NULL) == 0, "open");
+	nas_server(&one, true, 3, 1, 1, 0, 7);
+	bind_answer(&one, 0);
+	registered_on_lte(&one.state);
+	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		(void)hakios_nas_client_set_5g(&one, steps[i].mode);
+		RECEIVE(&one, 0x4d, { 0x4e, 1, { 1 } }, { 0x4f, 1, { 0 } });
+		RECEIVE(&one, 0x4f, LTE_90, NR_NONE);
+		CHECK(one.state.radio_interface == steps[i].radio && one.state.dbm == -90, "mode %u: radio %u", steps[i].mode,
+		    one.state.radio_interface);
+	}
+	RECEIVE(&one, 0x4f, LTE_90, NR_81);
+	CHECK(one.state.radio_interface == 12, "a leg that is there is shown (radio %u)", one.state.radio_interface);
+}
+
+/* the modem's answer to the 0x0033 with this transaction */
+static void
+mode_answer(struct hakios_nas_client *client, uint16_t transaction, uint8_t result, uint8_t error)
+{
+	uint8_t m[14] = { 2, (uint8_t)transaction, (uint8_t)(transaction >> 8), 0x33, 0, 7, 0, 2, 4, 0, result, 0, error, 0 };
+
+	nas_receive(client, 0, 7, m, sizeof(m));
+}
+
+/* 4G only refused: once more without the service domain, and no third time; an old answer or a refused 5G sends nothing */
+static void
+mode_refused(void)
+{
+	static struct hakios_nas_client one;
+	uint16_t first;
+
+	CHECK(hakios_nas_client_open(&one, &modem, NULL, NULL) == 0, "open");
+	nas_server(&one, true, 3, 1, 1, 0, 7);
+	bind_answer(&one, 0);
+	(void)hakios_nas_client_set_5g(&one, 1);
+	CHECK(sent_disable == 1 && sent_domain == 2, "5G without SA as before (%d %d)", sent_disable, sent_domain);
+	mode_answer(&one, sent_mode_transaction, 1, 48);
+	CHECK(sent_modes == 1, "a refused 5G mode is not sent again (%u)", sent_modes);
+	first = sent_mode_transaction;
+	(void)hakios_nas_client_set_5g(&one, 3);
+	CHECK(sent_disable == -1 && sent_domain == 2 && sent_mode_pref == 0x1c, "4G only, without 0x2e (%d %d)", sent_disable, sent_domain);
+	mode_answer(&one, first, 1, 48);
+	CHECK(sent_modes == 2, "an older answer (%u)", sent_modes);
+	mode_answer(&one, sent_mode_transaction, 1, 48);
+	CHECK(sent_modes == 3 && sent_domain == -1 && sent_disable == -1 && sent_mode_pref == 0x1c && sent_duration == 0,
+	    "the shorter form (%u, %d %d %#x)", sent_modes, sent_domain, sent_disable, sent_mode_pref);
+	mode_answer(&one, sent_mode_transaction, 1, 48);
+	CHECK(sent_modes == 3, "no third time (%u)", sent_modes);
+	(void)hakios_nas_client_set_5g(&one, 0);
+	CHECK(sent_mode_pref == 0x5c && sent_disable == 0 && sent_domain == 2, "5G again (%#x)", sent_mode_pref);
+}
+
+/* 4G only: the modem's own preference without 5G, until it starts again; put back afterwards; not touched before */
+static void
+mode_preference(void)
+{
+	static struct hakios_nas_client one, late;
+
+	CHECK(hakios_nas_client_open(&one, &modem, NULL, NULL) == 0, "open");
+	nas_server(&one, true, 3, 1, 1, 0, 7);
+	bind_answer(&one, 0);
+	(void)hakios_nas_client_set_5g(&one, 0);
+	CHECK(sent_modes == 1 && sent_mode_pref == -1 && sent_duration == -1, "5G, never 4G only: left alone (%#x)", sent_mode_pref);
+	(void)hakios_nas_client_set_5g(&one, 1);
+	CHECK(sent_mode_pref == -1, "5G without SA: left alone (%#x)", sent_mode_pref);
+	(void)hakios_nas_client_set_5g(&one, 3);
+	CHECK(sent_mode_pref == 0x1c && sent_duration == 0 && sent_mode_questions == 2, "4G only (%#x, %d, asked %u)", sent_mode_pref,
+	    sent_duration, sent_mode_questions);
+	RECEIVE(&one, 0x34, { 0x11, 2, { 0x5e, 0 } });
+	RECEIVE(&one, 0x34, { 0x11, 2, { 0x1c, 0 } });
+	CHECK(one.mode_pref == 0x5e, "the first answer is the modem's own (%#x)", one.mode_pref);
+	(void)hakios_nas_client_set_5g(&one, 0);
+	CHECK(sent_mode_pref == 0x5e && sent_duration == 0, "its own put back (%#x)", sent_mode_pref);
+	(void)hakios_nas_client_set_5g(&one, 0);
+	CHECK(sent_mode_pref == -1, "and left alone again (%#x)", sent_mode_pref);
+	(void)hakios_nas_client_set_5g(&one, 3);
+	CHECK(sent_mode_pref == 0x1e, "its own without 5G (%#x)", sent_mode_pref);
+	/* chosen before the modem is there: sent with the bind */
+	CHECK(hakios_nas_client_open(&late, &modem, NULL, NULL) == 0, "open");
+	(void)hakios_nas_client_set_5g(&late, 3);
+	nas_server(&late, true, 3, 1, 1, 0, 7);
+	bind_answer(&late, 0);
+	CHECK(sent_mode_pref == 0x1c, "sent once bound (%#x)", sent_mode_pref);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -357,6 +466,7 @@ main(int argc, char **argv)
 		{ "long_name", long_name }, { "utf16_chinese", utf16_chinese }, { "utf16_ascii", utf16_ascii },
 		{ "utf16_control", utf16_control }, { "latin1_not_utf16", latin1_not_utf16 }, { "utf16_cut_whole", utf16_cut_whole },
 		{ "plmn_ucs2", plmn_ucs2 }, { "lte_stays_lte", lte_stays_lte }, { "offered_is_5g", offered_is_5g },
+		{ "mode_refused", mode_refused }, { "mode_preference", mode_preference }, { "offered_but_switched_off", offered_but_switched_off },
 		{ "measured_leg", measured_leg }, { "no_radio_no_signal", no_radio_no_signal },
 		{ "bind_not_answered", bind_not_answered }, { "bind_refused", bind_refused }, { "bind_and_mode", bind_and_mode },
 	};

@@ -25,6 +25,7 @@ struct hakios_nas_state {
 	uint8_t subscription;   /* 0: primary, 1: secondary */
 	bool info_reads, legacy_reads, nr_up, nr_offered;
 	uint8_t nr_missing, nr_not_offered;
+	bool nr_off;            /* 5G switched off for this SIM (4G only): a cell that offers it is still LTE */
 	uint8_t last_cs, last_ps;
 	uint8_t shown;
 };
@@ -54,7 +55,11 @@ struct hakios_nas_client {
 	uint8_t bind_len;                               /* 1 or 4 bytes sent for TLV 0x01 */
 	uint8_t bind_state;                             /* 0 idle, 1 sent, 2 ok, 3 failed */
 	uint16_t bind_result, bind_error;
-	uint8_t nr_disable_mode;                        /* QMI NAS 0x0033 TLV 0x2e: 0=SA+NSA, 1=no-SA, 3=LTE */
+	uint8_t nr_disable_mode;                        /* QMI NAS 0x0033 TLV 0x2e: 0=SA+NSA, 1=no-SA; 3=LTE (by mode_pref) */
+	uint16_t mode_pref;                             /* the modem's own mode preference (0x0034 TLV 0x11); 0: not told yet */
+	uint8_t lte_try;                                /* 4G only: 1 after the first form of it was refused */
+	uint16_t mode_transaction;                      /* the last 0x0033's */
+	bool lte_only_sent;                             /* 5G was taken out of it: put back when 5G is chosen again */
 };
 
 int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios_qrtr_ops *transport,

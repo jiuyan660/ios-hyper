@@ -373,7 +373,8 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	} else if (message == 0x20 && signal) {
 		next.legacy_reads = true;
 	}
-	if (signal && (next.nr_up || (next.nr_offered && radio == 8))) {
+	/* (2026-12-24, issue #19: with 4G only chosen, an offer is not 5G; a leg that is really measured still is) */
+	if (signal && (next.nr_up || (next.nr_offered && !next.nr_off && radio == 8))) {
 		radio = 12;
 	}
 	if (signal && level >= -150 && level <= -30) {
@@ -396,6 +397,11 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	*state = next;
 	return 1;
 }
+
+/* the mode preference's bits (QMI NAS 0x0033 / 0x0034 TLV 0x11) */
+#define NAS_MODE_LTE    0x0010
+#define NAS_MODE_5G     0x0040
+#define NAS_MODE_ALL    0x005c  /* GSM, UMTS, LTE and 5G: the SM8850's own */
 
 static void
 nas_send_bind(struct hakios_nas_client *client, uint8_t tlv_len)
@@ -420,6 +426,8 @@ nas_send_bind(struct hakios_nas_client *client, uint8_t tlv_len)
 	hakios_say("nas[sub%u]: sent BindSubscription 0x0045 (tlv_len=%u, sub=%u)\n",
 	    client->subscription, tlv_len, client->subscription);
 }
+
+static int nas_send_mode(struct hakios_nas_client *client);
 
 static void
 nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
@@ -467,37 +475,106 @@ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 
 		hakios_say("nas[sub%u]: SetSystemSelectionPref 0x0033 answer: result=%u error=%u\n",
 		    client->subscription, res, err);
+		if (res != 0 && client->nr_disable_mode == 3 && client->lte_try == 0 && le16(m + 1) == client->mode_transaction) {
+			client->lte_try = 1;
+			(void)nas_send_mode(client);
+		}
+		return;
+	}
+	if (m != NULL && length >= 7 && m[0] == 2 && le16(m + 3) == 0x0034) {
+		for (size_t at = 7; at + 3 <= length && at + 3 + le16(m + at + 1) <= length; at += 3 + le16(m + at + 1)) {
+			if (m[at] == 0x11 && le16(m + at + 1) == 2) {
+				uint16_t mode = le16(m + at + 3);
+
+				if (client->mode_pref == 0) client->mode_pref = mode;
+				hakios_say("nas[sub%u]: the modem's mode preference is %#x (%s5G)\n", client->subscription, mode,
+				    mode & NAS_MODE_5G ? "with " : "without ");
+			} else if (m[at] == 0x1c && le16(m + at + 1) >= 6) {
+				hakios_say("nas[sub%u]: its order of preference: %u kinds, %u %u %u %u %u (4 GSM, 5 UMTS, 8 LTE, 12 5G)\n",
+				    client->subscription, m[at + 3], m[at + 4], m[at + 5], m[at + 6], m[at + 7], m[at + 8]);
+			}
+		}
 		return;
 	}
 	if (client->bind_state != 2) return;
+	client->state.nr_off = client->nr_disable_mode == 3;    /* (here: the state belongs to the transport's thread) */
 	if (hakios_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
 		client->changed(client->context, &client->state);
+}
+
+/* Get System Selection Preference (0x0034): the answer's mode preference goes to the log, the first one is kept (nas_receive) */
+static void
+nas_ask_mode(struct hakios_nas_client *client)
+{
+	uint8_t get[7] = { 0, 0, 0, 0x34, 0, 0, 0 };
+
+	client->transaction++;
+	if (client->transaction == 0) client->transaction++;
+	get[1] = (uint8_t)client->transaction;
+	get[2] = (uint8_t)(client->transaction >> 8);
+	(void)client->transport->send(client->port, client->peer_node, client->peer_port, get, sizeof(get));
+}
+
+/* QMI NAS Set System Selection Preference (0x0033):
+ * TLV 0x1c = service_domain_pref (u32: 2 = CS + PS)
+ * TLV 0x2e = nr5g_disable_mode   (u32: 0 = SA+NSA, 1 = SA disabled)
+ * TLV 0x11 = mode preference     (u16, a bit for each kind of network: 4 GSM, 8 UMTS, 0x10 LTE, 0x40 5G)
+ * TLV 0x17 = how long            (u8: 0 = until the modem starts again, so nothing of this stays in it)
+ * (2026-12-24, issue #19) 4G only with 0x2e = 3 was refused by popsicle's modem, error 48 (invalid argument), also with
+ * 0x11 beside it; the same message with 0x2e = 0 and the modem's own 0x11 was taken. libqmi knows 0x11 and 0x17 here, not
+ * 0x1c and 0x2e. So 4G only is the modem's own preference without the 5G bit, without 0x2e, and if that is refused
+ * (nas_receive) without 0x1c too. 5G chosen after it is the modem's own preference again; as long as 4G only was not
+ * chosen 0x11 is left out, and the modem's preference is not touched. */
+static int
+nas_send_mode(struct hakios_nas_client *client)
+{
+	uint8_t pref[7 + 7 + 7 + 5 + 4] = { 0, 0, 0, 0x33, 0, 0, 0 };
+	bool lte_only = client->nr_disable_mode == 3;
+	size_t length = 7;
+	uint16_t mode = 0;
+	int error;
+
+	if (!lte_only || client->lte_try == 0) {
+		pref[length] = 0x1c; pref[length + 1] = 4; pref[length + 3] = 2;
+		length += 7;
+	}
+	if (!lte_only) {
+		pref[length] = 0x2e; pref[length + 1] = 4; pref[length + 3] = client->nr_disable_mode;
+		length += 7;
+	}
+	if (lte_only || client->lte_only_sent) {
+		mode = client->mode_pref != 0 ? client->mode_pref : NAS_MODE_ALL;
+		if (client->mode_pref == 0) nas_ask_mode(client);        /* (answered before the new one is taken) */
+		if (lte_only) mode = (uint16_t)((mode & ~NAS_MODE_5G) | NAS_MODE_LTE);
+		pref[length] = 0x11; pref[length + 1] = 2;
+		pref[length + 3] = (uint8_t)mode; pref[length + 4] = (uint8_t)(mode >> 8);
+		length += 5;
+		pref[length] = 0x17; pref[length + 1] = 1;
+		length += 4;
+		client->lte_only_sent = lte_only;
+	}
+	pref[5] = (uint8_t)(length - 7);
+	client->transaction++;
+	if (client->transaction == 0) client->transaction++;
+	client->mode_transaction = client->transaction;
+	pref[1] = (uint8_t)client->transaction;
+	pref[2] = (uint8_t)(client->transaction >> 8);
+	hakios_say("nas[sub%u]: sent 0x0033 (nr_disable=%u%s, mode preference %#x, try %u)\n", client->subscription,
+	    client->nr_disable_mode, lte_only ? " left out" : "", mode, client->lte_try);
+	error = client->transport->send(client->port, client->peer_node, client->peer_port, pref, length);
+	if (mode != 0) nas_ask_mode(client);     /* (read back: what the modem made of it) */
+	return error;
 }
 
 int
 hakios_nas_client_set_5g(struct hakios_nas_client *client, uint8_t nr_disable_mode)
 {
-	/* QMI NAS Set System Selection Preference (0x0033):
-	 * TLV 0x1c = service_domain_pref (u32: 2 = CS + PS)
-	 * TLV 0x2e = nr5g_disable_mode   (u32: 0 = SA+NSA, 1 = SA disabled, 3 = SA+NSA disabled)
-	 * Leaves TLV 0x11 (mode_pref) untouched so the modem preserves its NV 5G NR band/RAT mask. */
-	uint8_t pref[7 + 7 + 7] = {
-		0, 0, 0, 0x33, 0, 14, 0,
-		0x1c, 4, 0, 2, 0, 0, 0,
-		0x2e, 4, 0, nr_disable_mode, 0, 0, 0
-	};
-
 	if (client == NULL) return -1;
 	client->nr_disable_mode = nr_disable_mode;
+	client->lte_try = 0;
 	if (client->port == NULL || !client->connected) return -1;
 	if (client->bind_state != 2) return -1;
-	client->transaction++;
-	if (client->transaction == 0) client->transaction++;
-	pref[1] = (uint8_t)client->transaction;
-	pref[2] = (uint8_t)(client->transaction >> 8);
-	hakios_say("nas[sub%u]: sent 0x0033 (domain=CS+PS, nr_disable=%u)\n",
-	    client->subscription, nr_disable_mode);
-	return client->transport->send(client->port, client->peer_node, client->peer_port, pref, sizeof(pref));
+	return nas_send_mode(client);
 }
 
 int
