@@ -33,10 +33,9 @@
 #include "../common/hakios_text.h"
 
 #define INSTALLER_SOCKET "/var/run/com.ioshyper.installerd.sock"
-#define LOOKUP_COUNTRY @"cn"
 
 static void install_retry(void);        /* the 429 retry for the catalog (below, before GET) */
-#define ITEMS_KEY @"HakiosStoreItems"      /* App Store defaults: bundle ID -> item ID ("" = not in the store) */
+#define ITEMS_KEY @"HakiosStoreItems2"      /* App Store defaults: bundle ID -> item ID ("" = not in the store) */
 
 #define STATUS_INSTALLED   0x4ULL
 #define STATUS_PLACEHOLDER 0x80ULL
@@ -881,25 +880,71 @@ w_launch_h(id self, SEL cmd, id app, id handler)
 
 /* ---- the apps installed before: which of them are store apps, and their item IDs */
 
+/*
+ * Apple's public lookup answers for one country's store: the phone's region first, then the United States, then China, until WANTED
+ * apps are found. (It was China's alone: an app not sold there had no size, so its ring stood still, and no item ID.) An answer
+ * that does not come within LIMIT seconds ends it. DONE gets what was found, nil when nothing answered.
+ */
+static void
+lookup_next(NSURLSession *session, NSString *query, NSArray<NSString *> *countries, NSMutableDictionary *found, NSUInteger wanted,
+    void (^done)(NSArray<NSDictionary *> *apps, NSError *e))
+{
+	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?%@&country=%@", query, countries[0]]];
+
+	[[session dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
+		BOOL answered = [results isKindOfClass:NSArray.class];
+
+		(void)r;
+		for (NSDictionary *one in answered ? results : @[]) {
+			NSString *bid = [one isKindOfClass:NSDictionary.class] ? one[@"bundleId"] : nil;
+
+			if ([bid isKindOfClass:NSString.class] && found[bid] == nil) {
+				found[bid] = one;
+			}
+		}
+		if (answered && found.count < wanted && countries.count > 1) {
+			lookup_next(session, query, [countries subarrayWithRange:NSMakeRange(1, countries.count - 1)], found, wanted, done);
+			return;
+		}
+		done(answered || found.count ? found.allValues : nil, e);
+		[session finishTasksAndInvalidate];
+	}] resume];
+}
+
+static void
+lookup_apps(NSString *query, NSUInteger wanted, NSTimeInterval limit, void (^done)(NSArray<NSDictionary *> *apps, NSError *e))
+{
+	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+	NSMutableOrderedSet<NSString *> *countries = [NSMutableOrderedSet orderedSet];
+	NSString *here = NSLocale.currentLocale.countryCode.lowercaseString;
+
+	if (here.length == 2) {
+		[countries addObject:here];
+	}
+	[countries addObjectsFromArray:@[ @"us", @"cn" ]];
+	cfg.timeoutIntervalForRequest = cfg.timeoutIntervalForResource = limit;
+	lookup_next([NSURLSession sessionWithConfiguration:cfg], query, countries.array, [NSMutableDictionary dictionary], wanted, done);
+}
+
 static void
 lookup_items(NSArray<NSString *> *bids, void (^done)(NSDictionary *found))
 {
 	NSString *list = [bids componentsJoinedByString:@","];
-	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=%@",
-	    [list stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet], LOOKUP_COUNTRY]];
+	NSString *query = [@"bundleId=" stringByAppendingString:
+	    [list stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
 
-	[[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
+	lookup_apps(query, bids.count, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
 		NSMutableDictionary *found = [NSMutableDictionary dictionary];
 
-		if (![results isKindOfClass:NSArray.class]) {
+		if (results == nil) {
 			say_get(@"lookup of %lu bundle(s) failed: %@", (unsigned long)bids.count, e.localizedDescription ?: @"no answer");
 			done(nil);
 			return;
 		}
 		for (NSDictionary *one in results) {
-			if ([one isKindOfClass:NSDictionary.class] && [one[@"bundleId"] isKindOfClass:NSString.class] && one[@"trackId"]) {
+			if (one[@"trackId"]) {
 				found[one[@"bundleId"]] = [one[@"trackId"] description];
 			}
 		}
@@ -909,7 +954,7 @@ lookup_items(NSArray<NSString *> *bids, void (^done)(NSDictionary *found))
 			}
 		}
 		done(found);
-	}] resume];
+	});
 }
 
 static void
@@ -1323,21 +1368,11 @@ run_get(NSString *bid, NSString *item, NSString *name)
 	 * (a167) the size first: without it installerd's download part stays at 5 % ("GET BID 0"), and the ring with it.
 	 * Apple's public lookup has fileSizeBytes; no answer within 6 s = go without.
 	 */
-	NSURL *lookup = [NSURL URLWithString:item.length
-	    ? [NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%@&country=%@", item, LOOKUP_COUNTRY]
-	    : [NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=%@", bid, LOOKUP_COUNTRY]];
-	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-
-	cfg.timeoutIntervalForRequest = 6;
-	cfg.timeoutIntervalForResource = 6;
-	[[[NSURLSession sessionWithConfiguration:cfg] dataTaskWithURL:lookup completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
-		NSDictionary *first = [results isKindOfClass:NSArray.class] && results.count ? results[0] : nil;
-		id bytes = [first isKindOfClass:NSDictionary.class] ? first[@"fileSizeBytes"] : nil;
+	lookup_apps([NSString stringWithFormat:item.length ? @"id=%@" : @"bundleId=%@", item.length ? item : bid], 1, 6,
+	    ^(NSArray<NSDictionary *> *results, NSError *e) {
+		id bytes = results.firstObject[@"fileSizeBytes"];
 		long long size = [bytes respondsToSelector:@selector(longLongValue)] ? [bytes longLongValue] : 0;
 
-		(void)r;
 		say_get(@"%@ (%@, item %@, %lld bytes%@) -> installerd", bid, label, item ?: @"-", size,
 		    e != nil ? @", size lookup failed" : @"");
 		hakios_installer_talk([NSString stringWithFormat:@"GET %@ %lld", bid, size], ^(NSString *line) {
@@ -1414,21 +1449,16 @@ run_get(NSString *bid, NSString *item, NSString *name)
 			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), label], why);
 		}
 	});
-	}] resume];
+	});
 }
 
 /* the item ID or the bundle ID may be missing: Apple's public lookup has the other */
 static void
 get_item(NSString *item, NSString *name)
 {
-	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%@&country=%@",
-	    item, LOOKUP_COUNTRY]];
-
-	[[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
-		NSDictionary *first = [results isKindOfClass:NSArray.class] && results.count ? results[0] : nil;
-		NSString *bid = [first isKindOfClass:NSDictionary.class] ? first[@"bundleId"] : nil;
+	lookup_apps([@"id=" stringByAppendingString:item], 1, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
+		NSDictionary *first = results.firstObject;
+		NSString *bid = first[@"bundleId"];
 
 		if (![bid isKindOfClass:NSString.class] || bid.length == 0) {
 			say_get(@"item %@: no bundle ID from the lookup (%@)", item, e.localizedDescription ?: @"empty answer");
@@ -1437,7 +1467,7 @@ get_item(NSString *item, NSString *name)
 			return;
 		}
 		run_get(bid, item, name.length ? name : first[@"trackName"]);
-	}] resume];
+	});
 }
 
 static void

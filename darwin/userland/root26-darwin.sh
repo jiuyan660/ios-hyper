@@ -226,7 +226,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-island.dylib SpringBoard
-/hakios/lib/libhakios-cellular.dylib SpringBoard Preferences
+/hakios/lib/libhakios-cellular.dylib SpringBoard Preferences MobilePhone
 /hakios/lib/libhakios-volume.dylib SpringBoard
 /hakios/lib/libhakios-installer.dylib SpringBoard
 /hakios/lib/libhakios-homescreen.dylib SpringBoard
@@ -743,7 +743,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
-/hakios/lib/libhakios-calls.dylib callservicesd InCallService
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
 CONF

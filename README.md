@@ -60,8 +60,8 @@ Each item has been checked on the developer's phone.
 | Flashlight | Adjustable brightness; from Control Center or the lock screen |
 | Rear display | The second screen on the back: now playing (music), timer, clock, charging; a Control Center button (tap: on/off, hold: brightness); touch gestures on the rear screen. Mirroring the main screen to it for games is there, off by default (`rear_mirror=2`) |
 | Graphics | The Adreno 840 through Mesa's Turnip (Vulkan): iOS's interface and apps draw with Metal; OpenGL ES apps and games through Mesa's zink |
-| Wi-Fi | The phone's WCN7880 through Linux's ath12k driver and UniXNU's Peach core: joins saved networks by itself after a reset of the Wi-Fi chip |
-| AirDrop | Sending to and receiving from a Mac or an iPhone nearby, over the Wi-Fi chip's second radio while Wi-Fi stays connected. Devices meet with an AirDrop code the first time. New: off unless built with `BOOT_ARGS_EXTRA=awdl=1`; about 450 KB/s to a Mac |
+| Wi-Fi | The phone's WCN7880 through Linux's ath12k driver and UniXNU's Peach core: joins saved networks by itself after a reset of the Wi-Fi chip; 5 GHz first, with Wi-Fi 6 on 80 MHz |
+| AirDrop | Sending to and receiving from a Mac or an iPhone nearby, over the Wi-Fi chip's second radio while Wi-Fi stays connected on 2.4 GHz; not yet while Wi-Fi is on 5 GHz (`nw_pk_5ghz=0` keeps Wi-Fi on 2.4 GHz). Devices meet with an AirDrop code the first time. New: off unless built with `BOOT_ARGS_EXTRA="awdl=1 nw_pk_5ghz=0"`; about 450 KB/s to a Mac |
 | Bluetooth | Pairing; Mirroring; Audio to headphones and speakers; Keyboard and controller support |
 | Calls | VoLTE: incoming and outgoing calls, answer, hang up, speakerphone |
 | Cellular | Mobile data (5G/LTE); Sending and receiving SMS through Messages; Cellular and Personal Hotspot rows in Settings |

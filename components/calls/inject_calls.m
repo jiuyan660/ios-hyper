@@ -25,8 +25,10 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <notify.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* CallKit's methods, as the library sends them (CallKit is in callservicesd already; nothing is linked) */
@@ -112,6 +114,7 @@ static struct hk_call {
 } calls[MAX_CALLS];
 
 static dispatch_queue_t queue;          /* everything of ours, and the provider's delegate, on this one */
+static dispatch_queue_t manager_q;
 static id manager, source, provider;    /* callservicesd's CXCallSourceManager; our CXInProcessCallSource, CXInProcessProvider */
 static int voice = -1;                  /* /dev/hakios-voice */
 
@@ -812,6 +815,7 @@ calls_start(void)
 	Class source_class = objc_getClass("CXInProcessCallSource"), provider_class = objc_getClass("CXInProcessProvider");
 	id configuration;
 
+	say("calls_start: starting (source_class=%p provider_class=%p)", source_class, provider_class);
 	if (source_class == Nil || provider_class == Nil || objc_getClass("CXProviderConfiguration") == Nil) {
 		say("no in-process CallKit classes: nothing done");
 		return;
@@ -831,8 +835,18 @@ calls_start(void)
 	[configuration setMaximumCallsPerCallGroup:1];
 	[configuration setSupportedHandleTypes:[NSSet setWithObject:@(CX_HANDLE_PHONE_NUMBER)]];
 	source = [[source_class alloc] initWithIdentifier:@"com.apple.coretelephony" bundleIdentifier:@"com.apple.CommCenter"];
-	if ([source valueForKey:@"queue"] == nil && [manager valueForKey:@"queue"] != nil) {
-		[source setValue:[manager valueForKey:@"queue"] forKey:@"queue"];
+	@try {
+		if ([source valueForKey:@"queue"] == nil) {
+			dispatch_queue_t mq = manager_q;
+			if (mq == nil && [manager respondsToSelector:sel_registerName("queue")]) {
+				mq = ((id (*)(id, SEL))objc_msgSend)(manager, sel_registerName("queue"));
+			}
+			if (mq != nil) {
+				[source setValue:mq forKey:@"queue"];
+			}
+		}
+	} @catch (NSException *e) {
+		say("calls_start: queue set skipped (%s)", e.reason.UTF8String ?: "?");
 	}
 	[manager addCallSource:source];
 	provider = [[provider_class alloc] initWithConfiguration:configuration callSource:source];
@@ -845,16 +859,19 @@ calls_start(void)
 	 * (12-11, all286) "connected", as an XPC source is once its app has come (callSourceConnectionStarted:); all285's
 	 * answer never reached us. callservicesd's own FaceTime source is said next to ours, to compare.
 	 */
-	{
-		id owner = [manager valueForKey:@"delegate"];
+	@try {
+		id owner = [manager respondsToSelector:sel_registerName("delegate")] ?
+		    ((id (*)(id, SEL))objc_msgSend)(manager, sel_registerName("delegate")) : nil;
 		id facetime = [owner respondsToSelector:sel_registerName("faceTimeCallSource")] ?
-		    [owner valueForKey:@"faceTimeCallSource"] : nil;
+		    ((id (*)(id, SEL))objc_msgSend)(owner, sel_registerName("faceTimeCallSource")) : nil;
 		char ours[300];
 
 		strlcpy(ours, trace_what(source), sizeof(ours));
 		say("before: ours %s; FaceTime's %s", ours, trace_what(facetime));
 		((void (*)(id, SEL, BOOL))objc_msgSend)(source, sel_registerName("setConnected:"), YES);
 		say("now: ours %s", trace_what(source));
+	} @catch (NSException *e) {
+		say("calls_start: setConnected/diag exception (%s)", e.reason.UTF8String ?: "?");
 	}
 	say("our call source \"com.apple.coretelephony\" is in callservicesd's manager (%s): sources now %s",
 	    [manager callSourceWithIdentifier:@"com.apple.coretelephony"] == source ? "found again" : "NOT FOUND AGAIN",
@@ -880,8 +897,49 @@ calls_start(void)
 
 static void speaker_notes(void);
 
+static void *
+calls_start_thread(void *arg)
+{
+	(void)arg;
+	sleep(2);
+	say("calls_thread: invoking calls_start()");
+	@autoreleasepool {
+		@try {
+			calls_start();
+			speaker_notes();
+		} @catch (NSException *e) {
+			say("calls_start: uncaught exception %s: %s", e.name.UTF8String ?: "?", e.reason.UTF8String ?: "?");
+		}
+	}
+	return NULL;
+}
+
+static void
+adopt_manager(id made, dispatch_queue_t q, const char *how)
+{
+	if (made == nil || manager != nil) {
+		return;
+	}
+	manager = made;
+	if (q != nil) {
+		manager_q = q;
+	}
+	say("a call source manager is captured via %s (mq=%p)", how, q);
+	trace_install();
+	pthread_t tid;
+	if (pthread_create(&tid, NULL, calls_start_thread, NULL) == 0) {
+		pthread_detach(tid);
+		say("adopt_manager: spawned calls_start_thread");
+	} else {
+		say("adopt_manager: pthread_create failed (%d)", errno);
+	}
+}
+
 /* callservicesd's CXCallSourceManager, caught as it is made (its delegate: CSDProviderCallDataSource) */
 static IMP manager_init_was;
+static IMP manager_init3_was;
+static IMP manager_add_was;
+static IMP manager_sources_was;
 
 static id
 manager_init(id self, SEL _cmd, id delegate, dispatch_queue_t q)
@@ -889,17 +947,32 @@ manager_init(id self, SEL _cmd, id delegate, dispatch_queue_t q)
 	id made = ((id (*)(id, SEL, id, dispatch_queue_t))manager_init_was)(self, _cmd, delegate, q);
 
 	say("a call source manager is made (delegate %s)", delegate ? object_getClassName(delegate) : "none");
-	if (made != nil && manager == nil) {
-		manager = made;
-		trace_install();
-		/* (all295 cleanup) route_watch() not any more: its CSDCallStateController pick and AVSystemController notes never fired */
-		speaker_notes();
-		/* (once callservicesd has set up the rest: its own sources are added right after) */
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), q ? q : dispatch_get_main_queue(), ^{
-			calls_start();
-		});
-	}
+	adopt_manager(made, q, "initWithDelegate:queue:");
 	return made;
+}
+
+static id
+manager_init3(id self, SEL _cmd, id delegate, dispatch_queue_t q, id extra)
+{
+	id made = ((id (*)(id, SEL, id, dispatch_queue_t, id))manager_init3_was)(self, _cmd, delegate, q, extra);
+
+	say("a call source manager is made (3-arg, delegate %s)", delegate ? object_getClassName(delegate) : "none");
+	adopt_manager(made, q, "initWithDelegate:queue:featureFlags:");
+	return made;
+}
+
+static void
+manager_add(id self, SEL _cmd, id callSource)
+{
+	adopt_manager(self, nil, "addCallSource:");
+	((void (*)(id, SEL, id))manager_add_was)(self, _cmd, callSource);
+}
+
+static id
+manager_sources(id self, SEL _cmd)
+{
+	adopt_manager(self, nil, "callSources");
+	return ((id (*)(id, SEL))manager_sources_was)(self, _cmd);
 }
 
 /*
@@ -1357,22 +1430,401 @@ calls_ids_unblock_try(void)
 	say("ids-unblock: hooked -[IDSDaemonController blockUntilConnected] (%s)", types);
 }
 
+static bool calls_manager_hook_done;
+static bool calls_tu_hook_done;
+
+static BOOL
+tu_yes(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
+static IMP tu_dial1_was, tu_dial2_was;
+static unsigned tu_dials;       /* dials that went through TUCallCenter in this app */
+
+static id
+tu_fix_request(id req)
+{
+	if (req == nil) return nil;
+	@try {
+		id prov = [req respondsToSelector:sel_registerName("provider")] ? [req valueForKey:@"provider"] : nil;
+		if (prov == nil) {
+			Class pmCls = objc_getClass("TUCallProviderManager");
+			id pm = pmCls ? [[pmCls alloc] init] : nil;
+			id tel = [pm respondsToSelector:sel_registerName("telephonyProvider")] ?
+			    [pm performSelector:sel_registerName("telephonyProvider")] : nil;
+			if (tel != nil && [req respondsToSelector:sel_registerName("setProvider:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(req, sel_registerName("setProvider:"), tel);
+				say("tu-dial: attached telephonyProvider to dial request");
+			}
+		}
+		if ([req respondsToSelector:sel_registerName("setShouldSuppressInCallUI:")]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setShouldSuppressInCallUI:"), NO);
+		}
+		if ([req respondsToSelector:sel_registerName("setPerformDialAssist:")]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setPerformDialAssist:"), NO);
+		}
+	} @catch (NSException *e) {
+		say("tu-dial: exception %s", e.reason.UTF8String ?: "?");
+	}
+	return req;
+}
+
+static id
+tu_dial1_fn(id self, SEL _cmd, id req)
+{
+	tu_dials++;
+	say("tu-dial: -[TUCallCenter dialWithRequest:] (%s)", req ? object_getClassName(req) : "nil");
+	tu_fix_request(req);
+	return ((id (*)(id, SEL, id))tu_dial1_was)(self, _cmd, req);
+}
+
+static void
+tu_dial2_fn(id self, SEL _cmd, id req, id completion)
+{
+	tu_dials++;
+	say("tu-dial: -[TUCallCenter dialWithRequest:completion:] (%s)", req ? object_getClassName(req) : "nil");
+	tu_fix_request(req);
+	((void (*)(id, SEL, id, id))tu_dial2_was)(self, _cmd, req, completion);
+}
+
+static int
+kernel_int(const char *name, int otherwise)
+{
+	int v = 0;
+	size_t n = sizeof(v);
+
+	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : otherwise;
+}
+
+static id
+make_fallback_sender_identity(void)
+{
+	static id kept[2];
+	int slot = kernel_int("kern.hakios.cellular_voice_sim", 1) == 2 ? 2 : 1;
+	id cached = kept[slot - 1];
+	NSString *country = [[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode] lowercaseString] ?: @"us";
+	NSString *name = slot == 2 ? @"SIM 2" : @"SIM 1", *small = slot == 2 ? @"2" : @"1";
+
+	if (cached != nil) return cached;
+	Class siCls = objc_getClass("TUSenderIdentity");
+	Class hCls = objc_getClass("TUHandle");
+	if (siCls == Nil) return nil;
+	NSUUID *u = [[NSUUID alloc] initWithUUIDString:slot == 2 ? @"00000000-0000-0000-0000-000000000002" : @"00000000-0000-0000-0000-000000000001"];
+	id handle = hCls ? ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([hCls alloc],
+	    sel_registerName("initWithType:value:"), 2, @"") : nil;
+	SEL s4 = sel_registerName("initWithUUID:accountUUID:localizedName:localizedShortName:handle:");
+	SEL s5 = sel_registerName("initWithUUID:accountUUID:ISOCountryCode:localizedName:localizedShortName:localizedServiceName:handle:");
+	if ([siCls instancesRespondToSelector:s5]) {
+		cached = ((id (*)(id, SEL, id, id, id, id, id, id, id))objc_msgSend)([siCls alloc], s5,
+		    u, u, country, name, small, @"Cellular", handle);
+	} else if ([siCls instancesRespondToSelector:s4]) {
+		cached = ((id (*)(id, SEL, id, id, id, id, id))objc_msgSend)([siCls alloc], s4,
+		    u, u, name, small, handle);
+	}
+	kept[slot - 1] = cached;
+	return cached;
+}
+
+static IMP tu_prioritized_si_was, tu_si_was;
+
+static id
+tu_prioritized_si_fn(id self, SEL _cmd)
+{
+	id r = tu_prioritized_si_was ? ((id (*)(id, SEL))tu_prioritized_si_was)(self, _cmd) : nil;
+	if (([r respondsToSelector:@selector(count)] && [r count] == 0) || r == nil) {
+		BOOL isTel = [self respondsToSelector:@selector(isTelephonyProvider)] &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isTelephonyProvider"));
+		if (isTel) {
+			id si = make_fallback_sender_identity();
+			if (si != nil) return [NSOrderedSet orderedSetWithObject:si];
+		}
+	}
+	return r;
+}
+
+static id
+tu_si_fn(id self, SEL _cmd)
+{
+	id r = tu_si_was ? ((id (*)(id, SEL))tu_si_was)(self, _cmd) : nil;
+	if (([r respondsToSelector:@selector(count)] && [r count] == 0) || r == nil) {
+		BOOL isTel = [self respondsToSelector:@selector(isTelephonyProvider)] &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isTelephonyProvider"));
+		if (isTel) {
+			id si = make_fallback_sender_identity();
+			if (si != nil) return [NSSet setWithObject:si];
+		}
+	}
+	return r;
+}
+
+static void
+calls_tu_hook_try(void)
+{
+	if (calls_tu_hook_done) return;
+	Class cap = objc_getClass("TUCallCapabilities");
+	if (cap == Nil) return;
+	calls_tu_hook_done = true;
+
+	const char *yes_sels[] = {
+		"supportsTelephonyCalls",
+		"supportsPrimaryCalling",
+		"isDirectTelephonyCallingCurrentlyAvailable",
+		"canAttemptTelephonyCallsWithoutCellularConnection",
+		"supportsRelayCalling",
+		"areCTCapabilitiesValid"
+	};
+	int hooked = 0;
+	for (unsigned i = 0; i < sizeof(yes_sels) / sizeof(yes_sels[0]); i++) {
+		Method m = class_getClassMethod(cap, sel_registerName(yes_sels[i]));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)tu_yes);
+			hooked++;
+		}
+	}
+	Class cc = objc_getClass("TUCallCenter");
+	if (cc != Nil) {
+		Method m1 = class_getInstanceMethod(cc, sel_registerName("dialWithRequest:"));
+		if (m1 != NULL) tu_dial1_was = method_setImplementation(m1, (IMP)tu_dial1_fn);
+		Method m2 = class_getInstanceMethod(cc, sel_registerName("dialWithRequest:completion:"));
+		if (m2 != NULL) tu_dial2_was = method_setImplementation(m2, (IMP)tu_dial2_fn);
+	}
+	Class dr = objc_getClass("TUDialRequest");
+	if (dr != Nil) {
+		Method mv = class_getInstanceMethod(dr, sel_registerName("isValid"));
+		if (mv != NULL) method_setImplementation(mv, (IMP)tu_yes);
+	}
+	Class cp = objc_getClass("TUCallProvider");
+	if (cp != Nil) {
+		Method mp = class_getInstanceMethod(cp, sel_registerName("prioritizedSenderIdentities"));
+		if (mp != NULL) tu_prioritized_si_was = method_setImplementation(mp, (IMP)tu_prioritized_si_fn);
+		Method ms = class_getInstanceMethod(cp, sel_registerName("senderIdentities"));
+		if (ms != NULL) tu_si_was = method_setImplementation(ms, (IMP)tu_si_fn);
+	}
+	say("tu-hooks: hooked %d TUCallCapabilities methods (dial1=%d dial2=%d si=%d)",
+	    hooked, tu_dial1_was != NULL, tu_dial2_was != NULL, tu_prioritized_si_was != NULL || tu_si_was != NULL);
+}
+
+static void
+calls_manager_hook_try(void)
+{
+	Class class;
+	Method m;
+
+	if (calls_manager_hook_done) {
+		return;
+	}
+	class = objc_getClass("CXCallSourceManager");
+	if (class == Nil) {
+		return;
+	}
+	calls_manager_hook_done = true;
+	m = class_getInstanceMethod(class, sel_registerName("initWithDelegate:queue:"));
+	if (m != NULL) {
+		manager_init_was = method_setImplementation(m, (IMP)manager_init);
+	}
+	m = class_getInstanceMethod(class, sel_registerName("initWithDelegate:queue:featureFlags:"));
+	if (m != NULL) {
+		manager_init3_was = method_setImplementation(m, (IMP)manager_init3);
+	}
+	m = class_getInstanceMethod(class, sel_registerName("addCallSource:"));
+	if (m != NULL) {
+		manager_add_was = method_setImplementation(m, (IMP)manager_add);
+	}
+	m = class_getInstanceMethod(class, sel_registerName("callSources"));
+	if (m != NULL) {
+		manager_sources_was = method_setImplementation(m, (IMP)manager_sources);
+	}
+	say("loaded: waiting for callservicesd's call source manager (init2=%d init3=%d add=%d sources=%d)",
+	    manager_init_was != NULL, manager_init3_was != NULL, manager_add_was != NULL, manager_sources_was != NULL);
+}
+
 static void
 calls_image_added(__unused const struct mach_header *mh, __unused intptr_t slide)
 {
 	if (!calls_ids_unblock_done) {
 		calls_ids_unblock_try();
 	}
+	if (!calls_manager_hook_done) {
+		calls_manager_hook_try();
+	}
+	if (!calls_tu_hook_done) {
+		calls_tu_hook_try();
+	}
+}
+
+static IMP ui_send_action_was;
+static __weak id mp_dialer_view;
+static __weak id mp_lcd_view;
+
+static NSString *
+mp_current_digits(void)
+{
+	id lcd = mp_lcd_view;
+	if (lcd == nil && mp_dialer_view != nil && [mp_dialer_view respondsToSelector:sel_registerName("lcdView")]) {
+		lcd = ((id (*)(id, SEL))objc_msgSend)(mp_dialer_view, sel_registerName("lcdView"));
+	}
+	if (lcd != nil) {
+		if ([lcd respondsToSelector:sel_registerName("text")]) {
+			id t = ((id (*)(id, SEL))objc_msgSend)(lcd, sel_registerName("text"));
+			if ([t isKindOfClass:[NSString class]]) return (NSString *)t;
+		}
+		if ([lcd respondsToSelector:sel_registerName("unformattedText")]) {
+			id t = ((id (*)(id, SEL))objc_msgSend)(lcd, sel_registerName("unformattedText"));
+			if ([t isKindOfClass:[NSString class]]) return (NSString *)t;
+		}
+	}
+	return nil;
+}
+
+static void
+mp_ensure_delete_button(id dialer)
+{
+	if (dialer == nil) return;
+	mp_dialer_view = dialer;
+	if ([dialer respondsToSelector:sel_registerName("lcdView")]) {
+		mp_lcd_view = ((id (*)(id, SEL))objc_msgSend)(dialer, sel_registerName("lcdView"));
+	}
+	if ([dialer respondsToSelector:sel_registerName("deleteButton")]) {
+		id db = ((id (*)(id, SEL))objc_msgSend)(dialer, sel_registerName("deleteButton"));
+		Class uiViewCls = objc_getClass("UIView");
+		Class uiBtnCls = objc_getClass("UIButton");
+		if (uiViewCls && [db isKindOfClass:uiViewCls]) {
+			BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(db, sel_registerName("isHidden"));
+			double alpha = ((double (*)(id, SEL))objc_msgSend)(db, sel_registerName("alpha"));
+			if (hidden || alpha < 0.1) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(db, sel_registerName("setHidden:"), NO);
+				((void (*)(id, SEL, double))objc_msgSend)(db, sel_registerName("setAlpha:"), 1.0);
+			}
+			if (uiBtnCls && [db isKindOfClass:uiBtnCls]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(db, sel_registerName("setEnabled:"), YES);
+				id curImg = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(db, sel_registerName("imageForState:"), 0);
+				NSString *curTitle = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(db, sel_registerName("titleForState:"), 0);
+				if (curImg == nil && curTitle.length == 0) {
+					Class uiImgCls = objc_getClass("UIImage");
+					Class uiColCls = objc_getClass("UIColor");
+					id img = (uiImgCls && [uiImgCls respondsToSelector:sel_registerName("systemImageNamed:")]) ?
+					    ((id (*)(id, SEL, id))objc_msgSend)(uiImgCls, sel_registerName("systemImageNamed:"), @"delete.left.fill") : nil;
+					id col = (uiColCls && [uiColCls respondsToSelector:sel_registerName("labelColor")]) ?
+					    ((id (*)(id, SEL))objc_msgSend)(uiColCls, sel_registerName("labelColor")) : nil;
+					if (img != nil) {
+						((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setImage:forState:"), img, 0);
+						if (col) ((void (*)(id, SEL, id))objc_msgSend)(db, sel_registerName("setTintColor:"), col);
+					} else {
+						((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setTitle:forState:"), @"⌫", 0);
+						if (col) ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setTitleColor:forState:"), col, 0);
+					}
+				}
+			}
+		}
+	}
+}
+
+static void
+mp_send_action_fn(id self, SEL _cmd, SEL action, id target, id event)
+{
+	static int said;
+	const char *cls = object_getClassName(self);
+	const char *tcls = target ? object_getClassName(target) : "nil";
+	const char *act = action ? sel_getName(action) : "null";
+
+	if (said++ < 40) {
+		say("mp-action: %s -> [%s %s]", cls, tcls, act);
+	}
+	Class uiViewCls = objc_getClass("UIView");
+	for (id p = (uiViewCls && [self isKindOfClass:uiViewCls]) ? self : nil;
+	    p != nil;
+	    p = [p respondsToSelector:sel_registerName("superview")] ? ((id (*)(id, SEL))objc_msgSend)(p, sel_registerName("superview")) : nil) {
+		const char *pcls = object_getClassName(p);
+		if (strstr(pcls, "DialerView") != NULL) {
+			mp_ensure_delete_button(p);
+			break;
+		}
+	}
+	int dials_before = kernel_int("kern.hakios.voice_dials", -1);
+	unsigned tu_before = tu_dials;
+
+	((void (*)(id, SEL, SEL, id, id))ui_send_action_was)(self, _cmd, action, target, event);
+
+	if (strstr(act, "callButtonPressed") != NULL || strstr(cls, "CallButton") != NULL) {
+		NSString *digits = mp_current_digits();
+		say("mp-dial-tap: act=%s digits_len=%lu", act, (unsigned long)(digits ? digits.length : 0));
+		if (digits.length > 0 && dials_before >= 0) {
+			static bool waiting;
+
+			if (waiting) return;
+			waiting = true;
+			/* only a tap that led to nothing is helped: no dial in this app, none at the modem, no call */
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				Class ccCls = objc_getClass("TUCallCenter");
+				id center = ccCls ? [ccCls performSelector:sel_registerName("sharedInstance")] : nil;
+				id now = [center respondsToSelector:sel_registerName("currentCalls")] ?
+				    ((id (*)(id, SEL))objc_msgSend)(center, sel_registerName("currentCalls")) : nil;
+
+				waiting = false;
+				if (tu_dials != tu_before || kernel_int("kern.hakios.voice_dials", -1) != dials_before || [now count] != 0) {
+					say("mp-dial-fallback: not needed, the call is on its way");
+					return;
+				}
+				Class drCls = objc_getClass("TUDialRequest");
+				Class pmCls = objc_getClass("TUCallProviderManager");
+				Class hCls = objc_getClass("TUHandle");
+				if (ccCls && drCls && pmCls && hCls) {
+					id pm = [[pmCls alloc] init];
+					id prov = [pm respondsToSelector:sel_registerName("telephonyProvider")] ?
+					    [pm performSelector:sel_registerName("telephonyProvider")] : nil;
+					id req = prov ? ((id (*)(id, SEL, id))objc_msgSend)([drCls alloc],
+					    sel_registerName("initWithProvider:"), prov) : nil;
+					id handle = ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([hCls alloc],
+					    sel_registerName("initWithType:value:"), 2, digits);
+					if (req && handle && [req respondsToSelector:sel_registerName("setHandle:")]) {
+						((void (*)(id, SEL, id))objc_msgSend)(req, sel_registerName("setHandle:"), handle);
+						if ([req respondsToSelector:sel_registerName("setShouldSuppressInCallUI:")]) {
+							((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setShouldSuppressInCallUI:"), NO);
+						}
+						if ([req respondsToSelector:sel_registerName("setPerformDialAssist:")]) {
+							((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setPerformDialAssist:"), NO);
+						}
+						id cc = [ccCls performSelector:sel_registerName("sharedInstance")];
+						if (cc && [cc respondsToSelector:sel_registerName("dialWithRequest:")]) {
+							say("mp-dial-fallback: calling -[TUCallCenter dialWithRequest:]");
+							id call = ((id (*)(id, SEL, id))objc_msgSend)(cc, sel_registerName("dialWithRequest:"), req);
+							say("mp-dial-fallback: dialWithRequest: returned %s", call ? object_getClassName(call) : "nil");
+						}
+					}
+				}
+			});
+		}
+	}
+}
+
+static void
+mp_hook_install(void)
+{
+	Class uc = objc_getClass("UIControl");
+	if (uc != Nil && ui_send_action_was == NULL) {
+		Method m = class_getInstanceMethod(uc, sel_registerName("sendAction:to:forEvent:"));
+		if (m != NULL) {
+			ui_send_action_was = method_setImplementation(m, (IMP)mp_send_action_fn);
+			say("mp-hooks: hooked -[UIControl sendAction:to:forEvent:]");
+		}
+	}
 }
 
 __attribute__((constructor)) static void
 calls_init(void)
 {
-	Class class;
-	Method m;
-
 	if (strcmp(getprogname(), "InCallService") == 0) {
 		ics_init();
+		return;
+	}
+	if (strcmp(getprogname(), "MobilePhone") == 0) {
+		calls_tu_hook_try();
+		mp_hook_install();
+		_dyld_register_func_for_add_image(calls_image_added);
+		say("MobilePhone loaded: TUCallCapabilities/TUCallCenter hooks active");
 		return;
 	}
 
@@ -1380,14 +1832,8 @@ calls_init(void)
 		return;
 	}
 	calls_ids_unblock_try();
-	_dyld_register_func_for_add_image(calls_image_added);
+	calls_tu_hook_try();
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
-	class = objc_getClass("CXCallSourceManager");
-	m = class ? class_getInstanceMethod(class, sel_registerName("initWithDelegate:queue:")) : NULL;
-	if (m == NULL) {
-		say("no -[CXCallSourceManager initWithDelegate:queue:]: nothing done");
-		return;
-	}
-	manager_init_was = method_setImplementation(m, (IMP)manager_init);
-	say("loaded: waiting for callservicesd's call source manager");
+	calls_manager_hook_try();
+	_dyld_register_func_for_add_image(calls_image_added);
 }

@@ -6294,8 +6294,10 @@ static bool sim2_ims_asked;             /* SIM 2's IMS settings sent since it re
 static bool ims_option(void);
 static volatile bool nas_boot_done;     /* step_nas's wait for the registration is over */
 static volatile bool voice_ims_registered;      /* (defined with the IMSA's code below) */
-static volatile bool ims_up;
-static uint8_t ims_profile_id, ims_profile_scan;
+static bool ims_slot_up(unsigned slot);
+static uint8_t ims_slot_profile(unsigned slot);
+static bool ims_slot_nd_valid(unsigned slot);
+static uint32_t ims_slot_na_sent(unsigned slot);
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
@@ -6416,6 +6418,46 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_voice_sim_applied, CTLFLAG_RD | CTLF
     "applied default voice call SIM slot (1 primary, 2 secondary)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular2_ims_reg, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&cellular2_ims_reg, 0,
     "secondary SIM IMS registration state");
+
+/*
+ * 5G / 4G network mode: 0 = 5G enabled (SA+NSA), 1 = 5G auto (NSA+LTE, SA disabled), 2 = 4G LTE only.
+ * Applied dynamically to active QMI NAS clients on nas_thread.
+ */
+static volatile int cellular_5g_mode = 0;
+static volatile int cellular_5g_mode_applied = 0;
+static int sysctl_cellular_5g_mode SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_5g_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_cellular_5g_mode, "I", "cellular 5G mode (0=5G SA+NSA, 1=5G NSA/auto, 2=4G LTE only)");
+
+static int
+sysctl_cellular_5g_mode SYSCTL_HANDLER_ARGS
+{
+	int value = cellular_5g_mode, error;
+	char who[32] = "";
+
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value < 0 || value > 2) {
+		return EINVAL;
+	}
+	proc_selfname(who, sizeof(who));
+	if (!kauth_cred_issuser(kauth_cred_get()) && strcmp(who, "SpringBoard") != 0 && strcmp(who, "Preferences") != 0) {
+		tell("mpss: 5g_mode %d asked by %s: REFUSED (root, SpringBoard or Settings only)\n", value, who);
+		return EPERM;
+	}
+	if (value != cellular_5g_mode) {
+		tell("mpss: %s asks for cellular 5G mode %d (was %d)\n", who, value, cellular_5g_mode);
+	}
+	cellular_5g_mode = value;
+	return 0;
+}
+
+/* calls iOS has asked the modem to dial: the Phone app looks here before it asks a second time (inject_calls.m) */
+static volatile int voice_dials;
+SYSCTL_INT(_kern_hakios, OID_AUTO, voice_dials, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&voice_dials, 0,
+    "calls iOS asked the modem to dial");
 
 static int
 sysctl_cellular_voice_sim SYSCTL_HANDLER_ARGS
@@ -6694,20 +6736,22 @@ void
 hakios_cell_nas_summary(char *out, size_t size)
 {
 	int n = snprintf(out, size, "NAS %s%s, %s %d dBm, %d bars, network \"%s\", %u changes, asked %u answered %u, data session %s; 5G on this "
-	    "cell %u, kept from it %u (255: not told); SIM %s; IMS(up=%u reg1=%u prof=%u)%s",
+	    "cell %u, kept from it %u (255: not told); SIM %s; IMS(up=%u/%u reg1=%u prof=%u/%u)%s",
 	    nas_opened ? "" : "(closed) ", nas.connected ? (cellular_registered ? "registered" : "NOT REGISTERED") : "NOT THERE",
 	    radio_name((uint8_t)cellular_radio), cellular_dbm, cellular_bars, cellular_operator, nas_changes, nas_polls, nas.answers,
 	    wds_registered ? "allowed" : "not allowed", hakios_nas_nr_available, hakios_nas_nr_restricted, sim_absent ? "out" : "in",
-	    (unsigned)ims_up, (unsigned)voice_ims_registered, (unsigned)ims_profile_id,
+	    (unsigned)ims_slot_up(0), (unsigned)ims_slot_up(1), (unsigned)voice_ims_registered,
+	    (unsigned)ims_slot_profile(0), (unsigned)ims_slot_profile(1),
 	    modem_dead ? "; THE MODEM CRASHED" : "");
 	if (nas_sub2_opened && n > 0 && (size_t)n < size) {
-		snprintf(out + n, size - (size_t)n, "; DDS=%d/%d SIM2(b=%u:%u/%u l=%u cs=%u ps=%u ims=%d 5g=%d) %s %s %d dBm %d bars \"%s\" WMS2(b=%u:%u/%u l=%u rx=%u)",
+		snprintf(out + n, size - (size_t)n, "; DDS=%d/%d SIM2(b=%u:%u/%u l=%u cs=%u ps=%u ims=%d 5g=%d) %s %s %d dBm %d bars \"%s\" WMS2(b=%u:%u/%u l=%u rx=%u) IMS2_ND(v=%u na=%u)",
 		    cellular_dds, cellular_dds_applied,
 		    nas_sub2.bind_state, nas_sub2.bind_result, nas_sub2.bind_error, nas_sub2.bind_len,
 		    nas_sub2.state.last_cs, nas_sub2.state.last_ps, cellular2_ims_reg, nas_sub2.state.nr_offered || nas_sub2.state.nr_up,
 		    cellular2_registered ? "reg" : "no-reg", radio_name((uint8_t)cellular2_radio),
 		    cellular2_dbm, cellular2_bars, cellular2_operator,
-		    wms2_bind_state, wms2_bind_res, wms2_bind_err, wms2_bind_len, wms2_rx_count);
+		    wms2_bind_state, wms2_bind_res, wms2_bind_err, wms2_bind_len, wms2_rx_count,
+		    (unsigned)ims_slot_nd_valid(1), ims_slot_na_sent(1));
 	}
 }
 
@@ -8354,8 +8398,8 @@ sim_probe_close(void)
 #define WMS_LIST_MESSAGES       0x0031
 #define WMS_SET_ROUTES          0x0032
 #define WMS_SEND_ACK            0x0037
-static struct hakios_qrtr_port *wms_port;
-static uint32_t wms_node, wms_port_number;
+static struct hakios_qrtr_port *wms_port, *wms2_port;
+static uint32_t wms_node, wms_port_number, wms2_node, wms2_port_number;
 static uint16_t wms_transaction = 0x200;
 static uint32_t wms_pdus;
 
@@ -8537,16 +8581,25 @@ sms_transmit(const uint8_t *tpdu, unsigned size, int route, bool again)
 	q[n++] = 0;                             /* no SMSC address given: the SIM's is used */
 	memcpy(q + n, tpdu, size);
 	n += size;
+	bool use_sim2 = (cellular_voice_sim == 2 && wms2_port != NULL && wms2_port_number != 0 && wms2_bind_state == 2);
+	if (use_sim2 && !cellular2_ims_reg) {
+		route = 0;
+	}
 	if (route >= 0) {
 		q[n++] = 0x13; q[n++] = 1; q[n++] = 0; q[n++] = (uint8_t)route;
 	}
 	q[5] = (uint8_t)(n - 7); q[6] = (uint8_t)((n - 7) >> 8);
-	tell("mpss: wms: SENDING a message of %u bytes (TPDU %u)%s, transaction %u, way: %s; IMS connection %s, WMS's IMS way %d, "
-	    "its registration %d; %s, %s, %d dBm\n", size + 1, size, again ? " AGAIN" : "", transaction,
+	tell("mpss: wms: SENDING a message of %u bytes (TPDU %u)%s on %s, transaction %u, way: %s; IMS connection %s, WMS's IMS way %d, "
+	    "its registration %d; %s, %s, %d dBm\n", size + 1, size, again ? " AGAIN" : "", use_sim2 ? "SIM2(sub1)" : "SIM1(sub0)",
+	    transaction,
 	    route < 0 ? "the modem's choice" : route ? "IMS" : "not IMS", ims_option() ? "on (ims=1)" : "off",
 	    wms_ims_layer == 0xff ? -1 : wms_ims_layer, wms_ims_state == 0xff ? -1 : wms_ims_state,
-	    nas.state.registered ? "registered" : "NOT REGISTERED", radio_name(nas.state.radio_interface),
-	    nas.state.has_signal ? nas.state.dbm : 0);
+	    use_sim2 ? (nas_sub2.state.registered ? "registered" : "NOT REGISTERED") : (nas.state.registered ? "registered" : "NOT REGISTERED"),
+	    radio_name(use_sim2 ? nas_sub2.state.radio_interface : nas.state.radio_interface),
+	    use_sim2 ? (nas_sub2.state.has_signal ? nas_sub2.state.dbm : 0) : (nas.state.has_signal ? nas.state.dbm : 0));
+	if (use_sim2) {
+		return qrtr_send(wms2_port, wms2_node, wms2_port_number, q, n);
+	}
 	return qrtr_send(wms_port, wms_node, wms_port_number, q, n);
 }
 
@@ -8903,8 +8956,6 @@ wms_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 	wms_request(WMS_SERVICE_READY, none, 0);
 }
 
-static struct hakios_qrtr_port *wms2_port;
-static uint32_t wms2_node, wms2_port_number;
 static uint16_t wms2_transaction = 0x800;
 static bool wms2_armed_after_reg;
 
@@ -9069,6 +9120,8 @@ wms2_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
 				sms_keep(v + 4 + 1 + v[4], n - 1 - v[4]);
 			}
 		}
+	} else if (message == WMS_RAW_SEND && m[0] == 2) {
+		sms_answer(m, length);
 	}
 }
 
@@ -9143,23 +9196,70 @@ wms_close(void)
  * (2026-11-25) OFF unless ims=1: it never registers here (SIP 408), and while it tries, texts cannot be sent ("sms_out" above).
  */
 static void call_probe_again(void);
-static void ims_nd_claim(const uint8_t *address);   /* (12-09 ims7) */
-static void ims_nd_start(const uint8_t *address, const char *text);   /* (12-09 ims8) */
-static bool ims_nd_want;
-static uint8_t ims_nd_pending[16];
-/* (2026-12-15) the APN the modem asks for in its IMS REQ 0x20 (TLV 01: "ims" here, China Mobile too); the IMS PDN
- * is opened to this name instead of the captured Swiss profile 3 -- on a China Mobile SIM profile 3 is CMNET. */
-static char ims_apn[64];
 #define IMS_DCM_SERVICE         0x302
 #define IMS_RTP_SERVICE         0x28
-#define IMS_HANDLE              0x15
+#define IMS_SLOTS               2
+#define IMS_HANDLE_BASE         0x15
+#define IMS_MUX_BASE            2
 #define WDS_GET_PROFILE_SETTINGS 0x002b
-static struct hakios_qrtr_port *imsdcm_port, *imsrtp_port, *imswds_port;
-static uint32_t imswds_node, imswds_number, imswds_handle;
-static uint32_t ims_client_node, ims_client_port, ims_sequence, ims_ind_txn;
-static volatile bool ims_wanted, ims_up, ims_starting, ims_given_up;
+
+struct ims_pdn {
+	uint8_t slot;           /* 0 = SIM1, 1 = SIM2 */
+	uint8_t handle;         /* 0x15 = SIM1, 0x16 = SIM2 */
+	uint8_t mux;            /* 2 = SIM1, 3 = SIM2 */
+	uint8_t wds_sub;        /* 1 = SIM1, 2 = SIM2 (WDS_BIND_SUBSCRIPTION 0x00af) */
+	uint32_t dcm_sub;       /* 1 = SIM1, 2 = SIM2 (IMS_DCM TLV 0x12 / 0x10) */
+	struct hakios_qrtr_port *wds_port;
+	uint32_t wds_node, wds_number, wds_handle;
+	uint16_t wds_txn;
+	uint8_t profile_id, profile_scan;
+	char apn[64];
+	uint32_t client_node, client_port, sequence, ind_txn;
+	volatile bool wanted, up, starting, given_up;
+	bool nd_want;
+	uint8_t nd_pending[16], nd_global[16], nd_local[16];
+	volatile bool nd_valid;
+	uint8_t nd_job_address[16];
+	char nd_job_text[48];
+	uint8_t na_src[16], na_dst[16], na[24];
+	volatile bool na_pending;
+	uint32_t na_sent;
+};
+
+static struct ims_pdn ims_pdns[IMS_SLOTS] = {
+	{ .slot = 0, .handle = IMS_HANDLE_BASE,     .mux = IMS_MUX_BASE,     .wds_sub = 1, .dcm_sub = 1, .wds_txn = 0x500 },
+	{ .slot = 1, .handle = IMS_HANDLE_BASE + 1, .mux = IMS_MUX_BASE + 1, .wds_sub = 2, .dcm_sub = 2, .wds_txn = 0x600 },
+};
+
+static struct hakios_qrtr_port *imsdcm_port, *imsrtp_port;
 static volatile bool voice_ims_registered;      /* (12-09 ims11) the IMSA's last registration indication */
-static uint16_t imswds_txn = 0x500;
+
+static void ims_nd_claim(struct ims_pdn *p, const uint8_t *address);
+static void ims_nd_start(struct ims_pdn *p, const uint8_t *address, const char *text);
+
+static bool
+ims_slot_up(unsigned slot)
+{
+	return slot < IMS_SLOTS && ims_pdns[slot].up;
+}
+
+static uint8_t
+ims_slot_profile(unsigned slot)
+{
+	return slot < IMS_SLOTS ? ims_pdns[slot].profile_id : 0;
+}
+
+static bool
+ims_slot_nd_valid(unsigned slot)
+{
+	return slot < IMS_SLOTS && ims_pdns[slot].nd_valid;
+}
+
+static uint32_t
+ims_slot_na_sent(unsigned slot)
+{
+	return slot < IMS_SLOTS ? ims_pdns[slot].na_sent : 0;
+}
 
 static bool
 ims_option(void)
@@ -9187,59 +9287,61 @@ ims_answer(struct hakios_qrtr_port *from, uint32_t node, uint32_t port, uint8_t 
 }
 
 static void
-imswds_request(uint16_t message, const uint8_t *tlvs, size_t length)
+imswds_request(struct ims_pdn *p, uint16_t message, const uint8_t *tlvs, size_t length)
 {
-	if (imswds_port == NULL || imswds_number == 0) {
+	if (p == NULL || p->wds_port == NULL || p->wds_number == 0) {
 		return;
 	}
-	ims_answer(imswds_port, imswds_node, imswds_number, 0, ++imswds_txn, message, tlvs, length);
+	ims_answer(p->wds_port, p->wds_node, p->wds_number, 0, ++p->wds_txn, message, tlvs, length);
 }
 
 /* the PDN, as imsdaemon opens it: bind (the rest follows each answer, imswds_receive) */
 static void
-ims_pdn_start(void)
+ims_pdn_start(struct ims_pdn *p)
 {
-	static const uint8_t bind[] = { 0x10, 8, 0, DATA_ENDPOINT_EMBEDDED, 0, 0, 0, DATA_ENDPOINT_INTERFACE, 0, 0, 0, 0x11, 1, 0, 2 };
+	uint8_t bind[] = { 0x10, 8, 0, DATA_ENDPOINT_EMBEDDED, 0, 0, 0, DATA_ENDPOINT_INTERFACE, 0, 0, 0, 0x11, 1, 0, p->mux };
 
-	if (imswds_number == 0) {
-		tell("mpss: ims: the PDN is wanted; WDS is not there yet (started when it comes)\n");
+	if (p->wds_number == 0) {
+		tell("mpss: ims%u: the PDN is wanted; WDS is not there yet (started when it comes)\n", p->slot + 1);
 		return;
 	}
-	ims_starting = true;
-	tell("mpss: ims: THE MODEM WANTS ITS IMS DATA CONNECTION: WDS bind (mux 2), IPv6, profile 3\n");
-	imswds_request(WDS_BIND_MUX_DATA_PORT, bind, sizeof(bind));
+	p->starting = true;
+	tell("mpss: ims%u: THE MODEM WANTS ITS IMS DATA CONNECTION: WDS bind (mux %u, sub %u), IPv6, APN \"%s\"\n",
+	    p->slot + 1, p->mux, p->wds_sub, p->apn);
+	imswds_request(p, WDS_BIND_MUX_DATA_PORT, bind, sizeof(bind));
 }
 
 static void
-ims_pdn_stop(void)
+ims_pdn_stop(struct ims_pdn *p)
 {
-	if (imswds_handle != 0) {
-		uint8_t stop[] = { 0x01, 4, 0, (uint8_t)imswds_handle, (uint8_t)(imswds_handle >> 8), (uint8_t)(imswds_handle >> 16),
-				   (uint8_t)(imswds_handle >> 24) };
+	if (p->wds_handle != 0) {
+		uint8_t stop[] = { 0x01, 4, 0, (uint8_t)p->wds_handle, (uint8_t)(p->wds_handle >> 8),
+				   (uint8_t)(p->wds_handle >> 16), (uint8_t)(p->wds_handle >> 24) };
 
-		imswds_request(WDS_STOP_NETWORK_INTERFACE, stop, sizeof(stop));
-		tell("mpss: ims: the IMS data connection is stopped (handle %#x)\n", imswds_handle);
+		imswds_request(p, WDS_STOP_NETWORK_INTERFACE, stop, sizeof(stop));
+		tell("mpss: ims%u: the IMS data connection is stopped (handle %#x)\n", p->slot + 1, p->wds_handle);
 	}
-	imswds_handle = 0;
-	ims_up = ims_starting = false;
+	p->wds_handle = 0;
+	p->up = p->starting = false;
+	p->nd_valid = false;
 }
 
 /* IND 0x20 to the modem's client: the connection's address (text), or that it has gone (address NULL) */
 static void
-ims_indicate(const char *address)
+ims_indicate(struct ims_pdn *p, const char *address)
 {
 	uint8_t t[64 + 24];
 	size_t n = 0, a = address ? strlen(address) : 0;
 
-	if (imsdcm_port == NULL || ims_client_port == 0 || a > 60) {
+	if (imsdcm_port == NULL || p->client_port == 0 || a > 60) {
 		return;
 	}
 	t[n++] = 0x02; t[n++] = 4; t[n++] = 0;
 	t[n++] = 0; t[n++] = 0; t[n++] = address ? 0 : 0x0d; t[n++] = 0;
-	t[n++] = 0x01; t[n++] = 1; t[n++] = 0; t[n++] = IMS_HANDLE;
+	t[n++] = 0x01; t[n++] = 1; t[n++] = 0; t[n++] = p->handle;
 	t[n++] = 0x10; t[n++] = 4; t[n++] = 0;
-	t[n++] = (uint8_t)ims_sequence; t[n++] = (uint8_t)(ims_sequence >> 8); t[n++] = (uint8_t)(ims_sequence >> 16);
-	t[n++] = (uint8_t)(ims_sequence >> 24);
+	t[n++] = (uint8_t)p->sequence; t[n++] = (uint8_t)(p->sequence >> 8); t[n++] = (uint8_t)(p->sequence >> 16);
+	t[n++] = (uint8_t)(p->sequence >> 24);
 	if (address) {
 		t[n++] = 0x11; t[n++] = (uint8_t)(5 + a); t[n++] = 0;
 		t[n++] = 1; t[n++] = 0; t[n++] = 0; t[n++] = 0;
@@ -9247,12 +9349,18 @@ ims_indicate(const char *address)
 		memcpy(t + n, address, a);
 		n += a;
 	}
-	t[n++] = 0x12; t[n++] = 4; t[n++] = 0; t[n++] = 1; t[n++] = 0; t[n++] = 0; t[n++] = 0;
-	ims_answer(imsdcm_port, ims_client_node, ims_client_port, 4, (uint16_t)++ims_ind_txn, 0x20, t, n);
-	tell("mpss: ims: the modem told: %s%s\n", address ? "THE IMS CONNECTION IS UP, address " : "the IMS connection has gone",
-	    address ? address : "");
+	t[n++] = 0x12; t[n++] = 4; t[n++] = 0;
+	t[n++] = (uint8_t)p->dcm_sub; t[n++] = (uint8_t)(p->dcm_sub >> 8);
+	t[n++] = (uint8_t)(p->dcm_sub >> 16); t[n++] = (uint8_t)(p->dcm_sub >> 24);
+	ims_answer(imsdcm_port, p->client_node, p->client_port, 4, (uint16_t)++p->ind_txn, 0x20, t, n);
+	tell("mpss: ims%u: the modem told (handle %#x, sub %u): %s%s\n", p->slot + 1, p->handle, p->dcm_sub,
+	    address ? "THE IMS CONNECTION IS UP, address " : "the IMS connection has gone", address ? address : "");
 	if (address) {
-		call_probe_again();     /* (IMSA's registration and services asked again, now that the PDN is up) */
+		if (p->slot == 1) {
+			call_probe_sim2();
+		} else {
+			call_probe_again();     /* (IMSA's registration and services asked again, now that the PDN is up) */
+		}
 	}
 }
 
@@ -9260,14 +9368,16 @@ ims_indicate(const char *address)
 static void
 ims_give_up(void)
 {
-	if (!ims_option() || ims_given_up) {
+	struct ims_pdn *p = &ims_pdns[0];
+
+	if (!ims_option() || p->given_up) {
 		return;
 	}
-	ims_given_up = true;
-	ims_wanted = false;
-	tell("mpss: ims: GIVEN UP: not registered, and a text got no answer: the connection is closed\n");
-	ims_pdn_stop();
-	ims_indicate(NULL);
+	p->given_up = true;
+	p->wanted = false;
+	tell("mpss: ims1: GIVEN UP: not registered, and a text got no answer: the connection is closed\n");
+	ims_pdn_stop(p);
+	ims_indicate(p, NULL);
 }
 
 static void
@@ -9289,42 +9399,75 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void 
 	}
 	if (message == 0x20) {
 		char apn[40] = "?";
-		uint8_t r[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, IMS_HANDLE, 0x11, 4, 0, 0, 0, 0, 0, 0x12, 4, 0, 1, 0, 0, 0 };
+		uint32_t seq = 0, sub_idx = 0, dcm_sub = 1;
+		unsigned slot = 0;
 
 		if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1 && v[0] < sizeof(apn) && 1u + v[0] <= size) {
 			memcpy(apn, v + 1, v[0]);
 			apn[v[0]] = 0;
-			snprintf(ims_apn, sizeof(ims_apn), "%s", apn);
 		}
 		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 4) {
-			ims_sequence = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+			seq = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
 		}
-		memcpy(r + 14, &ims_sequence, 4);
-		ims_client_node = node;
-		ims_client_port = port;
+		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 4) {
+			sub_idx = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+		}
+		if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 4) {
+			dcm_sub = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+		}
+		if ((dcm_sub == 2 || sub_idx == 1) && option("modem_dsds")) {
+			slot = 1;
+		}
+		struct ims_pdn *p = &ims_pdns[slot];
+		snprintf(p->apn, sizeof(p->apn), "%s", apn);
+		p->sequence = seq;
+		p->dcm_sub = dcm_sub ? dcm_sub : (slot + 1);
+		p->client_node = node;
+		p->client_port = port;
+
+		uint8_t r[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, p->handle, 0x11, 4, 0, 0, 0, 0, 0, 0x12, 4, 0, 0, 0, 0, 0 };
+		memcpy(r + 14, &p->sequence, 4);
+		memcpy(r + 21, &p->dcm_sub, 4);
 		ims_answer(imsdcm_port, node, port, 2, txn, message, r, sizeof(r));
-		tell("mpss: ims: the modem asks for the data connection to APN \"%s\" (sequence %#x)\n", apn, ims_sequence);
-		if (ims_given_up) {
-			tell("mpss: ims: not opened: given up for the texts' sake\n");
+		tell("mpss: ims%u: the modem asks for the data connection to APN \"%s\" (seq %#x, sub_idx %u, dcm_sub %u, handle %#x)\n",
+		    p->slot + 1, apn, p->sequence, sub_idx, p->dcm_sub, p->handle);
+		if (p->given_up) {
+			tell("mpss: ims%u: not opened: given up for the texts' sake\n", p->slot + 1);
 			return;
 		}
-		ims_wanted = true;
+		p->wanted = true;
 		if ((cellular_mode & MODE_AIRPLANE) || cellular_mode_applied == MODE_AIRPLANE) {
 			/* (2026-12-15) opened when airplane mode is off again (cellular_mode_apply) */
-			tell("mpss: ims: not opened now: airplane mode\n");
+			tell("mpss: ims%u: not opened now: airplane mode\n", p->slot + 1);
 			return;
 		}
-		if (!ims_up && !ims_starting) {
-			ims_pdn_start();
+		if (!p->up && !p->starting) {
+			ims_pdn_start(p);
 		}
 	} else if (message == 0x21) {
-		static const uint8_t r[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 0xfa, 0x11, 4, 0, 1, 0, 0, 0 };
+		uint8_t h = IMS_HANDLE_BASE;
+		uint32_t dcm_sub = 1;
+		unsigned slot = 0;
+
+		if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1) {
+			h = v[0];
+		}
+		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 4) {
+			dcm_sub = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+		}
+		if ((h == IMS_HANDLE_BASE + 1 || dcm_sub == 2) && option("modem_dsds")) {
+			slot = 1;
+		}
+		struct ims_pdn *p = &ims_pdns[slot];
+		uint8_t r[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 0xfa, 0x11, 4, 0, 0, 0, 0, 0 };
+		uint32_t rsub = dcm_sub ? dcm_sub : p->dcm_sub;
+		memcpy(r + 14, &rsub, 4);
 
 		ims_answer(imsdcm_port, node, port, 2, txn, message, r, sizeof(r));
-		tell("mpss: ims: the modem lets the data connection go\n");
-		ims_wanted = false;
-		ims_pdn_stop();
-		ims_indicate(NULL);
+		tell("mpss: ims%u: the modem lets the data connection go (handle %#x, sub %u)\n", p->slot + 1, h, rsub);
+		p->wanted = false;
+		ims_pdn_stop(p);
+		ims_indicate(p, NULL);
 	} else {
 		ims_answer(imsdcm_port, node, port, 2, txn, message, ok, sizeof(ok));
 	}
@@ -9372,7 +9515,7 @@ ipv6_text(char *out, size_t n, const uint8_t *a)
  * with Android's named-APN TLVs (0x16/0x35/0x39/0x3c).
  */
 static void
-ims_wds_start(uint8_t profile_id)
+ims_wds_start(struct ims_pdn *p, uint8_t profile_id)
 {
 	uint8_t start[4 + 3 + 64 + 24];
 	unsigned at = 0;
@@ -9382,77 +9525,69 @@ ims_wds_start(uint8_t profile_id)
 		start[at++] = 0x31; start[at++] = 1; start[at++] = 0; start[at++] = profile_id;
 		start[at++] = 0x32; start[at++] = 1; start[at++] = 0; start[at++] = 0xff;
 		start[at++] = 0x35; start[at++] = 1; start[at++] = 0; start[at++] = 1;
-		tell("mpss: ims: START (profile %u)\n", profile_id);
+		tell("mpss: ims%u: START (profile %u)\n", p->slot + 1, profile_id);
 	} else {
-		size_t n = strlen(ims_apn);
+		size_t n = strlen(p->apn);
 
 		if (n > 60) {
 			n = 60;
 		}
 		start[at++] = 0x14; start[at++] = (uint8_t)n; start[at++] = 0;
-		memcpy(start + at, ims_apn, n);
+		memcpy(start + at, p->apn, n);
 		at += n;
 		start[at++] = 0x32; start[at++] = 1; start[at++] = 0; start[at++] = 0xff;
 		at = wds_put_named_apn_tlvs(start, at);
-		tell("mpss: ims: START to APN \"%s\" (named fallback)\n", ims_apn);
+		tell("mpss: ims%u: START to APN \"%s\" (named fallback)\n", p->slot + 1, p->apn);
 	}
-	imswds_request(WDS_START_NETWORK_INTERFACE, start, at);
+	imswds_request(p, WDS_START_NETWORK_INTERFACE, start, at);
 }
 
 static void
-ims_wds_query_profile(uint8_t idx)
+ims_wds_query_profile(struct ims_pdn *p, uint8_t idx)
 {
 	uint8_t which[] = { 0x01, 2, 0, 0, idx };   /* 3GPP profile idx */
 
-	ims_profile_scan = idx;
-	imswds_request(WDS_GET_PROFILE_SETTINGS, which, sizeof(which));
+	p->profile_scan = idx;
+	imswds_request(p, WDS_GET_PROFILE_SETTINGS, which, sizeof(which));
 }
 
 static void
-imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+imswds_receive(void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
 {
+	struct ims_pdn *p = context;
 	const uint8_t *m = data;
 	uint16_t size = 0, message;
 	const uint8_t *v;
 	uint32_t result = ~0u, error = ~0u;
 
-	if (length < 7 || m[0] != 2) {
+	if (p == NULL || length < 7 || m[0] != 2) {
 		return;
 	}
 	message = (uint16_t)(m[3] | m[4] << 8);
-	probe_dump("ims-wds", m, length);
+	probe_dump(p->slot == 0 ? "ims-wds" : "ims2-wds", m, length);
 	if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
 		result = (uint32_t)(v[0] | v[1] << 8);
 		error = (uint32_t)(v[2] | v[3] << 8);
 	}
 	if (message == WDS_BIND_MUX_DATA_PORT) {
-		/* Bind the single IMS_MUX=2 PDN to the active default voice subscription (1-based: 1 = SIM1, 2 = SIM2) */
-		uint32_t sub = (cellular_voice_sim_applied == 2 && option("modem_dsds")) ? 2u : 1u;
-		uint8_t subscription[] = { 0x01, 4, 0, (uint8_t)sub, 0, 0, 0 };
+		uint8_t subscription[] = { 0x01, 4, 0, p->wds_sub, 0, 0, 0 };
 
-		tell("mpss: ims: WDS bound to mux 2: result %u, error %u; subscription %u next\n", result, error, sub);
-		imswds_request(0x00af, subscription, sizeof(subscription));
+		tell("mpss: ims%u: WDS bound to mux %u: result %u, error %u; subscription %u next\n",
+		    p->slot + 1, p->mux, result, error, p->wds_sub);
+		imswds_request(p, 0x00af, subscription, sizeof(subscription));
 	} else if (message == 0x00af) {
 		static const uint8_t family[] = { 0x01, 1, 0, 6 };
 
-		tell("mpss: ims: WDS bound to subscription %u: result %u, error %u\n",
-		    (cellular_voice_sim_applied == 2 && option("modem_dsds")) ? 2u : 1u, result, error);
-		imswds_request(WDS_SET_IP_FAMILY, family, sizeof(family));
+		tell("mpss: ims%u: WDS bound to subscription %u: result %u, error %u\n", p->slot + 1, p->wds_sub, result, error);
+		imswds_request(p, WDS_SET_IP_FAMILY, family, sizeof(family));
 	} else if (message == WDS_SET_IP_FAMILY) {
-		/*
-		 * (2026-12-15) the modem names the APN it wants for IMS in its REQ 0x20 (TLV 01). On a China Mobile SIM profile 3
-		 * is CMNET, so the modem's IMS stack was handed the network's data PDN and never registered. But on the Swiss
-		 * SIM, where profile 3 IS the IMS profile, starting by the APN's name alone broke the calls (menu44: VoLTE call
-		 * set up, never connected). So profile 3's own APN is read first (Get Profile Settings): profile 3 is started as
-		 * before when it names the APN the modem asks for (or cannot be read), and the APN by name only when it does not.
-		 */
-		tell("mpss: ims: IPv6 set: result %u, error %u\n", result, error);
-		if (ims_apn[0] != 0) {
-			ims_profile_id = 0;
-			ims_wds_query_profile(1);
+		tell("mpss: ims%u: IPv6 set: result %u, error %u\n", p->slot + 1, result, error);
+		if (p->apn[0] != 0) {
+			p->profile_id = 0;
+			ims_wds_query_profile(p, 1);
 		} else {
-			ims_profile_id = 3;
-			ims_wds_start(3);
+			p->profile_id = 3;
+			ims_wds_start(p, 3);
 		}
 	} else if (message == WDS_GET_PROFILE_SETTINGS) {
 		char apn[64] = "";
@@ -9461,28 +9596,29 @@ imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
 		if (result == 0 && (v = qmi_tlv(m, length, 0x14, &size)) != NULL && size < sizeof(apn)) {
 			memcpy(apn, v, size);
 			apn[size] = 0;
-			matched = apn[0] != 0 && apn_same(apn, ims_apn);
+			matched = apn[0] != 0 && apn_same(apn, p->apn);
 		}
 		if (result == 0) {
-			tell("mpss: ims: profile %u: APN \"%s\" (want \"%s\")%s\n", ims_profile_scan, apn, ims_apn,
+			tell("mpss: ims%u: profile %u: APN \"%s\" (want \"%s\")%s\n", p->slot + 1, p->profile_scan, apn, p->apn,
 			    matched ? " -> MATCH" : "");
 		}
 		if (matched) {
-			ims_profile_id = ims_profile_scan;
-			ims_wds_start(ims_profile_id);
-		} else if (ims_profile_scan < 16) {
-			ims_wds_query_profile((uint8_t)(ims_profile_scan + 1));
+			p->profile_id = p->profile_scan;
+			ims_wds_start(p, p->profile_id);
+		} else if (p->profile_scan < 16) {
+			ims_wds_query_profile(p, (uint8_t)(p->profile_scan + 1));
 		} else {
-			tell("mpss: ims: no 3GPP profile 1..16 matched \"%s\"; trying APN by name\n", ims_apn);
-			ims_wds_start(0);
+			tell("mpss: ims%u: no 3GPP profile 1..16 matched \"%s\"; trying APN by name\n", p->slot + 1, p->apn);
+			ims_wds_start(p, 0);
 		}
 	} else if (message == WDS_START_NETWORK_INTERFACE) {
 		if (result == 0 && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
 			static const uint8_t ask[] = { 0x10, 4, 0, 0x18, 0xa2, 0x40, 0x01 };      /* (imsdaemon's mask) */
 
-			imswds_handle = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
-			tell("mpss: ims: THE IMS DATA CONNECTION IS STARTED (handle %#x); its settings asked for\n", imswds_handle);
-			imswds_request(WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask));
+			p->wds_handle = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+			tell("mpss: ims%u: THE IMS DATA CONNECTION IS STARTED (handle %#x); its settings asked for\n",
+			    p->slot + 1, p->wds_handle);
+			imswds_request(p, WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask));
 		} else {
 			uint32_t reason = ~0u, verbose = ~0u;
 
@@ -9492,9 +9628,9 @@ imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
 			if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 4) {
 				verbose = (uint32_t)(v[0] | v[1] << 8) << 16 | (uint32_t)(v[2] | v[3] << 8);
 			}
-			tell("mpss: ims: THE IMS DATA CONNECTION IS REFUSED: result %u, error %u, reason %d, verbose %#x\n", result, error,
-			    (int)reason, verbose);
-			ims_starting = false;
+			tell("mpss: ims%u: THE IMS DATA CONNECTION IS REFUSED: result %u, error %u, reason %d, verbose %#x\n",
+			    p->slot + 1, result, error, (int)reason, verbose);
+			p->starting = false;
 		}
 	} else if (message == WDS_GET_CURRENT_SETTINGS) {
 		char apn[40] = "", address[48] = "";
@@ -9505,13 +9641,6 @@ imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
 			apn[size] = 0;
 		}
 		if ((v = qmi_tlv(m, length, 0x26, &size)) != NULL && size >= 16) {
-			/*
-			 * (2026-11-24, imscap5) HyperOS does NOT hand the modem the connection's own address (WDS runtime settings): it
-			 * hands it ITS interface's address in the same /64 -- "2a02:1216:1000:9407:d0dc:1fff:fe38:a342", an EUI-64
-			 * style identifier (ff:fe in the middle). With the runtime address the modem's IMS registration timed out
-			 * (SIP 408). Now: the runtime /64 prefix + an EUI-64 style identifier made from the runtime one (universal/local
-			 * bit flipped, ff:fe inserted). modem_ims_runtime_addr=1: the runtime address as before.
-			 */
 			uint8_t a[16];
 
 			memcpy(a, v, 16);
@@ -9522,40 +9651,37 @@ imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
 			}
 			ipv6_text(address, sizeof(address), a);
 			/* (2026-12-09, ims7) the address used on the IMS link first, so the modem lists it as EXTERNAL */
-			ims_nd_want = !option("modem_ims_no_claim");
-			if (ims_nd_want) {
-				memcpy(ims_nd_pending, a, 16);
+			p->nd_want = !option("modem_ims_no_claim");
+			if (p->nd_want) {
+				memcpy(p->nd_pending, a, 16);
 			}
 		}
 		if ((v = qmi_tlv(m, length, 0x29, &size)) != NULL && size >= 4) {
 			mtu = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
 		}
-		tell("mpss: ims: the IMS connection: APN \"%s\", IPv6 %s, MTU %u\n", apn, address[0] ? address : "NONE", mtu);
-		ims_starting = false;
+		tell("mpss: ims%u: the IMS connection: APN \"%s\", IPv6 %s, MTU %u\n", p->slot + 1, apn,
+		    address[0] ? address : "NONE", mtu);
+		p->starting = false;
 		if (address[0]) {
-			ims_up = true;
-			if (ims_nd_want) {
+			p->up = true;
+			if (p->nd_want) {
 				/* (12-09 ims8) claim + wait + rules + telling, in a thread of their own (never wait in this path) */
-				ims_nd_start(ims_nd_pending, address);
+				ims_nd_start(p, p->nd_pending, address);
 			} else {
 				/* (2026-11-24) the IPv6 rules first, as HyperOS (its 0x37 came 2 s before IMSA's PDN indication) */
 				ipa_send_filters_ex();
-				ims_indicate(address);
+				ims_indicate(p, address);
 			}
 		}
 	}
 }
 
 /*
- * ---- (2026-12-09, ims7) THE IMS ADDRESS CLAIM ----
+ * ---- (2026-12-09, ims7) THE IMS ADDRESS CLAIM (per-SIM mux 2 / mux 3) ----
  * The modem binds its IMS (SIP) sockets only to an address it lists as EXTERNAL: one the AP side has used on the IMS link.
  * It learns the interface identifier from our ND packets from fe80::ID (Android's rmnet does DAD + RS by itself; run 193339,
  * ps_icmp6_nd.c then "ADDR MGMT ALLOCATED EXTERNAL prefix::ID"). Without it: dss_bind error 23, no REGISTER, IMSA 408.
  */
-#define IMS_MUX                 2
-static uint8_t ims_nd_global[16], ims_nd_local[16];
-static volatile bool ims_nd_valid;
-
 static uint16_t
 ims_nd_checksum(const uint8_t *src, const uint8_t *dst, const uint8_t *icmp, size_t n)
 {
@@ -9580,7 +9706,7 @@ ims_nd_checksum(const uint8_t *src, const uint8_t *dst, const uint8_t *icmp, siz
 
 /* one ICMPv6 packet (hop limit 255) to the modem on the IMS mux; true if the IPA took it */
 static bool
-ims_nd_send(const uint8_t *src, const uint8_t *dst, uint8_t *icmp, size_t n)
+ims_nd_send(uint8_t mux, const uint8_t *src, const uint8_t *dst, uint8_t *icmp, size_t n)
 {
 	uint8_t p[40 + 32];
 	uint16_t c;
@@ -9601,12 +9727,12 @@ ims_nd_send(const uint8_t *src, const uint8_t *dst, uint8_t *icmp, size_t n)
 	memcpy(p + 8, src, 16);
 	memcpy(p + 24, dst, 16);
 	memcpy(p + 40, icmp, n);
-	return hakios_ipa_transmit(IMS_MUX, p, 40 + n);
+	return hakios_ipa_transmit(mux, p, 40 + n);
 }
 
 /* DAD neighbor solicitation for `target` (from ::, to its solicited-node group) */
 static bool
-ims_nd_dad(const uint8_t *target)
+ims_nd_dad(uint8_t mux, const uint8_t *target)
 {
 	static const uint8_t none[16];
 	uint8_t group[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff, 0, 0, 0 };
@@ -9616,145 +9742,154 @@ ims_nd_dad(const uint8_t *target)
 	group[14] = target[14];
 	group[15] = target[15];
 	memcpy(icmp + 8, target, 16);
-	return ims_nd_send(none, group, icmp, sizeof(icmp));
+	return ims_nd_send(mux, none, group, icmp, sizeof(icmp));
 }
 
 static void
-ims_nd_claim(const uint8_t *address)
+ims_nd_claim(struct ims_pdn *p, const uint8_t *address)
 {
 	static const uint8_t routers[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 };
 	uint8_t rs[8] = { 133, 0 };
 	bool a, b, c;
 
-	memcpy(ims_nd_global, address, 16);
-	memset(ims_nd_local, 0, 8);
-	ims_nd_local[0] = 0xfe;
-	ims_nd_local[1] = 0x80;
-	memcpy(ims_nd_local + 8, address + 8, 8);
-	ims_nd_valid = true;
+	memcpy(p->nd_global, address, 16);
+	memset(p->nd_local, 0, 8);
+	p->nd_local[0] = 0xfe;
+	p->nd_local[1] = 0x80;
+	memcpy(p->nd_local + 8, address + 8, 8);
+	p->nd_valid = true;
 	if (!hakios_ipa_data_ready()) {
-		tell("mpss: ims: nd: the IPA data path is not ready: NOTHING SENT (the claim needs cell data up)\n");
+		tell("mpss: ims%u: nd: the IPA data path is not ready: NOTHING SENT (the claim needs cell data up)\n", p->slot + 1);
 		return;
 	}
-	a = ims_nd_dad(ims_nd_local);
-	b = ims_nd_send(ims_nd_local, routers, rs, sizeof(rs));
-	c = ims_nd_dad(ims_nd_global);
-	tell("mpss: ims: nd: claimed the address on mux %u: DAD fe80::ID %s, router solicitation %s, DAD global %s; telling IMS in 300 ms\n",
-	    IMS_MUX, a ? "sent" : "NOT SENT", b ? "sent" : "NOT SENT", c ? "sent" : "NOT SENT");
+	a = ims_nd_dad(p->mux, p->nd_local);
+	b = ims_nd_send(p->mux, p->nd_local, routers, rs, sizeof(rs));
+	c = ims_nd_dad(p->mux, p->nd_global);
+	tell("mpss: ims%u: nd: claimed the address on mux %u: DAD fe80::ID %s, router solicitation %s, DAD global %s; telling IMS in 300 ms\n",
+	    p->slot + 1, p->mux, a ? "sent" : "NOT SENT", b ? "sent" : "NOT SENT", c ? "sent" : "NOT SENT");
 }
 
-static uint8_t ims_nd_job_address[16];
-static char ims_nd_job_text[48];
-
 static void
-ims_nd_thread(__unused void *parameter, __unused wait_result_t result)
+ims_nd_thread(void *parameter, __unused wait_result_t result)
 {
-	ims_nd_claim(ims_nd_job_address);
-	assert_wait_timeout((event_t)&ims_nd_job_text, THREAD_UNINT, 300, NSEC_PER_MSEC);
+	struct ims_pdn *p = parameter;
+
+	ims_nd_claim(p, p->nd_job_address);
+	assert_wait_timeout((event_t)&p->nd_job_text, THREAD_UNINT, 300, NSEC_PER_MSEC);
 	(void)thread_block(THREAD_CONTINUE_NULL);
-	if (ims_up) {
+	if (p->up) {
 		ipa_send_filters_ex();
-		ims_indicate(ims_nd_job_text);
+		ims_indicate(p, p->nd_job_text);
 	} else {
-		tell("mpss: ims: nd: the connection went while claiming: not told\n");
+		tell("mpss: ims%u: nd: the connection went while claiming: not told\n", p->slot + 1);
 	}
 	thread_terminate(current_thread());
 }
 
 static void
-ims_nd_start(const uint8_t *address, const char *text)
+ims_nd_start(struct ims_pdn *p, const uint8_t *address, const char *text)
 {
 	thread_t thread;
 
-	memcpy(ims_nd_job_address, address, 16);
-	strlcpy(ims_nd_job_text, text, sizeof(ims_nd_job_text));
-	if (kernel_thread_start(ims_nd_thread, NULL, &thread) == KERN_SUCCESS) {
+	memcpy(p->nd_job_address, address, 16);
+	strlcpy(p->nd_job_text, text, sizeof(p->nd_job_text));
+	if (kernel_thread_start(ims_nd_thread, p, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {
-		tell("mpss: ims: nd: NO THREAD: told without the claim\n");
+		tell("mpss: ims%u: nd: NO THREAD: told without the claim\n", p->slot + 1);
 		ipa_send_filters_ex();
-		ims_indicate(ims_nd_job_text);
+		ims_indicate(p, p->nd_job_text);
 	}
 }
-
-/* (12-09 ims9) the NA waiting to be sent: never from inside the IPA poll (it holds ipa_lock; transmit takes it) */
-static uint8_t ims_na_src[16], ims_na_dst[16], ims_na[24];
-static volatile bool ims_na_pending;
-static uint32_t ims_na_sent;
 
 void hakios_mpss_ims_after_poll(void);
 void
 hakios_mpss_ims_after_poll(void)
 {
-	bool ok;
+	for (unsigned i = 0; i < IMS_SLOTS; i++) {
+		struct ims_pdn *p = &ims_pdns[i];
+		bool ok;
 
-	if (!ims_na_pending) {
-		return;
-	}
-	ok = ims_nd_send(ims_na_src, ims_na_dst, ims_na, sizeof(ims_na));
-	ims_na_pending = false;
-	if (ims_na_sent++ < 20) {
-		tell("mpss: ims: nd: NS for our address answered (NA %s)\n", ok ? "sent" : "NOT SENT");
+		if (!p->na_pending) {
+			continue;
+		}
+		ok = ims_nd_send(p->mux, p->na_src, p->na_dst, p->na, sizeof(p->na));
+		p->na_pending = false;
+		if (p->na_sent++ < 20) {
+			tell("mpss: ims%u: nd: NS for our address on mux %u answered (NA %s)\n",
+			    p->slot + 1, p->mux, ok ? "sent" : "NOT SENT");
+		}
 	}
 }
 
 /* (cell.c) a packet from the modem on a mux other than the data session's: NS for our IMS addresses -> NA queued */
-void hakios_mpss_ims_packet(const uint8_t *p, size_t length);
+void hakios_mpss_ims_packet(uint8_t mux, const uint8_t *p, size_t length);
 void
-hakios_mpss_ims_packet(const uint8_t *p, size_t length)
+hakios_mpss_ims_packet(uint8_t mux, const uint8_t *p, size_t length)
 {
 	static uint32_t seen;
+	struct ims_pdn *s = NULL;
 
 	if (length < 40 || (p[0] >> 4) != 6) {
 		return;
 	}
-	if (seen++ < 40) {
-		tell("mpss: ims: nd: mux packet %u: next header %u%s, %zu bytes, from ..:%02x%02x:%02x%02x to ..:%02x%02x:%02x%02x\n",
-		    seen, p[6], p[6] == 58 && length > 40 ? (p[40] == 134 ? " (RA)" : p[40] == 135 ? " (NS)" : p[40] == 136 ? " (NA)" :
+	if (seen++ < 60) {
+		tell("mpss: ims: nd: mux %u packet %u: next header %u%s, %zu bytes, from ..:%02x%02x:%02x%02x to ..:%02x%02x:%02x%02x\n",
+		    mux, seen, p[6], p[6] == 58 && length > 40 ? (p[40] == 134 ? " (RA)" : p[40] == 135 ? " (NS)" : p[40] == 136 ? " (NA)" :
 		    p[40] == 128 ? " (echo)" : "") : "", length, p[20], p[21], p[22], p[23], p[36], p[37], p[38], p[39]);
 	}
-	if (ims_nd_valid && p[6] == 58 && length >= 64 && p[40] == 135 &&
-	    (!memcmp(p + 48, ims_nd_global, 16) || !memcmp(p + 48, ims_nd_local, 16))) {
+	for (unsigned i = 0; i < IMS_SLOTS; i++) {
+		if (ims_pdns[i].mux == mux) {
+			s = &ims_pdns[i];
+			break;
+		}
+	}
+	if (s != NULL && s->nd_valid && p[6] == 58 && length >= 64 && p[40] == 135 &&
+	    (!memcmp(p + 48, s->nd_global, 16) || !memcmp(p + 48, s->nd_local, 16))) {
 		static const uint8_t none[16];
 		static const uint8_t all[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
 		bool dad = !memcmp(p + 8, none, 16);
 
-		if (!ims_na_pending) {
-			memset(ims_na, 0, sizeof(ims_na));
-			ims_na[0] = 136;
-			ims_na[4] = dad ? 0x20 : 0x60;  /* (DAD: to all nodes, not "solicited") */
-			memcpy(ims_na + 8, p + 48, 16);
-			memcpy(ims_na_src, p + 48, 16);
-			memcpy(ims_na_dst, dad ? all : p + 8, 16);
-			ims_na_pending = true;  /* (sent by hakios_mpss_ims_after_poll, after the poll) */
+		if (!s->na_pending) {
+			memset(s->na, 0, sizeof(s->na));
+			s->na[0] = 136;
+			s->na[4] = dad ? 0x20 : 0x60;  /* (DAD: to all nodes, not "solicited") */
+			memcpy(s->na + 8, p + 48, 16);
+			memcpy(s->na_src, p + 48, 16);
+			memcpy(s->na_dst, dad ? all : p + 8, 16);
+			s->na_pending = true;  /* (sent by hakios_mpss_ims_after_poll, after the poll) */
 		}
 	}
 }
 
 static void
-imswds_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
+imswds_server(void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
     uint32_t node, uint32_t port)
 {
-	if (service != QMI_WDS) {
+	struct ims_pdn *p = context;
+
+	if (p == NULL || service != QMI_WDS) {
 		return;
 	}
 	if (!arrived) {
-		if (node == imswds_node && port == imswds_number) {
-			imswds_node = imswds_number = 0;
+		if (node == p->wds_node && port == p->wds_number) {
+			p->wds_node = p->wds_number = 0;
 		}
 		return;
 	}
-	imswds_node = node;
-	imswds_number = port;
-	if (ims_wanted && !ims_up && !ims_starting) {
-		ims_pdn_start();
+	p->wds_node = node;
+	p->wds_number = port;
+	if (p->wanted && !p->up && !p->starting) {
+		ims_pdn_start(p);
 	}
 }
 
-/* from rmtfs_start(): the two services, announced with ours (on hello and lookups); WDS looked up when it comes */
+/* from rmtfs_start(): the two services, announced with ours (on hello and lookups); WDS looked up for SIM1 (+ SIM2 in DSDS) */
 static void
 ims_servers_start(void)
 {
+	unsigned slots = option("modem_dsds") ? IMS_SLOTS : 1;
+
 	if (!ims_option()) {
 		tell("mpss: ims: OFF (texts go by LTE signalling, as on 16.5 when they worked; ims=1: on)\n");
 		return;
@@ -9765,10 +9900,13 @@ ims_servers_start(void)
 	if (imsrtp_port == NULL) {
 		imsrtp_port = qrtr_open(imsrtp_receive, NULL, NULL);
 	}
-	if (imswds_port == NULL) {
-		imswds_port = qrtr_open(imswds_receive, imswds_server, NULL);
-		if (imswds_port != NULL) {
-			qrtr_lookup(imswds_port, QMI_WDS, 0, 0);
+	for (unsigned i = 0; i < slots; i++) {
+		struct ims_pdn *p = &ims_pdns[i];
+		if (p->wds_port == NULL) {
+			p->wds_port = qrtr_open(imswds_receive, imswds_server, p);
+			if (p->wds_port != NULL) {
+				qrtr_lookup(p->wds_port, QMI_WDS, 0, 0);
+			}
 		}
 	}
 	if (imsdcm_port != NULL) {
@@ -9781,23 +9919,30 @@ ims_servers_start(void)
 		our_servers[5].instance = 1;
 		our_servers[5].port = imsrtp_port->number;
 	}
-	tell("mpss: ims: services 0x302 (IMS data) and 0x28 (IMS RTP) offered to the modem\n");
+	tell("mpss: ims: services 0x302 (IMS data, %u concurrent PDNs) and 0x28 (IMS RTP) offered to the modem\n", slots);
 }
 
 static void
 ims_servers_stop(void)
 {
-	struct hakios_qrtr_port **ports[] = { &imsdcm_port, &imsrtp_port, &imswds_port };
-
-	for (unsigned i = 0; i < 3; i++) {
-		if (*ports[i] != NULL) {
-			qrtr_close(*ports[i]);
-			*ports[i] = NULL;
-		}
+	if (imsdcm_port != NULL) {
+		qrtr_close(imsdcm_port);
+		imsdcm_port = NULL;
 	}
-	imswds_node = imswds_number = imswds_handle = 0;
-	ims_client_node = ims_client_port = 0;
-	ims_wanted = ims_up = ims_starting = ims_given_up = false;
+	if (imsrtp_port != NULL) {
+		qrtr_close(imsrtp_port);
+		imsrtp_port = NULL;
+	}
+	for (unsigned i = 0; i < IMS_SLOTS; i++) {
+		struct ims_pdn *p = &ims_pdns[i];
+		if (p->wds_port != NULL) {
+			qrtr_close(p->wds_port);
+			p->wds_port = NULL;
+		}
+		p->wds_node = p->wds_number = p->wds_handle = 0;
+		p->client_node = p->client_port = 0;
+		p->wanted = p->up = p->starting = p->given_up = p->nd_valid = p->na_pending = false;
+	}
 }
 
 /*
@@ -11014,11 +11159,12 @@ voice_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		t[at++] = 0x01; t[at++] = (uint8_t)n; t[at++] = 0;
 		memcpy(t + at, text + 2, n);
 		at += n;
+		bool use2 = (cellular_voice_sim == 2 && option("modem_dsds") && voice2_probe.port != NULL && voice2_probe.number != 0);
 		if (PE_parse_boot_argn("voice_dial_type", &type, sizeof(type))) {
 			t[at++] = 0x10; t[at++] = 4; t[at++] = 0;
 			t[at++] = (uint8_t)type; t[at++] = (uint8_t)(type >> 8); t[at++] = (uint8_t)(type >> 16); t[at++] = (uint8_t)(type >> 24);
 		}
-		bool use2 = (cellular_voice_sim == 2 && option("modem_dsds") && voice2_probe.port != NULL && voice2_probe.number != 0);
+		voice_dials++;
 		tell("mpss: voice: DIAL asked by iOS on SIM%d (%zu digits)\n", use2 ? 2 : 1, n);
 		voice_request_on(use2 ? &voice2_probe : &voice_probe, 0x20, t, at);
 		return 0;
@@ -11826,24 +11972,7 @@ cellular_voice_sim_apply(void)
 	}
 	tell("mpss: voice: SWITCHING DEFAULT VOICE SIM %d -> %d\n", cellular_voice_sim_applied, want);
 	cellular_voice_sim_applied = want;
-	if (ims_option() && !option("modem_ims_switch_off")) {
-		bool was_up = ims_up;
-		ims_pdn_stop();
-		if (was_up) {
-			ims_indicate(NULL);
-		}
-		ims_nd_valid = false;
-		if (imswds_port != NULL) {
-			qrtr_close(imswds_port);
-			imswds_port = NULL;
-		}
-		imswds_node = imswds_number = 0;
-		imswds_port = qrtr_open(imswds_receive, imswds_server, NULL);
-		if (imswds_port != NULL) {
-			qrtr_lookup(imswds_port, QMI_WDS, 0, 0);
-		}
-		call_probe_again();
-	}
+	/* (each SIM has its own IMS connection: neither is closed when the SIM for calls changes) */
 	voice_sim_retry_at = now_us() + 2000000ull;
 }
 
@@ -11860,6 +11989,46 @@ cellular_dds_pending(void)
  * 3) update per-SIM 5G SA/NSA policy (both 5G SA if modem_dual_5g_sa=1, else active DDS = 5G SA, standby = NSA/4G)
  * 4) allocate a fresh QRTR WDS client so WDS_BIND_MUX_DATA_PORT + WDS_BIND_SUBSCRIPTION (0x00af) bind the new SIM
  */
+static uint8_t
+nr_mode_for_sim(int sim_slot)
+{
+	int m = cellular_5g_mode;
+
+	if (m == 2) {
+		return 3;       /* 4G LTE only: disable SA+NSA */
+	}
+	if (m == 1) {
+		return 1;       /* 5G auto / NSA+LTE: disable SA */
+	}
+	if (option("modem_dual_5g_sa") || sim_slot == cellular_dds) {
+		return 0;       /* 5G SA+NSA */
+	}
+	return 1;
+}
+
+static void
+cellular_5g_mode_apply(void)
+{
+	int want = cellular_5g_mode;
+
+	if (want == cellular_5g_mode_applied) {
+		return;
+	}
+	if (want < 0 || want > 2) {
+		cellular_5g_mode = cellular_5g_mode_applied;
+		return;
+	}
+	tell("mpss: 5g_mode: SWITCHING %d -> %d (0=5G, 1=5G-NSA, 2=4G)\n", cellular_5g_mode_applied, want);
+	/* (not connected or not bound yet: the client keeps the mode and sends it once it is) */
+	if (nas_opened) {
+		(void)hakios_nas_client_set_5g(&nas, nr_mode_for_sim(1));
+	}
+	if (nas_sub2_opened) {
+		(void)hakios_nas_client_set_5g(&nas_sub2, nr_mode_for_sim(2));
+	}
+	cellular_5g_mode_applied = want;
+}
+
 static void
 cellular_dds_apply(void)
 {
@@ -11879,18 +12048,12 @@ cellular_dds_apply(void)
 	tell("mpss: dds: SWITCHING DEFAULT DATA SIM %d -> %d\n", cellular_dds_applied, want);
 	data_session_stop("DDS switch");
 	dsd_send_switch_dds((uint32_t)want);
-	if (option("modem_dual_5g_sa")) {
-		if (nas_opened && nas.connected) (void)hakios_nas_client_set_5g(&nas, 0);
-		if (nas_sub2_opened && nas_sub2.connected) (void)hakios_nas_client_set_5g(&nas_sub2, 0);
+	if (want == 2) {
+		if (nas_opened && nas.connected) (void)hakios_nas_client_set_5g(&nas, nr_mode_for_sim(1));
+		if (nas_sub2_opened && nas_sub2.connected) (void)hakios_nas_client_set_5g(&nas_sub2, nr_mode_for_sim(2));
 	} else {
-		/* Safe dynamic 5G SA+NSA on active DDS SIM, SA disabled on standby SIM */
-		if (want == 2) {
-			if (nas_opened && nas.connected) (void)hakios_nas_client_set_5g(&nas, 1);
-			if (nas_sub2_opened && nas_sub2.connected) (void)hakios_nas_client_set_5g(&nas_sub2, 0);
-		} else {
-			if (nas_sub2_opened && nas_sub2.connected) (void)hakios_nas_client_set_5g(&nas_sub2, 1);
-			if (nas_opened && nas.connected) (void)hakios_nas_client_set_5g(&nas, 0);
-		}
+		if (nas_sub2_opened && nas_sub2.connected) (void)hakios_nas_client_set_5g(&nas_sub2, nr_mode_for_sim(2));
+		if (nas_opened && nas.connected) (void)hakios_nas_client_set_5g(&nas, nr_mode_for_sim(1));
 	}
 	cellular_dds_applied = want;
 	wds_registered = (want == 2) ? (cellular2_registered != 0) : (cellular_registered != 0);
@@ -11970,11 +12133,15 @@ cellular_mode_apply(void)
 		 */
 		sleep_ms(1000);
 		voice_ims_registered = false;
-		if (ims_up || ims_starting || imswds_handle != 0 || ims_wanted) {
-			ims_pdn_stop();
-			ims_indicate(NULL);
+		cellular2_ims_reg = 0;
+		for (unsigned i = 0; i < IMS_SLOTS; i++) {
+			struct ims_pdn *p = &ims_pdns[i];
+			if (p->up || p->starting || p->wds_handle != 0 || p->wanted) {
+				ims_pdn_stop(p);
+				ims_indicate(p, NULL);
+			}
+			p->wanted = false;
 		}
-		ims_wanted = false;
 		tell("mpss: mode: AIRPLANE MODE: the modem is in low power\n");
 		return;
 	}
@@ -11999,8 +12166,13 @@ cellular_mode_apply(void)
 		tell("mpss: mode: MOBILE DATA ON: the data session is started again once registered\n");
 		wds_advance();
 	}
-	if (was == MODE_AIRPLANE && ims_wanted && !ims_up && !ims_starting && !ims_given_up) {
-		ims_pdn_start();        /* (the modem asked for its IMS connection while in airplane mode) */
+	if (was == MODE_AIRPLANE) {
+		for (unsigned i = 0; i < IMS_SLOTS; i++) {
+			struct ims_pdn *p = &ims_pdns[i];
+			if (p->wanted && !p->up && !p->starting && !p->given_up) {
+				ims_pdn_start(p);        /* (the modem asked for its IMS connection while in airplane mode) */
+			}
+		}
 	}
 }
 
@@ -12039,10 +12211,20 @@ nas_thread(__unused void *parameter, __unused wait_result_t result)
 		cellular_mode_apply();
 		cellular_dds_apply();
 		cellular_voice_sim_apply();
+		cellular_5g_mode_apply();
 		dms_ask_revision();      /* (2026-12-15) for Settings' About: the firmware revision and the IMEI */
 		dms_ask_imei2();         /* (2026-12-15) for Settings' About: the second IMEI */
 		uim_ask_slots();         /* (2026-12-15) for Settings' About: the ICCID and the EID */
 		slot_watch();            /* (2026-12-16) the SIM taken out or put in */
+		if (ims_pdns[1].up && !cellular2_ims_reg && imsa2_probe.port != NULL && imsa2_probe.number != 0) {
+			static uint64_t next_imsa2_poll;
+			uint64_t now = now_us();
+
+			if (now >= next_imsa2_poll) {
+				next_imsa2_poll = now + 5000000ull;
+				probe_request(&imsa2_probe, 0x20, NULL, 0);
+			}
+		}
 		if (nas_opened && nas.connected) {
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
 			nas_keep_registered();

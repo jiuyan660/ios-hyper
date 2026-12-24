@@ -271,12 +271,84 @@ kernel_voice_sim_set(int slot, const char *why)
 	}
 }
 
+static int
+kernel_5g_mode(void)
+{
+	int v = 0;
+	size_t n = sizeof(v);
+
+	if (sysctlbyname("kern.hakios.cellular_5g_mode", &v, &n, NULL, 0) != 0 || v < 0 || v > 2) {
+		return 0;
+	}
+	return v;
+}
+
+static void
+kernel_5g_mode_set(int mode, const char *why)
+{
+	int was = kernel_5g_mode();
+
+	if (mode < 0 || mode > 2) {
+		return;
+	}
+	if (mode == was) {
+		say("%s: kern.hakios.cellular_5g_mode stays %d", why, was);
+		return;
+	}
+	if (sysctlbyname("kern.hakios.cellular_5g_mode", NULL, NULL, &mode, sizeof(mode)) != 0) {
+		say("%s: kern.hakios.cellular_5g_mode %d -> %d NOT SET (%s)", why, was, mode, strerror(errno));
+	} else {
+		say("%s: kern.hakios.cellular_5g_mode %d -> %d", why, was, mode);
+		notify_post("com.ioshyper.cellular.mode");
+	}
+}
+
+static NSString *
+network_mode_display_name(int mode)
+{
+	if (mode == 2) return HTEXT(@"仅 4G", @"LTE Only");
+	if (mode == 1) return HTEXT(@"自动 5G", @"5G Auto");
+	return HTEXT(@"启用 5G", @"5G On");
+}
+
+static NSString *
+saved_sim_phone(int slot)
+{
+	NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:DATA_OFF_FILE];
+	NSString *key = (slot == 2) ? @"Sim2Phone" : @"Sim1Phone";
+	id v = [d objectForKey:key];
+
+	if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+		return (NSString *)v;
+	}
+	return @"";
+}
+
+static void
+save_sim_phone(int slot, NSString *phone)
+{
+	NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:DATA_OFF_FILE] mutableCopy];
+	NSString *key = (slot == 2) ? @"Sim2Phone" : @"Sim1Phone";
+	NSString *clean = [phone stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+
+	if (d == nil) {
+		d = [NSMutableDictionary dictionary];
+	}
+	if (clean.length > 0) {
+		[d setObject:clean forKey:key];
+	} else {
+		[d removeObjectForKey:key];
+	}
+	[d writeToFile:DATA_OFF_FILE atomically:YES];
+}
+
 static void
 data_off_keep(void)
 {
 	BOOL off = (kernel_mode() & MODE_DATA_OFF) != 0;
 	int slot = kernel_dds();
 	int vslot = kernel_voice_sim();
+	int nmode = kernel_5g_mode();
 	NSDictionary *was;
 
 	if (!data_off_restored) {
@@ -285,11 +357,18 @@ data_off_keep(void)
 	was = [NSDictionary dictionaryWithContentsOfFile:DATA_OFF_FILE];
 	if (was != nil && [[was objectForKey:@"MobileDataOff"] boolValue] == off &&
 	    [[was objectForKey:@"DataSlot"] intValue] == slot &&
-	    [[was objectForKey:@"VoiceSlot"] intValue] == vslot) {
+	    [[was objectForKey:@"VoiceSlot"] intValue] == vslot &&
+	    [[was objectForKey:@"NetworkMode"] intValue] == nmode) {
 		return;
 	}
-	if ([@{ @"MobileDataOff": @(off), @"DataSlot": @(slot), @"VoiceSlot": @(vslot) } writeToFile:DATA_OFF_FILE atomically:YES]) {
-		say("cellular state kept: mobile data %s, data slot %d, voice slot %d", off ? "off" : "on", slot, vslot);
+	NSMutableDictionary *next = was ? [was mutableCopy] : [NSMutableDictionary dictionary];
+	[next setObject:@(off) forKey:@"MobileDataOff"];
+	[next setObject:@(slot) forKey:@"DataSlot"];
+	[next setObject:@(vslot) forKey:@"VoiceSlot"];
+	[next setObject:@(nmode) forKey:@"NetworkMode"];
+	if ([next writeToFile:DATA_OFF_FILE atomically:YES]) {
+		say("cellular state kept: mobile data %s, data slot %d, voice slot %d, 5g mode %d",
+		    off ? "off" : "on", slot, vslot, nmode);
 	} else {
 		say("cellular state NOT kept (%s could not be written)", DATA_OFF_FILE.UTF8String);
 	}
@@ -301,6 +380,7 @@ data_off_restore(void)
 	NSDictionary *kept = [NSDictionary dictionaryWithContentsOfFile:DATA_OFF_FILE];
 	int saved_slot = [[kept objectForKey:@"DataSlot"] intValue];
 	int saved_vslot = [[kept objectForKey:@"VoiceSlot"] intValue];
+	int saved_nmode = [[kept objectForKey:@"NetworkMode"] intValue];
 
 	if ([[kept objectForKey:@"MobileDataOff"] boolValue]) {
 		kernel_mode_set(MODE_DATA_OFF, YES, "SpringBoard started: mobile data was off before the restart");
@@ -312,6 +392,9 @@ data_off_restore(void)
 	}
 	if (saved_vslot == 2) {
 		kernel_voice_sim_set(2, "SpringBoard started: restored saved voice slot 2");
+	}
+	if (saved_nmode == 1 || saved_nmode == 2) {
+		kernel_5g_mode_set(saved_nmode, "SpringBoard started: restored saved 5G/4G mode");
 	}
 	data_off_restored = YES;
 }
@@ -583,15 +666,54 @@ hakios_top_vc(void)
 	return vc;
 }
 
+static void
+reload_cellular_row(id host, id spec)
+{
+	if (host == nil) return;
+	void (^doReload)(void) = ^{
+		if (spec != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:animated:")]) {
+			((void (*)(id, SEL, id, BOOL))objc_msgSend)(host, sel_registerName("reloadSpecifier:animated:"), spec, YES);
+		} else if (spec != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), spec);
+		}
+		if ([host respondsToSelector:sel_registerName("reloadSpecifiers")]) {
+			((void (*)(id, SEL))objc_msgSend)(host, sel_registerName("reloadSpecifiers"));
+		}
+	};
+	dispatch_async(dispatch_get_main_queue(), doReload);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), doReload);
+}
+
+static IMP orig_psui_view_will_appear;
+static void
+my_psui_view_will_appear(id self, SEL _cmd, BOOL animated)
+{
+	if (orig_psui_view_will_appear != NULL) {
+		((void (*)(id, SEL, BOOL))orig_psui_view_will_appear)(self, _cmd, animated);
+	}
+	if ([self respondsToSelector:sel_registerName("reloadSpecifiers")]) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("reloadSpecifiers"));
+		});
+	}
+}
+
 static void cellular_mode_changed(void);
 
 @interface HakiosDDSSwitcher : NSObject
 + (instancetype)shared;
 - (id)currentDataSimValue:(id)specifier;
 - (id)currentVoiceSimValue:(id)specifier;
+- (id)current5GModeValue:(id)specifier;
+- (id)currentSim1LineValue:(id)specifier;
+- (id)currentSim2LineValue:(id)specifier;
 - (void)openDataSimPickerFromSpecifier:(id)specifier;
 - (void)openVoiceSimPickerFromSpecifier:(id)specifier;
+- (void)open5GModePickerFromSpecifier:(id)specifier;
+- (void)openSim1PhoneEditorFromSpecifier:(id)specifier;
+- (void)openSim2PhoneEditorFromSpecifier:(id)specifier;
 - (void)handleCCLongPress:(UILongPressGestureRecognizer *)gr;
+- (void)handleCCTapMenu:(id)sender;
 @end
 
 @implementation HakiosDDSSwitcher
@@ -615,6 +737,95 @@ static void cellular_mode_changed(void);
 	return sim_slot_display_name(kernel_voice_sim());
 }
 
+- (id)current5GModeValue:(id)specifier
+{
+	(void)specifier;
+	return network_mode_display_name(kernel_5g_mode());
+}
+
+- (id)currentSim1LineValue:(id)specifier
+{
+	(void)specifier;
+	NSString *p = saved_sim_phone(1);
+	return p.length > 0 ? p : HTEXT(@"轻点设置本机号码", @"Tap to set number");
+}
+
+- (id)currentSim2LineValue:(id)specifier
+{
+	(void)specifier;
+	NSString *p = saved_sim_phone(2);
+	return p.length > 0 ? p : HTEXT(@"轻点设置本机号码", @"Tap to set number");
+}
+
+static void
+add_sheet_action(UIAlertController *sheet, NSString *title, UIAlertActionStyle style, BOOL checked, void (^handler)(UIAlertAction *))
+{
+	UIAlertAction *act = [UIAlertAction actionWithTitle:title style:style handler:handler];
+	if (checked) {
+		@try {
+			[act setValue:@YES forKey:@"checked"];
+		} @catch (NSException *e) {
+			(void)e;
+		}
+	}
+	[sheet addAction:act];
+}
+
+- (void)present5GModePickerWithHost:(id)host specifier:(id)spec
+{
+	UIViewController *presenter = [host isKindOfClass:[UIViewController class]] ? (UIViewController *)host : hakios_top_vc();
+	if (presenter == nil) return;
+	int cur = kernel_5g_mode();
+	NSString *msg = [NSString stringWithFormat:HTEXT(@"当前：%@", @"Current: %@"), network_mode_display_name(cur)];
+	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:HTEXT(@"语音与数据", @"Voice & Data")
+	                                                               message:msg
+	                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+	void (^pickMode)(int) = ^(int mode) {
+		kernel_5g_mode_set(mode, "Settings: 5G/4G mode picker");
+		reload_cellular_row(host, spec);
+	};
+	add_sheet_action(sheet, HTEXT(@"启用 5G (SA+NSA)", @"5G On (SA+NSA)"), UIAlertActionStyleDefault, cur == 0, ^(UIAlertAction *a) {
+		(void)a; pickMode(0);
+	});
+	add_sheet_action(sheet, HTEXT(@"自动 5G (NSA+4G)", @"5G Auto (NSA+4G)"), UIAlertActionStyleDefault, cur == 1, ^(UIAlertAction *a) {
+		(void)a; pickMode(1);
+	});
+	add_sheet_action(sheet, HTEXT(@"仅 4G (LTE)", @"LTE Only"), UIAlertActionStyleDefault, cur == 2, ^(UIAlertAction *a) {
+		(void)a; pickMode(2);
+	});
+	[sheet addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	if (sheet.popoverPresentationController != nil && presenter.view != nil) {
+		sheet.popoverPresentationController.sourceView = presenter.view;
+		sheet.popoverPresentationController.sourceRect = CGRectMake(presenter.view.bounds.size.width / 2.0,
+		    presenter.view.bounds.size.height / 2.0, 1, 1);
+	}
+	[presenter presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentPhoneEditorForSlot:(int)slot host:(id)host specifier:(id)spec
+{
+	UIViewController *presenter = [host isKindOfClass:[UIViewController class]] ? (UIViewController *)host : hakios_top_vc();
+	if (presenter == nil) return;
+	NSString *title = sim_slot_display_name(slot);
+	NSString *cur = saved_sim_phone(slot);
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+	                                                               message:HTEXT(@"输入或修改该卡的本机号码（仅本地展示）", @"Enter phone number for this SIM")
+	                                                        preferredStyle:UIAlertControllerStyleAlert];
+	[alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+		tf.placeholder = HTEXT(@"例如 13800138000", @"Phone number");
+		tf.text = cur;
+		tf.keyboardType = UIKeyboardTypePhonePad;
+		tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+	}];
+	[alert addAction:[UIAlertAction actionWithTitle:HTEXT(@"保存", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		(void)a;
+		save_sim_phone(slot, alert.textFields.firstObject.text ?: @"");
+		reload_cellular_row(host, spec);
+	}]];
+	[alert addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	[presenter presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)presentVoicePickerWithHost:(id)host specifier:(id)spec
 {
 	UIViewController *presenter = [host isKindOfClass:[UIViewController class]] ? (UIViewController *)host : hakios_top_vc();
@@ -623,24 +834,20 @@ static void cellular_mode_changed(void);
 		return;
 	}
 	int curV = kernel_voice_sim();
-	NSString *msg = [NSString stringWithFormat:HTEXT(@"当前拨号卡：%@", @"Calls: %@"), sim_slot_display_name(curV)];
+	NSString *msg = [NSString stringWithFormat:HTEXT(@"当前：%@", @"Current: %@"), sim_slot_display_name(curV)];
 	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:HTEXT(@"默认语音号码", @"Default Voice Number")
 	                                                               message:msg
 	                                                        preferredStyle:UIAlertControllerStyleActionSheet];
 	void (^pickVoice)(int) = ^(int slot) {
 		kernel_voice_sim_set(slot, "Settings: Voice SIM picker");
-		if (host != nil && spec != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
-			((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), spec);
-		}
+		reload_cellular_row(host, spec);
 	};
-	NSString *v1 = [NSString stringWithFormat:@"%@%@", sim_slot_display_name(1), (curV == 1) ? @"  ✓" : @""];
-	NSString *v2 = [NSString stringWithFormat:@"%@%@", sim_slot_display_name(2), (curV == 2) ? @"  ✓" : @""];
-	[sheet addAction:[UIAlertAction actionWithTitle:v1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+	add_sheet_action(sheet, sim_slot_display_name(1), UIAlertActionStyleDefault, curV == 1, ^(UIAlertAction *a) {
 		(void)a; pickVoice(1);
-	}]];
-	[sheet addAction:[UIAlertAction actionWithTitle:v2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+	});
+	add_sheet_action(sheet, sim_slot_display_name(2), UIAlertActionStyleDefault, curV == 2, ^(UIAlertAction *a) {
 		(void)a; pickVoice(2);
-	}]];
+	});
 	[sheet addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
 	if (sheet.popoverPresentationController != nil && presenter.view != nil) {
 		sheet.popoverPresentationController.sourceView = presenter.view;
@@ -658,16 +865,9 @@ static void cellular_mode_changed(void);
 		return;
 	}
 	int cur = kernel_dds();
-	int curV = kernel_voice_sim();
 	BOOL on = data_switch_on();
-	NSString *msg;
-	if (fromCC) {
-		msg = [NSString stringWithFormat:HTEXT(@"当前数据卡：%@\n当前拨号卡：%@", @"Data: %@\nCalls: %@"),
-		    on ? sim_slot_display_name(cur) : HTEXT(@"已关闭", @"Off"), sim_slot_display_name(curV)];
-	} else {
-		msg = on ? [NSString stringWithFormat:HTEXT(@"当前数据卡：%@", @"Data: %@"), sim_slot_display_name(cur)] : HTEXT(@"蜂窝数据当前已关闭", @"Cellular data is off");
-	}
-	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:(fromCC ? HTEXT(@"双卡数据与拨号", @"Data and Calls") : HTEXT(@"切换蜂窝数据卡", @"Cellular Data SIM"))
+	NSString *msg = on ? [NSString stringWithFormat:HTEXT(@"当前：%@", @"Current: %@"), sim_slot_display_name(cur)] : HTEXT(@"蜂窝数据当前已关闭", @"Cellular data is off");
+	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:HTEXT(@"切换蜂窝数据卡", @"Cellular Data SIM")
 	                                                               message:msg
 	                                                        preferredStyle:UIAlertControllerStyleActionSheet];
 	void (^pickSlot)(int) = ^(int slot) {
@@ -675,34 +875,20 @@ static void cellular_mode_changed(void);
 			data_switch_set(YES, fromCC ? "Control Center: enable data on slot switch" : "Settings: enable data on slot switch");
 		}
 		kernel_dds_set(slot, fromCC ? "Control Center: DDS picker" : "Settings: DDS picker");
-		if (host != nil && spec != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
-			((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), spec);
-		}
+		reload_cellular_row(host, spec);
 		if (fromCC) {
 			cellular_mode_changed();
 		}
 	};
-	NSString *t1 = [NSString stringWithFormat:@"%@%@%@", fromCC ? HTEXT(@"数据：", @"Data: ") : @"", sim_slot_display_name(1), (on && cur == 1) ? @"  ✓" : @""];
-	NSString *t2 = [NSString stringWithFormat:@"%@%@%@", fromCC ? HTEXT(@"数据：", @"Data: ") : @"", sim_slot_display_name(2), (on && cur == 2) ? @"  ✓" : @""];
-	[sheet addAction:[UIAlertAction actionWithTitle:t1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+	NSString *t1 = sim_slot_display_name(1);
+	NSString *t2 = sim_slot_display_name(2);
+	add_sheet_action(sheet, t1, UIAlertActionStyleDefault, on && cur == 1, ^(UIAlertAction *a) {
 		(void)a; pickSlot(1);
-	}]];
-	[sheet addAction:[UIAlertAction actionWithTitle:t2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+	});
+	add_sheet_action(sheet, t2, UIAlertActionStyleDefault, on && cur == 2, ^(UIAlertAction *a) {
 		(void)a; pickSlot(2);
-	}]];
+	});
 	if (fromCC) {
-		NSString *v1 = [NSString stringWithFormat:HTEXT(@"拨号：%@%@", @"Calls: %@%@"), sim_slot_display_name(1), (curV == 1) ? @"  ✓" : @""];
-		NSString *v2 = [NSString stringWithFormat:HTEXT(@"拨号：%@%@", @"Calls: %@%@"), sim_slot_display_name(2), (curV == 2) ? @"  ✓" : @""];
-		[sheet addAction:[UIAlertAction actionWithTitle:v1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-			(void)a;
-			kernel_voice_sim_set(1, "Control Center: Voice SIM picker");
-			cellular_mode_changed();
-		}]];
-		[sheet addAction:[UIAlertAction actionWithTitle:v2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-			(void)a;
-			kernel_voice_sim_set(2, "Control Center: Voice SIM picker");
-			cellular_mode_changed();
-		}]];
 		NSString *toggleTitle = on ? HTEXT(@"关闭蜂窝数据", @"Turn Off Cellular Data") : HTEXT(@"开启蜂窝数据", @"Turn On Cellular Data");
 		[sheet addAction:[UIAlertAction actionWithTitle:toggleTitle
 		                                          style:on ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault
@@ -735,11 +921,40 @@ static void cellular_mode_changed(void);
 	[self presentVoicePickerWithHost:host specifier:specifier];
 }
 
+- (void)open5GModePickerFromSpecifier:(id)specifier
+{
+	id host = [specifier respondsToSelector:sel_registerName("propertyForKey:")] ?
+	    ((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"), @"hakiosHost") : nil;
+	[self present5GModePickerWithHost:host specifier:specifier];
+}
+
+- (void)openSim1PhoneEditorFromSpecifier:(id)specifier
+{
+	id host = [specifier respondsToSelector:sel_registerName("propertyForKey:")] ?
+	    ((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"), @"hakiosHost") : nil;
+	[self presentPhoneEditorForSlot:1 host:host specifier:specifier];
+}
+
+- (void)openSim2PhoneEditorFromSpecifier:(id)specifier
+{
+	id host = [specifier respondsToSelector:sel_registerName("propertyForKey:")] ?
+	    ((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"), @"hakiosHost") : nil;
+	[self presentPhoneEditorForSlot:2 host:host specifier:specifier];
+}
+
 - (void)handleCCLongPress:(UILongPressGestureRecognizer *)gr
 {
 	if (gr.state != UIGestureRecognizerStateBegan) return;
 	if (!sim2_active()) return;
 	say("Control Center: long-press DDS switcher triggered");
+	[self presentPickerWithHost:nil specifier:nil fromCC:YES];
+}
+
+- (void)handleCCTapMenu:(id)sender
+{
+	(void)sender;
+	if (!sim2_active()) return;
+	say("Control Center: right-side tap DDS switcher triggered");
 	[self presentPickerWithHost:nil specifier:nil fromCC:YES];
 }
 @end
@@ -776,29 +991,47 @@ w_obj(id self, SEL _cmd)
 		if (said++ < 2) say("DSDS: second SIM line added to subscriptionContexts (sim2_active=%d)", sim2_active());
 		r = [(NSArray *)r arrayByAddingObject:second_context()];
 	}
-	/* In Settings > Cellular, add guaranteed "蜂窝数据卡" & "默认语音号码" selector rows right under MOBILE_DATA_SETTINGS when SIM2 is registered */
+	/* In Settings > Cellular, add 5G/4G switch, dual-SIM rows & editable phone numbers, and remove redundant stock My Number row */
 	if (w != NULL && strcmp(w->cls, "PSUICellularController") == 0 && strcmp(w->sel, "specifiers") == 0 &&
-	    sim2_active() && [r isKindOfClass:[NSArray class]]) {
-		BOOL has_dds = NO, has_voice = NO;
+	    [r isKindOfClass:[NSArray class]]) {
+		static BOOL psui_appear_hooked;
+		if (!psui_appear_hooked) {
+			psui_appear_hooked = YES;
+			hook_one([self class], "viewWillAppear:", "v20@0:8B16",
+			    (IMP)my_psui_view_will_appear, &orig_psui_view_will_appear);
+		}
+		BOOL has_dds = NO, has_voice = NO, has_5g = NO, has_sim_grp = NO;
+		BOOL dsds = sim2_active();
 		NSUInteger insertIdx = NSNotFound;
+		NSUInteger simInsertIdx = NSNotFound;
+		NSInteger myNumberIdx = -1;
 		NSArray *arr = (NSArray *)r;
 		for (NSUInteger i = 0; i < arr.count; i++) {
 			id s = arr[i];
 			id ident = [s respondsToSelector:@selector(identifier)] ? [s performSelector:@selector(identifier)] : nil;
+			NSString *sname = [s respondsToSelector:@selector(name)] ? [s performSelector:@selector(name)] : nil;
 			if ([ident isEqual:@"HAKIOS_DDS_PICKER"]) has_dds = YES;
 			if ([ident isEqual:@"HAKIOS_VOICE_PICKER"]) has_voice = YES;
+			if ([ident isEqual:@"HAKIOS_5G_MODE_PICKER"]) has_5g = YES;
+			if ([ident isEqual:@"HAKIOS_SIM_LINES_GROUP"]) has_sim_grp = YES;
 			if ([ident isEqual:@"MOBILE_DATA_SETTINGS"]) {
 				insertIdx = i + 1;
+			}
+			if ([ident isEqual:@"MY_NUMBER"] || ([sname isKindOfClass:[NSString class]] &&
+			    ([sname isEqualToString:@"本机号码"] || [sname isEqualToString:@"My Number"]))) {
+				myNumberIdx = (NSInteger)i;
+				simInsertIdx = i + 1;
 			}
 		}
 		Class psSpec = objc_getClass("PSSpecifier");
 		SEL mk = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
-		if ((!has_dds || !has_voice) && psSpec != Nil && [psSpec respondsToSelector:mk]) {
+		SEL mkGrp = sel_registerName("groupSpecifierWithID:name:");
+		if ((!has_5g || (dsds && (!has_sim_grp || !has_dds || !has_voice))) && psSpec != Nil && [psSpec respondsToSelector:mk]) {
 			if (insertIdx == NSNotFound || insertIdx > arr.count) {
 				insertIdx = arr.count > 2 ? 2 : arr.count;
 			}
 			NSMutableArray *toAdd = [NSMutableArray array];
-			if (!has_dds) {
+			if (dsds && !has_dds) {
 				id spec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
 				    psSpec, mk, HTEXT(@"蜂窝数据卡", @"Cellular Data SIM"), [HakiosDDSSwitcher shared], NULL,
 				    @selector(currentDataSimValue:), Nil, 2 /* PSLinkListCell */, Nil);
@@ -817,7 +1050,7 @@ w_obj(id self, SEL _cmd)
 					[toAdd addObject:spec];
 				}
 			}
-			if (!has_voice) {
+			if (dsds && !has_voice) {
 				id vspec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
 				    psSpec, mk, HTEXT(@"默认语音号码", @"Default Voice Number"), [HakiosDDSSwitcher shared], NULL,
 				    @selector(currentVoiceSimValue:), Nil, 2 /* PSLinkListCell */, Nil);
@@ -836,36 +1069,113 @@ w_obj(id self, SEL _cmd)
 					[toAdd addObject:vspec];
 				}
 			}
+			if (!has_5g) {
+				id mspec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
+				    psSpec, mk, HTEXT(@"语音与数据", @"Voice & Data"), [HakiosDDSSwitcher shared], NULL,
+				    @selector(current5GModeValue:), Nil, 2 /* PSLinkListCell */, Nil);
+				if (mspec != nil) {
+					if ([mspec respondsToSelector:sel_registerName("setIdentifier:")]) {
+						((void (*)(id, SEL, id))objc_msgSend)(mspec, sel_registerName("setIdentifier:"), @"HAKIOS_5G_MODE_PICKER");
+					}
+					if ([mspec respondsToSelector:sel_registerName("setButtonAction:")]) {
+						((void (*)(id, SEL, SEL))objc_msgSend)(mspec, sel_registerName("setButtonAction:"),
+						    @selector(open5GModePickerFromSpecifier:));
+					}
+					if ([mspec respondsToSelector:sel_registerName("setProperty:forKey:")]) {
+						((void (*)(id, SEL, id, id))objc_msgSend)(mspec, sel_registerName("setProperty:forKey:"), self, @"hakiosHost");
+						((void (*)(id, SEL, id, id))objc_msgSend)(mspec, sel_registerName("setProperty:forKey:"), @YES, @"enabled");
+					}
+					[toAdd addObject:mspec];
+				}
+			}
+			NSMutableArray *mut = [r isKindOfClass:[NSMutableArray class]] ? (NSMutableArray *)r : [NSMutableArray arrayWithArray:arr];
 			if (toAdd.count > 0) {
-				static int dds_ins_said;
-				if ([r isKindOfClass:[NSMutableArray class]]) {
-					NSUInteger pos = insertIdx;
-					for (id sp in toAdd) {
-						[(NSMutableArray *)r insertObject:sp atIndex:pos++];
+				NSUInteger pos = insertIdx;
+				for (id sp in toAdd) {
+					[mut insertObject:sp atIndex:pos++];
+					if (simInsertIdx != NSNotFound && simInsertIdx >= insertIdx) simInsertIdx++;
+				}
+			}
+			if (dsds && !has_sim_grp) {
+				NSMutableArray *simSpecs = [NSMutableArray array];
+				id grp = [psSpec respondsToSelector:mkGrp] ?
+				    ((id (*)(id, SEL, id, id))objc_msgSend)(psSpec, mkGrp, @"HAKIOS_SIM_LINES_GROUP", HTEXT(@"SIM 卡与本机号码", @"SIMs & Numbers")) : nil;
+				if (grp != nil) [simSpecs addObject:grp];
+				id s1 = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
+				    psSpec, mk, sim_slot_display_name(1), [HakiosDDSSwitcher shared], NULL,
+				    @selector(currentSim1LineValue:), Nil, 2 /* PSLinkListCell */, Nil);
+				if (s1 != nil) {
+					if ([s1 respondsToSelector:sel_registerName("setIdentifier:")]) {
+						((void (*)(id, SEL, id))objc_msgSend)(s1, sel_registerName("setIdentifier:"), @"HAKIOS_SIM1_LINE");
 					}
-					if (dds_ins_said++ < 3) {
-						say("Settings: inserted %lu SIM picker row(s) in-place at index %lu (count=%lu)",
-						    (unsigned long)toAdd.count, (unsigned long)insertIdx, (unsigned long)[(NSMutableArray *)r count]);
+					if ([s1 respondsToSelector:sel_registerName("setButtonAction:")]) {
+						((void (*)(id, SEL, SEL))objc_msgSend)(s1, sel_registerName("setButtonAction:"),
+						    @selector(openSim1PhoneEditorFromSpecifier:));
 					}
-				} else {
-					NSMutableArray *mut = [NSMutableArray arrayWithArray:arr];
-					NSUInteger pos = insertIdx;
-					for (id sp in toAdd) {
-						[mut insertObject:sp atIndex:pos++];
+					if ([s1 respondsToSelector:sel_registerName("setProperty:forKey:")]) {
+						((void (*)(id, SEL, id, id))objc_msgSend)(s1, sel_registerName("setProperty:forKey:"), self, @"hakiosHost");
+						((void (*)(id, SEL, id, id))objc_msgSend)(s1, sel_registerName("setProperty:forKey:"), @YES, @"enabled");
 					}
-					Ivar iv = class_getInstanceVariable([self class], "_specifiers");
-					if (iv != NULL) {
-						id prev = object_getIvar(self, iv);
-						[mut retain];
-						object_setIvar(self, iv, mut);
-						[prev release];
-					}
-					r = mut;
-					if (dds_ins_said++ < 3) {
-						say("Settings: inserted %lu SIM picker row(s) via _specifiers ivar at index %lu (count=%lu)",
-						    (unsigned long)toAdd.count, (unsigned long)insertIdx, (unsigned long)mut.count);
+					[simSpecs addObject:s1];
+				}
+				if (dsds) {
+					id s2 = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
+					    psSpec, mk, sim_slot_display_name(2), [HakiosDDSSwitcher shared], NULL,
+					    @selector(currentSim2LineValue:), Nil, 2 /* PSLinkListCell */, Nil);
+					if (s2 != nil) {
+						if ([s2 respondsToSelector:sel_registerName("setIdentifier:")]) {
+							((void (*)(id, SEL, id))objc_msgSend)(s2, sel_registerName("setIdentifier:"), @"HAKIOS_SIM2_LINE");
+						}
+						if ([s2 respondsToSelector:sel_registerName("setButtonAction:")]) {
+							((void (*)(id, SEL, SEL))objc_msgSend)(s2, sel_registerName("setButtonAction:"),
+							    @selector(openSim2PhoneEditorFromSpecifier:));
+						}
+						if ([s2 respondsToSelector:sel_registerName("setProperty:forKey:")]) {
+							((void (*)(id, SEL, id, id))objc_msgSend)(s2, sel_registerName("setProperty:forKey:"), self, @"hakiosHost");
+							((void (*)(id, SEL, id, id))objc_msgSend)(s2, sel_registerName("setProperty:forKey:"), @YES, @"enabled");
+						}
+						[simSpecs addObject:s2];
 					}
 				}
+				NSUInteger spos = (simInsertIdx != NSNotFound && simInsertIdx <= mut.count) ?
+				    simInsertIdx : (insertIdx + toAdd.count);
+				for (id sp in simSpecs) {
+					[mut insertObject:sp atIndex:spos++];
+				}
+			}
+			if (dsds && myNumberIdx >= 0) {
+				NSInteger delIdx = -1;
+				for (NSInteger j = 0; j < (NSInteger)mut.count; j++) {
+					id sp = mut[(NSUInteger)j];
+					id ident = [sp respondsToSelector:@selector(identifier)] ? [sp performSelector:@selector(identifier)] : nil;
+					NSString *sname = [sp respondsToSelector:@selector(name)] ? [sp performSelector:@selector(name)] : nil;
+					if ([ident isEqual:@"MY_NUMBER"] || ([sname isKindOfClass:[NSString class]] &&
+					    ([sname isEqualToString:@"本机号码"] || [sname isEqualToString:@"My Number"]))) {
+						delIdx = j;
+						break;
+					}
+				}
+				if (delIdx >= 0) {
+					[mut removeObjectAtIndex:(NSUInteger)delIdx];
+					if (delIdx > 0) {
+						id prevSp = mut[(NSUInteger)(delIdx - 1)];
+						long long cellType = [prevSp respondsToSelector:@selector(cellType)] ?
+						    ((long long (*)(id, SEL))objc_msgSend)(prevSp, @selector(cellType)) : -1;
+						if (cellType == 0) {
+							[mut removeObjectAtIndex:(NSUInteger)(delIdx - 1)];
+						}
+					}
+				}
+			}
+			if (mut != r) {
+				Ivar iv = class_getInstanceVariable([self class], "_specifiers");
+				if (iv != NULL) {
+					id prev = object_getIvar(self, iv);
+					[mut retain];
+					object_setIvar(self, iv, mut);
+					[prev release];
+				}
+				r = mut;
 			}
 		}
 	}
@@ -2471,14 +2781,53 @@ static void
 cc27_attach_dds_gesture(id view)
 {
 	static char kGestureKey;
+	static char kMenuBtnKey;
+	static char kChevKey;
 
 	if (![view isKindOfClass:[UIView class]]) return;
-	if (objc_getAssociatedObject(view, &kGestureKey) != nil) return;
-	UILongPressGestureRecognizer *lp = [[[UILongPressGestureRecognizer alloc]
-	    initWithTarget:[HakiosDDSSwitcher shared] action:@selector(handleCCLongPress:)] autorelease];
-	lp.minimumPressDuration = 0.45;
-	[(UIView *)view addGestureRecognizer:lp];
-	objc_setAssociatedObject(view, &kGestureKey, lp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	UIView *v = (UIView *)view;
+	if (objc_getAssociatedObject(v, &kGestureKey) == nil) {
+		UILongPressGestureRecognizer *lp = [[[UILongPressGestureRecognizer alloc]
+		    initWithTarget:[HakiosDDSSwitcher shared] action:@selector(handleCCLongPress:)] autorelease];
+		lp.minimumPressDuration = 0.45;
+		[v addGestureRecognizer:lp];
+		objc_setAssociatedObject(v, &kGestureKey, lp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	if (strstr(object_getClassName(v), "ControlTemplateView") != NULL && objc_getAssociatedObject(v, &kMenuBtnKey) == nil) {
+		UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+		btn.translatesAutoresizingMaskIntoConstraints = NO;
+		[btn addTarget:[HakiosDDSSwitcher shared] action:@selector(handleCCTapMenu:) forControlEvents:UIControlEventTouchUpInside];
+		[v addSubview:btn];
+		[NSLayoutConstraint activateConstraints:@[
+			[btn.leadingAnchor constraintEqualToAnchor:v.leadingAnchor],
+			[btn.trailingAnchor constraintEqualToAnchor:v.trailingAnchor],
+			[btn.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
+			[btn.heightAnchor constraintEqualToAnchor:v.heightAnchor multiplier:0.52]
+		]];
+		objc_setAssociatedObject(v, &kMenuBtnKey, btn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	if (strstr(object_getClassName(v), "ControlTemplateView") != NULL && objc_getAssociatedObject(v, &kChevKey) == nil) {
+		UIImage *chev = [UIImage respondsToSelector:@selector(systemImageNamed:)] ?
+		    [UIImage systemImageNamed:@"chevron.up.chevron.down"] : nil;
+		if (chev != nil) {
+			if ([chev respondsToSelector:@selector(imageWithRenderingMode:)]) {
+				chev = [chev imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+			}
+			UIImageView *iv = [[[UIImageView alloc] initWithImage:chev] autorelease];
+			iv.translatesAutoresizingMaskIntoConstraints = NO;
+			iv.tintColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+			iv.contentMode = UIViewContentModeScaleAspectFit;
+			iv.userInteractionEnabled = NO;
+			[v addSubview:iv];
+			[NSLayoutConstraint activateConstraints:@[
+				[iv.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:51.0],
+				[iv.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-21.5],
+				[iv.widthAnchor constraintEqualToConstant:11.0],
+				[iv.heightAnchor constraintEqualToConstant:12.0]
+			]];
+			objc_setAssociatedObject(v, &kChevKey, iv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		}
+	}
 }
 
 static void

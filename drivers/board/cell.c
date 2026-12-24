@@ -328,7 +328,7 @@ cell_transmit(mbuf_t packet, size_t length)
 	return ok;
 }
 
-extern void hakios_mpss_ims_packet(const uint8_t *packet, size_t length);   /* (12-09 ims7) mux-2 ND */
+extern void hakios_mpss_ims_packet(uint8_t mux, const uint8_t *packet, size_t length);   /* (12-09 ims7) mux-2/3 ND */
 extern void hakios_mpss_ims_after_poll(void);   /* (12-09 ims9) its NA, sent outside the poll's lock */
 extern void hakios_mpss_note(const char *line);        /* hakios.mpss.c: a line into the modem log's ring */
 
@@ -339,9 +339,9 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 	uint8_t frame[HAKIOS_NET_FRAME_MAX];
 	uint32_t version = length > 0 ? packet[0] >> 4 : 0;
 
-	/* (2026-12-09, ims7) mux 2 = the IMS connection: its ND (the modem's NS for our claimed address) answered in mpss.c */
+	/* (2026-12-09, ims7) mux 2/3 = SIM1/SIM2 IMS connections: their ND answered in mpss.c */
 	if (mux != CELL_MUX) {
-		hakios_mpss_ims_packet(packet, length);
+		hakios_mpss_ims_packet(mux, packet, length);
 	}
 	/* (another mux is another session's, one this interface does not stand for) */
 	if (mux != CELL_MUX || length < 20 || length + 14 > sizeof(frame) || (version != 4 && version != 6)) {

@@ -259,6 +259,96 @@ no_radio_no_signal(void)
 	    state.dbm, state.radio_interface);
 }
 
+/*
+ * (2026-12-23) SIM 1's client binds itself too. What is tested: it goes on by itself where the modem refuses the bind or
+ * never answers it, sends no 5G setting nobody chose, and sends a chosen one once it can; SIM 2's never goes on unbound.
+ */
+static unsigned sent_binds, sent_questions, sent_modes;
+static int a_port;
+
+static int
+modem_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t message = (uint16_t)(m[3] | m[4] << 8);
+
+	(void)port, (void)node, (void)to_port, (void)length;
+	if (message == 0x45) sent_binds++;
+	else if (message == 0x33) sent_modes++;
+	else if (message == 0x24) sent_questions++;
+	return 0;
+}
+
+static struct hakios_qrtr_port *
+modem_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *context)
+{
+	(void)receive, (void)server, (void)context;
+	return (struct hakios_qrtr_port *)&a_port;
+}
+
+static int
+modem_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
+{
+	(void)port, (void)service, (void)version, (void)instance;
+	return 0;
+}
+
+static void
+modem_close(struct hakios_qrtr_port *port)
+{
+	(void)port;
+}
+
+static const struct hakios_qrtr_ops modem = { .open = modem_open, .send = modem_send, .lookup = modem_lookup, .close = modem_close };
+
+static void
+bind_answer(struct hakios_nas_client *client, uint8_t result)
+{
+	const uint8_t m[14] = { 2, 1, 0, 0x45, 0, 7, 0, 2, 4, 0, result, 0, result ? 94 : 0, 0 };
+
+	nas_receive(client, 0, 7, m, sizeof(m));
+}
+
+static void
+bind_not_answered(void)
+{
+	static struct hakios_nas_client one, two;
+
+	CHECK(hakios_nas_client_open(&one, &modem, NULL, NULL) == 0 && hakios_nas_client_open_sub(&two, &modem, 1, NULL, NULL) == 0, "open");
+	nas_server(&one, true, 3, 1, 1, 0, 7);
+	nas_server(&two, true, 3, 1, 1, 0, 7);
+	CHECK(sent_binds == 2 && sent_questions == 0, "binds %u, questions %u", sent_binds, sent_questions);
+	CHECK(hakios_nas_client_poll(&one) == -1 && hakios_nas_client_poll(&one) == -1, "waits for the answer first");
+	CHECK(hakios_nas_client_poll(&one) == 0 && sent_questions == 1, "then goes on (questions %u)", sent_questions);
+	for (unsigned i = 0; i < 20; i++) CHECK(hakios_nas_client_poll(&two) == -1, "SIM 2 never asks unbound");
+	CHECK(sent_modes == 0, "no 5G setting sent (%u)", sent_modes);
+}
+
+static void
+bind_refused(void)
+{
+	static struct hakios_nas_client one;
+
+	CHECK(hakios_nas_client_open(&one, &modem, NULL, NULL) == 0, "open");
+	nas_server(&one, true, 3, 1, 1, 0, 7);
+	bind_answer(&one, 1);
+	CHECK(sent_binds == 2 && sent_questions == 0, "the longer form is tried (%u)", sent_binds);
+	bind_answer(&one, 1);
+	CHECK(sent_questions == 1 && sent_modes == 0, "goes on at once (questions %u, modes %u)", sent_questions, sent_modes);
+}
+
+static void
+bind_and_mode(void)
+{
+	static struct hakios_nas_client one;
+
+	CHECK(hakios_nas_client_open(&one, &modem, NULL, NULL) == 0, "open");
+	CHECK(hakios_nas_client_set_5g(&one, 3) == -1 && sent_modes == 0, "kept until there is a modem");
+	nas_server(&one, true, 3, 1, 1, 0, 7);
+	bind_answer(&one, 0);
+	CHECK(sent_modes == 1 && sent_questions == 1, "then sent once (modes %u, questions %u)", sent_modes, sent_questions);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -268,6 +358,7 @@ main(int argc, char **argv)
 		{ "utf16_control", utf16_control }, { "latin1_not_utf16", latin1_not_utf16 }, { "utf16_cut_whole", utf16_cut_whole },
 		{ "plmn_ucs2", plmn_ucs2 }, { "lte_stays_lte", lte_stays_lte }, { "offered_is_5g", offered_is_5g },
 		{ "measured_leg", measured_leg }, { "no_radio_no_signal", no_radio_no_signal },
+		{ "bind_not_answered", bind_not_answered }, { "bind_refused", bind_refused }, { "bind_and_mode", bind_and_mode },
 	};
 
 	if (argc < 2) {

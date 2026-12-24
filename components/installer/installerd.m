@@ -1087,10 +1087,11 @@ static int clear_model(void)
 	return 0;
 }
 
-/* run a tool with periodic progress heartbeats so UI never looks frozen */
+/* run a tool with periodic progress heartbeats so UI never looks frozen; when RESULT (may be nil) appears is said in the log */
 static int run_with_progress(NSArray<NSString *> *args, NSString *logFile, NSString *tmpdir,
-    int pStart, int pEnd, const char *label, NSString **output)
+    int pStart, int pEnd, const char *label, NSString *result, NSString **output)
 {
+	NSDate *began = [NSDate date];
 	pid_t pid = start_to_file(args, logFile, tmpdir, nil);
 	if (pid < 0) {
 		if (output) *output = @"could not start the tool";
@@ -1103,6 +1104,10 @@ static int run_with_progress(NSArray<NSString *> *args, NSString *logFile, NSStr
 		if (w == pid || (w < 0 && errno != EINTR)) break;
 		usleep(500000);
 		ticks++;
+		if (result != nil && access(result.fileSystemRepresentation, F_OK) == 0) {
+			say("get: unpacking began after %.1f s", -began.timeIntervalSinceNow);
+			result = nil;
+		}
 		if (ticks % 4 == 0 && cur < pEnd) {
 			cur++;
 			printf("progress %d %s\n", cur, label);
@@ -1137,7 +1142,14 @@ static int get_app(NSString *bid, long long size)
 	[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
 	NSString *log = [dir stringByAppendingPathComponent:@".ipatool.out"];
 
-	/* 1. download (0-55 %): the parts land in TMPDIR = dir, so what has arrived is the size of the folder */
+	/*
+	 * 1. download (1-74 %; the parts of the ring are what each step takes for an app of 1 GB: 111, 30 and 8 s). The parts land in
+	 * TMPDIR = dir, so what has arrived is the size of the folder. ipatool asks the store first, takes the file in parts, joins
+	 * them (its folder of parts goes away) and writes the package once more with its licence: each said in the log with its time.
+	 */
+	NSDate *began = [NSDate date];
+	BOOL first_said = NO, parts_seen = NO, parts_done = NO;
+	long long received = 0;
 	printf("progress 1 %s\n", HTEXTC("正在下载", "Downloading"));
 	pid_t pid = start_to_file(@[ ipatool, @"download", @"--bundle-identifier", bid, @"--output", dir, @"--purchase",
 		@"--non-interactive", @"--format", @"json" ], log, dir, nil);
@@ -1150,13 +1162,28 @@ static int get_app(NSString *bid, long long size)
 		pid_t w = waitpid(pid, &st, WNOHANG);
 		if (w == pid || (w < 0 && errno != EINTR)) break;
 		long long got = 0;
+		BOOL parts_now = NO;
 		NSDirectoryEnumerator *en = [fm enumeratorAtPath:dir];
 		for (NSString *n in en) {
 			if ([n hasPrefix:@".ipatool"]) continue;
+			if ([n hasSuffix:@".ipatool-parts"]) parts_now = YES;
 			got += [en.fileAttributes fileSize];
 		}
-		int pct = size > 0 ? (int)MIN(55, 1 + got * 54 / size) : 5;
-		if (pct != last) {
+		double after = -began.timeIntervalSinceNow;
+		if (!first_said && got > 0) {
+			first_said = YES;
+			say("get: the store answered, first bytes after %.1f s", after);
+		}
+		if (parts_now) {
+			parts_seen = YES;
+			received = MAX(received, got);
+		} else if (parts_seen && !parts_done) {
+			parts_done = YES;
+			say("get: received and joined after %.1f s (%lld MB)", after, received >> 20);
+		}
+		/* (no size from the catalog: it still moves, slower and slower) */
+		int pct = size > 0 ? (int)MIN(74, 1 + got * 73 / size) : (int)(1 + 73 * got / (got + (400ll << 20)));
+		if (pct > last) {       /* (never back: joining the parts and writing the package remove files) */
 			printf("progress %d %s\n", pct, HTEXTC("正在下载", "Downloading"));
 			last = pct;
 		}
@@ -1187,7 +1214,7 @@ static int get_app(NSString *bid, long long size)
 		NSString *slog = [dir stringByAppendingPathComponent:@".unfairplay-setup.out"];
 		NSString *so = nil;
 		int sr = run_with_progress(@[ ufp, @"setup", @"--enrollment", ENROLLMENT, @"--ipa", enc, @"--model-dir", MODEL_DIR ],
-		    slog, dir, 56, 64, HTEXTC("正在准备解密", "Preparing to decrypt"), &so);
+		    slog, dir, 74, 78, HTEXTC("正在准备解密", "Preparing to decrypt"), nil, &so);
 		say("unfairplay setup: rc=%d %s", sr, reason_of(so).UTF8String);
 		if (sr != 0 || !have_model()) {
 			[fm removeItemAtPath:MODEL_DIR error:nil];
@@ -1197,18 +1224,19 @@ static int get_app(NSString *bid, long long size)
 		}
 	}
 
-	/* 3. decrypt & unpack directly (65-78 %), zero intermediate decrypted.ipa; fallback to --output if running old binary */
+	/* 3. decrypt & unpack directly (75-93 %), zero intermediate decrypted.ipa; fallback to --output if running old binary */
 	NSString *unpackDir = [dir stringByAppendingPathComponent:@"unpacked"];
 	NSString *report = [dir stringByAppendingPathComponent:@".unfairplay-report.json"];
 	NSString *dlog = [dir stringByAppendingPathComponent:@".unfairplay-decrypt.out"];
 	NSString *dout = nil;
 	int dr = run_with_progress(@[ ufp, @"decrypt", @"--input", enc, @"--extract-dir", unpackDir, @"--report", report, @"--model", MODEL_DIR,
-		@"--force" ], dlog, dir, 65, 78, HTEXTC("正在解密并展开", "Decrypting and unpacking"), &dout);
+		@"--force" ], dlog, dir, 75, 93, HTEXTC("正在解密并展开", "Decrypting and unpacking"),
+	    [unpackDir stringByAppendingPathComponent:@"Payload"], &dout);
 	say("unfairplay decrypt(extract-dir): rc=%d %s", dr, reason_of(dout).UTF8String);
 	if (dr == 0 && [fm fileExistsAtPath:[unpackDir stringByAppendingPathComponent:@"Payload"]]) {
 		[fm removeItemAtPath:enc error:nil];
-		g_prog_base = 78;
-		g_prog_span = 22;
+		g_prog_base = 94;
+		g_prog_span = 6;
 		int ir = install_unpacked(unpackDir, bid, 0);
 		say("install %s (direct): rc=%d", bid.UTF8String, ir);
 		[fm removeItemAtPath:dir error:nil];
@@ -1219,7 +1247,7 @@ static int get_app(NSString *bid, long long size)
 		NSString *dec = [dir stringByAppendingPathComponent:@"decrypted.ipa"];
 		dout = nil;
 		dr = run_with_progress(@[ ufp, @"decrypt", @"--input", enc, @"--output", dec, @"--report", report, @"--model", MODEL_DIR,
-			@"--force" ], dlog, dir, 65, 74, HTEXTC("正在解密", "Decrypting"), &dout);
+			@"--force" ], dlog, dir, 75, 93, HTEXTC("正在解密", "Decrypting"), nil, &dout);
 		say("unfairplay decrypt(fallback): rc=%d %s", dr, reason_of(dout).UTF8String);
 		if (dr != 0 || ![fm fileExistsAtPath:dec]) {
 			printf("error %s%s\n", HTEXTC("应用解密失败：", "Could not decrypt the app: "), reason_of(dout).UTF8String);
@@ -1227,8 +1255,8 @@ static int get_app(NSString *bid, long long size)
 			return 1;
 		}
 		[fm removeItemAtPath:enc error:nil];
-		g_prog_base = 75;
-		g_prog_span = 25;
+		g_prog_base = 94;
+		g_prog_span = 6;
 		int ir = install(dec);
 		say("install %s: rc=%d", bid.UTF8String, ir);
 		[fm removeItemAtPath:dir error:nil];
@@ -2052,6 +2080,147 @@ static void cleanup_stale(void)
 	say("cleanup: %llu MB freed; /var now has %llu MB free", freed >> 20, [fs[NSFileSystemFreeSize] unsignedLongLongValue] >> 20);
 }
 
+/*
+ * The apps that packages bring (Sileo: Filza ...). They land in the prefix's Applications folder and their package runs
+ * "uicache -p", whose call only logs and answers NO on iOS 27 (register_app_once): the package was installed and its icon never
+ * came. Each one is copied into a bundle container of its own, as an IPA's app is, with the owners and modes of its files (a
+ * set-user-ID helper is of no use without), and registered from there. Again when the package's version of it changes. An app of
+ * the system's own Applications (Sileo) has its icon already; one installed from an IPA is not touched. After the package is
+ * removed the copy stays until it is deleted on the Home Screen.
+ */
+#define PREFIX_APPS @"/var/jb/Applications"
+#define PREFIX_MARK @".hakios-from-prefix"
+#define PREFIX_TRY  @"/var/hakios/prefix-app-trying"
+
+/* what tells one version of an app from another: its Info.plist, and its program's size and time */
+static NSString *prefix_stamp(NSString *app)
+{
+	NSData *plist = [NSData dataWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
+	NSDictionary *info = plist != nil ? [NSPropertyListSerialization propertyListWithData:plist options:0 format:NULL error:nil] : nil;
+	NSString *exe = [info isKindOfClass:[NSDictionary class]] ? info[@"CFBundleExecutable"] : nil;
+	struct stat st;
+	if (![exe isKindOfClass:[NSString class]] ||
+	    stat([app stringByAppendingPathComponent:exe].fileSystemRepresentation, &st) != 0 || st.st_size == 0) return nil;
+	return [NSString stringWithFormat:@"%@ %@ %lu %08lx %lld %ld", info[@"CFBundleIdentifier"], info[@"CFBundleVersion"],
+	    (unsigned long)plist.length, (unsigned long)crc32(0, plist.bytes, (uInt)plist.length), (long long)st.st_size,
+	    (long)st.st_mtimespec.tv_sec];
+}
+
+/* TO has FROM's owners and modes, itself and all in it (a copy has root's, and no set-user-ID bit) */
+static BOOL same_owners(NSString *from, NSString *to)
+{
+	NSMutableArray *all = [NSMutableArray arrayWithObject:@""];
+	[all addObjectsFromArray:[[NSFileManager defaultManager] subpathsOfDirectoryAtPath:from error:nil] ?: @[]];
+	for (NSString *rel in all) {
+		const char *a = [from stringByAppendingPathComponent:rel].fileSystemRepresentation;
+		const char *b = [to stringByAppendingPathComponent:rel].fileSystemRepresentation;
+		struct stat st;
+		if (lstat(a, &st) != 0 || lchown(b, st.st_uid, st.st_gid) != 0) return NO;
+		if (!S_ISLNK(st.st_mode) && chmod(b, st.st_mode & 07777) != 0) return NO;
+	}
+	return YES;
+}
+
+static void prefix_app(NSString *name)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *app = [PREFIX_APPS stringByAppendingPathComponent:name].stringByResolvingSymlinksInPath;
+	NSString *stamp = prefix_stamp(app);
+	NSString *bid = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleIdentifier"];
+	if (stamp == nil || ![bid isKindOfClass:[NSString class]] || !good_bundle_id(bid)) {
+		say("package app %s: not whole, left alone", name.UTF8String);
+		return;
+	}
+	NSString *container = container_of(bid);
+	NSString *mark = [container stringByAppendingPathComponent:PREFIX_MARK];
+	if (container != nil) {
+		if (![fm fileExistsAtPath:mark]) return;        /* (an IPA's) */
+		if ([[NSString stringWithContentsOfFile:mark encoding:NSUTF8StringEncoding error:nil] isEqualToString:stamp]) return;
+	}
+	/* a start that this app's registration stopped is not stopped by it again at once */
+	if ([[NSString stringWithContentsOfFile:PREFIX_TRY encoding:NSUTF8StringEncoding error:nil] isEqualToString:stamp]) {
+		say("package app %s: its last registration never ended: not tried this time", bid.UTF8String);
+		[fm removeItemAtPath:PREFIX_TRY error:nil];
+		return;
+	}
+	BOOL fresh = container == nil;
+	if (fresh) container = [APPS stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+	mark = [container stringByAppendingPathComponent:PREFIX_MARK];
+	NSString *dest = [container stringByAppendingPathComponent:name], *made = [container stringByAppendingPathComponent:@".new"];
+	NSError *e = nil;
+	[fm createDirectoryAtPath:container withIntermediateDirectories:YES attributes:nil error:nil];
+	[fm removeItemAtPath:made error:nil];
+	if (![fm copyItemAtPath:app toPath:made error:&e] || !same_owners(app, made)) {
+		say("package app %s: not copied: %s", bid.UTF8String, e != nil ? e.localizedDescription.UTF8String : strerror(errno));
+		[fm removeItemAtPath:fresh ? container : made error:nil];
+		return;
+	}
+	[fm removeItemAtPath:dest error:nil];
+	if (![fm moveItemAtPath:made toPath:dest error:&e]) {
+		say("package app %s: not put in place: %s", bid.UTF8String, e.localizedDescription.UTF8String);
+		return;
+	}
+	NSDictionary *meta = @{ @"MCMMetadataIdentifier": bid, @"MCMMetadataContentClass": @1,
+		@"MCMMetadataUUID": container.lastPathComponent, @"MCMMetadataSchemaVersion": @1, @"MCMMetadataVersion": @5 };
+	NSString *mp = [container stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+	[meta writeToFile:mp atomically:YES];
+	chown(mp.fileSystemRepresentation, 33, 33);
+	chown(container.fileSystemRepresentation, 33, 33);
+	chmod(container.fileSystemRepresentation, 0755);
+	[stamp writeToFile:PREFIX_TRY atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	sync();
+	int refused = register_app(dest, bid);
+	[fm removeItemAtPath:PREFIX_TRY error:nil];
+	if (refused) {
+		say("package app %s: LaunchServices said no", bid.UTF8String);
+		if (fresh) [fm removeItemAtPath:container error:nil];
+		return;
+	}
+	[stamp writeToFile:mark atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	remember(bid);
+	say("package app %s: %s, registered from %s", bid.UTF8String, fresh ? "new" : "updated", container.UTF8String);
+}
+
+/* "installerd prefix": a process of its own, so that a call that never answers ends with it */
+static int prefix_apps(void)
+{
+	int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (console >= 0) { dup2(console, 2); close(console); }
+	alarm(180);
+	for (NSString *n in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:PREFIX_APPS error:nil]) {
+		if (![n hasSuffix:@".app"] || access([@"/Applications" stringByAppendingPathComponent:n].fileSystemRepresentation, F_OK) == 0)
+			continue;
+		@autoreleasepool { prefix_app(n); }
+	}
+	return 0;
+}
+
+/* a minute after the start (not at it: a child then once kept the start from ending), and 8 s after the folder last changed */
+static void prefix_watch(void)
+{
+	static dispatch_source_t folder, later;
+	dispatch_queue_t q = dispatch_queue_create("hakios.installerd.prefix", DISPATCH_QUEUE_SERIAL);
+	later = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+	dispatch_source_set_event_handler(later, ^{
+		@autoreleasepool {
+			if (folder == nil) {
+				int fd = open(PREFIX_APPS.fileSystemRepresentation, O_EVTONLY);
+				if (fd >= 0) {
+					folder = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_WRITE, q);
+					dispatch_source_set_event_handler(folder, ^{
+						dispatch_source_set_timer(later, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
+						    DISPATCH_TIME_FOREVER, NSEC_PER_SEC);
+					});
+					dispatch_resume(folder);
+				}
+			}
+			run(@[ @SELF, @"prefix" ], nil);
+		}
+	});
+	dispatch_source_set_timer(later, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, NSEC_PER_SEC);
+	dispatch_resume(later);
+}
+
 static int serve(void)
 {
 	signal(SIGPIPE, SIG_IGN);
@@ -2063,6 +2232,7 @@ static int serve(void)
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 		@autoreleasepool { perms_fix(); }
 	});
+	prefix_watch();
 	lsd_watchdog();
 	ls_journal();
 	quarantine();
@@ -2112,6 +2282,7 @@ int main(int argc, char **argv)
 		if (argc >= 3 && strcmp(argv[1], "get") == 0)
 			return get_app(@(argv[2]), argc >= 4 ? atoll(argv[3]) : 0);
 		if (argc == 2 && strcmp(argv[1], "reregister") == 0) return reregister();
+		if (argc == 2 && strcmp(argv[1], "prefix") == 0) return prefix_apps();
 		if (argc == 2 && strcmp(argv[1], "account") == 0) return account();
 		if (argc == 2 && strcmp(argv[1], "login") == 0) return login();
 		if (argc == 2 && strcmp(argv[1], "logout") == 0) return logout_account();

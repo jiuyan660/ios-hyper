@@ -103,6 +103,19 @@ What changed in HakiOS, for people who use it, build it or port it to a phone. C
 what a reader does with the project, not by commit: `git log` has the detail. There are no release
 tags yet, so the current work is one section.
 
+## 2026-12-23
+
+- Faster Wi-Fi: 5 GHz, with Wi-Fi 6 on 80 MHz
+- AirDrop does not work yet while Wi-Fi is on 5 GHz
+- App Store pages in the phone's language
+- No second row of signal bars with one SIM
+- The App Store's progress ring moves during the whole download
+- Apps installed through Sileo, such as Filza, get their Home Screen icon
+- Shorter App Store installs: the package is no longer written twice
+- Two SIMs: each SIM has its own connection for calls (SIM 2's calls still fail on some starts)
+- A 4G/5G switch in Settings > Cellular
+- Bluetooth music in full quality: stereo instead of low-bitrate mono, on the Xiaomi 17 Pro Max
+
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
 ### For whoever brings up a phone

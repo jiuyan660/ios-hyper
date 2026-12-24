@@ -38,6 +38,7 @@ struct hakios_qrtr_port;
 /* One NAS service client on a specified processor's QRTR transport. Callbacks are serialized
  * by that transport; the caller must synchronize a state read on any other thread. */
 struct hakios_nas_client {
+	uint8_t bind_waits;             /* polls since a bind of SIM 1 was asked and not answered */
 	const struct hakios_qrtr_ops *transport;
 	struct hakios_qrtr_port *port;
 	struct hakios_nas_state state;

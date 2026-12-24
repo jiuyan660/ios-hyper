@@ -400,9 +400,10 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 static void
 nas_send_bind(struct hakios_nas_client *client, uint8_t tlv_len)
 {
-	if (client == NULL || client->port == NULL || !client->connected || client->subscription == 0) return;
+	if (client == NULL || client->port == NULL || !client->connected) return;
 	client->bind_len = tlv_len;
 	client->bind_state = 1;
+	client->bind_waits = 0;
 	client->transaction++;
 	if (client->transaction == 0) client->transaction++;
 	if (tlv_len == 1) {
@@ -439,11 +440,23 @@ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 		    client->subscription, client->bind_len, res, err);
 		if (res != 0 && client->bind_len == 1) {
 			nas_send_bind(client, 4);
-		} else if (res == 0 && client->subscription != 0) {
+		} else if (res != 0 && client->subscription == 0) {
+			/* Fallback for modems that reject BindSubscription(sub=0): allow normal sub0 operation */
+			client->bind_state = 2;
+			if (client->nr_disable_mode != 0) {
+				(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
+			}
+			(void)hakios_nas_client_poll(client);
+		} else if (res == 0) {
 			/* Strictly after BindSubscription succeeds: apply configured NR5G SA/NSA policy
 			 * (0 = 5G SA+NSA, 1 = SA disabled / NSA+LTE, 3 = LTE-only) and trigger registration. */
-			(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
-			(void)hakios_nas_client_register(client);
+			if (client->subscription != 0) {
+				(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
+				(void)hakios_nas_client_register(client);
+			} else if (client->nr_disable_mode != 0) {
+				/* (SIM 1: the modem's own setting is left alone unless another one was chosen) */
+				(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
+			}
 			(void)hakios_nas_client_poll(client);
 		}
 		return;
@@ -456,7 +469,7 @@ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 		    client->subscription, res, err);
 		return;
 	}
-	if (client->subscription != 0 && client->bind_state != 2) return;
+	if (client->bind_state != 2) return;
 	if (hakios_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
 		client->changed(client->context, &client->state);
 }
@@ -477,7 +490,7 @@ hakios_nas_client_set_5g(struct hakios_nas_client *client, uint8_t nr_disable_mo
 	if (client == NULL) return -1;
 	client->nr_disable_mode = nr_disable_mode;
 	if (client->port == NULL || !client->connected) return -1;
-	if (client->subscription != 0 && client->bind_state != 2) return -1;
+	if (client->bind_state != 2) return -1;
 	client->transaction++;
 	if (client->transaction == 0) client->transaction++;
 	pref[1] = (uint8_t)client->transaction;
@@ -493,7 +506,7 @@ hakios_nas_client_register(struct hakios_nas_client *client)
 	uint8_t reg[11] = { 0, 0, 0, 0x22, 0, 4, 0, 0x01, 1, 0, 1 };
 
 	if (client == NULL || client->port == NULL || !client->connected) return -1;
-	if (client->subscription != 0 && client->bind_state != 2) return -1;
+	if (client->bind_state != 2) return -1;
 	client->transaction++;
 	if (client->transaction == 0) client->transaction++;
 	reg[1] = (uint8_t)client->transaction;
@@ -516,11 +529,7 @@ nas_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
 		client->bind_state = 0;
 		client->bind_result = 0;
 		client->bind_error = 0;
-		if (client->subscription != 0) {
-			nas_send_bind(client, 1);
-		} else if (client->port != NULL) {
-			(void)hakios_nas_client_poll(client);
-		}
+		nas_send_bind(client, 1);
 	} else if (!arrived && client->connected && node == client->peer_node && port == client->peer_port) {
 		uint8_t sub = client->subscription;
 		client->connected = false;
@@ -567,7 +576,15 @@ hakios_nas_client_poll(struct hakios_nas_client *client)
 	const uint16_t messages[4] = {0x24, 0x4f, 0x20, 0x4d};
 	int error;
 	if (client == NULL || client->port == NULL || !client->connected) return -1;
-	if (client->subscription != 0 && client->bind_state != 2) return -1;
+	if (client->subscription == 0 && client->bind_state == 1 && ++client->bind_waits >= 3) {
+		/* no answer to SIM 1's bind: SIM 1 is what an unbound client gets, so go on without it */
+		hakios_say("nas[sub0]: BindSubscription not answered: going on without it\n");
+		client->bind_state = 2;
+		if (client->nr_disable_mode != 0) {
+			(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
+		}
+	}
+	if (client->bind_state != 2) return -1;
 	for (unsigned i = 0; i < 4; i++) {
 		client->transaction++;
 		if (client->transaction == 0) client->transaction++;
