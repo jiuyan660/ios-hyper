@@ -5,14 +5,17 @@ import android.content.Intent;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
 
+import java.util.Locale;
+
 public class SwitchIosTileService extends TileService {
     @Override
     public void onStartListening() {
         super.onStartListening();
         Tile t = getQsTile();
         if (t != null) {
+            boolean zh = "zh".equalsIgnoreCase(Locale.getDefault().getLanguage());
             t.setState(Tile.STATE_INACTIVE);
-            t.setLabel("切换到 iOS");
+            t.setLabel(zh ? "切换到 iOS" : "Switch to iOS");
             t.updateTile();
         }
     }

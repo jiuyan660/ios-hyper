@@ -11,9 +11,16 @@ import java.util.regex.Pattern;
  * Fast streaming decoder & category classifier for ios-hyper boot_b ring logs.
  */
 public class LogParser {
-    public static final String[] CAT_NAMES = new String[]{
+    public static final String[] CAT_NAMES_ZH = new String[]{
         "摘要", "充电", "电量/温控", "Wi-Fi/蜂窝", "通话/音频", "相机/GPU", "崩溃/错误", "全文末尾"
     };
+    public static final String[] CAT_NAMES_EN = new String[]{
+        "Summary", "Charging", "Battery", "Wi-Fi/Cell", "Calls/Audio", "Camera/GPU", "Crashes", "Tail"
+    };
+
+    public static String[] catNames(boolean isZh) {
+        return isZh ? CAT_NAMES_ZH : CAT_NAMES_EN;
+    }
 
     private static final Pattern PAT_CHG = Pattern.compile(
         "(soccp: fastchg:|soccp: chg_hist|^\\s*(\\[[\\s0-9.]+\\]:\\s*)?H\\d+:|QC9V|QC12|cp2to1|prep_2to1|nu1671|sc8585|usb_diag|pd_caps|pdo\\d|wls_clr|clr_int)",
@@ -145,45 +152,60 @@ public class LogParser {
             histBuf.toString().trim(), lastBq, lastCpu, lastFastchg);
     }
 
-    public static String formatCategory(ParsedLog p, int cat, String hyperFg) {
-        if (p == null) return "请先点击「提取最新日志」。";
+    public static String formatCategory(ParsedLog p, int cat, String hyperFg, boolean isZh) {
+        if (p == null) {
+            return isZh ? "请先点击「提取最新日志」。" : "Tap \"Extract Latest Log\" first.";
+        }
+        String[] names = catNames(isZh);
         StringBuilder out = new StringBuilder();
         if (cat == 0) {
-            out.append("═══ 日志摘要 ═══\n");
-            out.append("原始大小: ").append(p.totalBytes / 1024).append(" KB  |  有效行数: ").append(p.lines.size())
-               .append("  |  IOSHLOG魔数: ").append(p.hasMagic ? "✓ 有效" : "✗ 未找到").append('\n');
-            out.append("分类命中: 充电 ").append(p.chgCount)
-               .append(" | 电量/温控 ").append(p.battCount)
-               .append(" | Wi-Fi/蜂窝 ").append(p.netCount)
-               .append(" | 通话/音频 ").append(p.callCount)
-               .append(" | 相机/GPU ").append(p.camCount)
-               .append(" | 崩溃/错误 ").append(p.errCount).append("\n\n");
+            out.append(isZh ? "═══ 日志摘要 ═══\n" : "═══ Log Summary ═══\n");
+            if (isZh) {
+                out.append("原始大小: ").append(p.totalBytes / 1024).append(" KB  |  有效行数: ").append(p.lines.size())
+                   .append("  |  IOSHLOG魔数: ").append(p.hasMagic ? "✓ 有效" : "✗ 未找到").append('\n');
+                out.append("分类命中: 充电 ").append(p.chgCount)
+                   .append(" | 电量/温控 ").append(p.battCount)
+                   .append(" | Wi-Fi/蜂窝 ").append(p.netCount)
+                   .append(" | 通话/音频 ").append(p.callCount)
+                   .append(" | 相机/GPU ").append(p.camCount)
+                   .append(" | 崩溃/错误 ").append(p.errCount).append("\n\n");
+            } else {
+                out.append("Raw size: ").append(p.totalBytes / 1024).append(" KB  |  Lines: ").append(p.lines.size())
+                   .append("  |  IOSHLOG magic: ").append(p.hasMagic ? "✓ OK" : "✗ Missing").append('\n');
+                out.append("Hits: Charging ").append(p.chgCount)
+                   .append(" | Battery ").append(p.battCount)
+                   .append(" | Wi-Fi/Cell ").append(p.netCount)
+                   .append(" | Calls ").append(p.callCount)
+                   .append(" | Cam/GPU ").append(p.camCount)
+                   .append(" | Crashes ").append(p.errCount).append("\n\n");
+            }
             if (!p.lastBq.isEmpty()) {
-                out.append("【iOS 末尾电量计】\n").append(p.lastBq).append("\n\n");
+                out.append(isZh ? "【iOS 末尾电量计】\n" : "[iOS Fuel Gauge (last)]\n").append(p.lastBq).append("\n\n");
             }
             if (hyperFg != null && !hyperFg.isEmpty()) {
-                out.append("【HyperOS 当前电量计】\n").append(hyperFg.trim()).append("\n\n");
+                out.append(isZh ? "【HyperOS 当前电量计】\n" : "[HyperOS Fuel Gauge (now)]\n").append(hyperFg.trim()).append("\n\n");
             }
             if (!p.lastFastchg.isEmpty()) {
-                out.append("【最新快充状态】\n").append(p.lastFastchg).append("\n\n");
+                out.append(isZh ? "【最新快充状态】\n" : "[Latest Fastchg]\n").append(p.lastFastchg).append("\n\n");
             }
             if (!p.lastCpu.isEmpty()) {
-                out.append("【最新 CPU 负载】\n").append(p.lastCpu).append("\n\n");
+                out.append(isZh ? "【最新 CPU 负载】\n" : "[Latest CPU Load]\n").append(p.lastCpu).append("\n\n");
             }
             if (!p.lastHist.isEmpty()) {
-                out.append("【最新 chg_hist 事件环】\n").append(p.lastHist).append('\n');
+                out.append(isZh ? "【最新 chg_hist 事件环】\n" : "[Latest chg_hist Ring]\n").append(p.lastHist).append('\n');
             }
             return out.toString();
         }
         if (cat == 7) {
             int start = Math.max(0, p.lines.size() - 250);
-            out.append("═══ 日志末尾 ").append(p.lines.size() - start).append(" 行 ═══\n");
+            int count = p.lines.size() - start;
+            out.append(isZh ? "═══ 日志末尾 " + count + " 行 ═══\n" : "═══ Last " + count + " Lines ═══\n");
             for (int i = start; i < p.lines.size(); i++) {
                 out.append(p.lines.get(i)).append('\n');
             }
             return out.toString();
         }
-        Pattern pat = null;
+        Pattern pat;
         switch (cat) {
             case 1: pat = PAT_CHG; break;
             case 2: pat = PAT_BATT; break;
@@ -194,7 +216,8 @@ public class LogParser {
             default: pat = PAT_CHG;
         }
         if (cat == 2 && hyperFg != null && !hyperFg.isEmpty()) {
-            out.append("【HyperOS 实时电量计】\n").append(hyperFg.trim()).append("\n────────────────\n");
+            out.append(isZh ? "【HyperOS 实时电量计】\n" : "[HyperOS Live Fuel Gauge]\n")
+               .append(hyperFg.trim()).append("\n────────────────\n");
         }
         int maxLines = 320;
         List<String> matched = new ArrayList<>();
@@ -203,10 +226,16 @@ public class LogParser {
                 matched.add(l);
             }
         }
-        out.append("═══ ").append(CAT_NAMES[cat]).append("（共 ").append(matched.size()).append(" 行");
         int start = Math.max(0, matched.size() - maxLines);
-        if (start > 0) out.append("，显示最新 ").append(maxLines).append(" 行");
-        out.append("）═══\n");
+        if (isZh) {
+            out.append("═══ ").append(names[cat]).append("（共 ").append(matched.size()).append(" 行");
+            if (start > 0) out.append("，显示最新 ").append(maxLines).append(" 行");
+            out.append("）═══\n");
+        } else {
+            out.append("═══ ").append(names[cat]).append(" (").append(matched.size()).append(" lines");
+            if (start > 0) out.append(", showing last ").append(maxLines);
+            out.append(") ═══\n");
+        }
         for (int i = start; i < matched.size(); i++) {
             out.append(matched.get(i)).append('\n');
         }

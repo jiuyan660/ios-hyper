@@ -1,22 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ioshyper.switchios"
-    android:versionCode="5"
-    android:versionName="2.3">
+    android:versionCode="6"
+    android:versionName="2.4">
 
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="34" />
 
     <application
-        android:label="iOS-Hyper 工具箱"
+        android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <activity
             android:name=".MainActivity"
-            android:label="iOS-Hyper 工具箱"
+            android:label="@string/app_name"
             android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|keyboardHidden|locale|layoutDirection|uiMode"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -26,7 +26,7 @@
 
         <service
             android:name=".SwitchIosTileService"
-            android:label="切换到 iOS"
+            android:label="@string/tile_label"
             android:icon="@drawable/ic_tile"
             android:exported="true"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
