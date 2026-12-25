@@ -917,8 +917,9 @@ PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.airplayd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  AirPlay: airplayd with its sound plug-in"
 fi
-# ScreenTimeAgent: dynamically registered via jbsetup job (no DSU reflash required), LaunchEvents stripped, throttled
-if [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" ]; then
+# ScreenTimeAgent disabled by default: in ios-log-new8 it spun at ~98% CPU (29.5s / 30s), causing heat and drain.
+# Set ENABLE_SCREENTIME=1 when building if you explicitly want to test ScreenTime.
+if [ "${ENABLE_SCREENTIME:-0}" = "1" ] && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" ]; then
 	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" "$T/LaunchDaemons/com.apple.ScreenTimeAgent.plist" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], 'rb') as f:

@@ -1439,7 +1439,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				}
 			}
 		}
-	} else if (fastchg_qc && !qc_blocked && pd_type != 11 && vbus_mv >= 4000 && vbus_mv < 7500) {
+	} else if (fastchg_qc && !qc_blocked && !edge && pd_type != 11 && vbus_mv >= 4000 && vbus_mv < 7500) {
 		/* Xiaomi USB-A 45W (MDY-10-EX) / QC / HVDCP 9V attempt via MCA_PROP_QC_VOLT (0x2013) */
 		int b_mv = 0, b_tc = 0;
 		bool gate_on = hakios_chg_ovpgate_on();

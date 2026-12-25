@@ -1352,11 +1352,13 @@ ics_request_fullscreen_if_needed(void)
 	if ([del respondsToSelector:sel_registerName("bannerPresentationManagerShowFullscreenUI")]) {
 		say("ics: requesting fullscreen call UI via bannerPresentationManagerShowFullscreenUI");
 		((void (*)(id, SEL))objc_msgSend)(del, sel_registerName("bannerPresentationManagerShowFullscreenUI"));
+		return;
 	}
 	if ([del respondsToSelector:sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:")]) {
+		void (^noop)(void) = ^{};
 		say("ics: requesting fullscreen call UI via requestFullScreenSpringBoardPresentationWithCompletion:");
 		((void (*)(id, SEL, id))objc_msgSend)(del,
-		    sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:"), nil);
+		    sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:"), noop);
 	}
 }
 
