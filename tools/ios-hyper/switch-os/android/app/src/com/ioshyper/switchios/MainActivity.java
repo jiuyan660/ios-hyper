@@ -79,6 +79,8 @@ public class MainActivity extends Activity {
     private File lastFgTxt = null;
     private String lastHyperFg = "";
     private int currentCat = 0;
+    private final StringBuilder appLogBuf = new StringBuilder();
+    private File appLogFile = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -87,8 +89,63 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(BG_PAGE);
         getWindow().setNavigationBarColor(BG_PAGE);
         setContentView(buildUi());
+        initAppLog();
         refreshStatus();
         loadLatestCachedLog();
+    }
+
+    private void initAppLog() {
+        try {
+            File shareDir = new File(getCacheDir(), "share");
+            if (!shareDir.exists()) shareDir.mkdirs();
+            appLogFile = new File(shareDir, "ios-hyper-app.log");
+            appendAppLog("==== iOS-Hyper Toolbox v2.1 started ====");
+        } catch (Exception ignored) {}
+    }
+
+    private synchronized void appendAppLog(String msg) {
+        String ts = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+        String line = "[" + ts + "] " + msg + "\n";
+        appLogBuf.append(line);
+        if (appLogBuf.length() > 128 * 1024) {
+            appLogBuf.delete(0, appLogBuf.length() - 64 * 1024);
+        }
+        if (appLogFile != null) {
+            try (FileOutputStream fos = new FileOutputStream(appLogFile, true)) {
+                fos.write(line.getBytes(StandardCharsets.UTF_8));
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void exportAppLog() {
+        if (appLogFile == null || !appLogFile.exists()) {
+            showMsg("暂无 App 日志", "请先执行一次操作后再导出。");
+            return;
+        }
+        new Thread(() -> {
+            String dst = "/sdcard/Download/ios-hyper-app-" +
+                new SimpleDateFormat("MMdd-HHmmss", Locale.US).format(new Date()) + ".log";
+            runSu("cp -f " + shQuote(appLogFile.getAbsolutePath()) + " " + shQuote(dst));
+            runOnUiThread(() -> {
+                new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("App 运行日志")
+                    .setMessage("已保存至：\n" + dst + "\n\n（" + appLogFile.length() + " 字节）")
+                    .setPositiveButton("分享日志", (d, w) -> {
+                        Intent share = new Intent(Intent.ACTION_SEND);
+                        share.setType("text/plain");
+                        share.putExtra(Intent.EXTRA_STREAM, ShareProvider.uriFor(appLogFile));
+                        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(share, "分享 App 运行日志"));
+                    })
+                    .setNeutralButton("预览内容", (d, w) -> {
+                        String all = appLogBuf.toString();
+                        int s = Math.max(0, all.length() - 4000);
+                        showMsg("App 日志末尾", all.substring(s));
+                    })
+                    .setNegativeButton("关闭", null)
+                    .show();
+            });
+        }).start();
     }
 
     private int dp(int v) {
@@ -198,7 +255,7 @@ public class MainActivity extends Activity {
         titleBox.setOrientation(LinearLayout.VERTICAL);
         titleBox.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         titleBox.addView(label("iOS-Hyper 工具箱", 22, TEXT_PRI, true));
-        TextView sub = label("Xiaomi 17 Pro Max · popsicle · v2.0", 12, TEXT_SEC, false);
+        TextView sub = label("Xiaomi 17 Pro Max · popsicle · v2.1", 12, TEXT_SEC, false);
         sub.setPadding(0, dp(2), 0, 0);
         titleBox.addView(sub);
         hdr.addView(titleBox);
@@ -231,6 +288,10 @@ public class MainActivity extends Activity {
         tvStatus = label("就绪", 12, GREEN, false);
         tvStatus.setPadding(0, dp(8), 0, 0);
         statusCard.addView(tvStatus);
+        statusCard.addView(btnRow(
+            actionBtn("查看 / 导出 App 运行日志", BG_CARD_ALT, TEXT_SEC, this::exportAppLog),
+            null
+        ));
         root.addView(statusCard);
 
         // Switch OS card
@@ -373,6 +434,8 @@ public class MainActivity extends Activity {
     }
 
     private CmdResult runSu(String script) {
+        String preview = script.length() > 140 ? script.substring(0, 140).replace('\n', ' ') + "..." : script.replace('\n', ' ');
+        appendAppLog("SU> " + preview);
         try {
             Process p = new ProcessBuilder("su", "-c", script)
                 .redirectErrorStream(true)
@@ -385,9 +448,14 @@ public class MainActivity extends Activity {
                 }
             }
             int code = p.waitFor();
-            return new CmdResult(code, sb.toString().trim());
+            String out = sb.toString().trim();
+            String outPreview = out.length() > 600 ? out.substring(0, 600) + "...(truncated)" : out;
+            appendAppLog("SU< code=" + code + (outPreview.isEmpty() ? "" : "\n" + outPreview));
+            return new CmdResult(code, out);
         } catch (Exception e) {
-            return new CmdResult(-1, e.getMessage() == null ? e.toString() : e.getMessage());
+            String err = e.getMessage() == null ? e.toString() : e.getMessage();
+            appendAppLog("SU! exception: " + err);
+            return new CmdResult(-1, err);
         }
     }
 
@@ -432,7 +500,7 @@ public class MainActivity extends Activity {
                 long bs = 0;
                 try { bs = Long.parseLong(bsize); } catch (Exception ignored) {}
                 tvBootbInfo.setText("boot_b: " + (bs > 0 ? (bs / (1024 * 1024)) + " MiB" : "?")
-                    + "  |  切iOS脚本: " + ("yes".equals(hasSw) ? "✓" : "✗")
+                    + "  |  切iOS: " + ("yes".equals(hasSw) ? "外部脚本✓" : "内置引擎✓")
                     + (magic.isEmpty() ? "" : "  |  " + magic));
                 double vV = parseLong(volt) / 1e6;
                 double cMa = parseLong(curr) / 1e3;
@@ -474,14 +542,62 @@ public class MainActivity extends Activity {
 
     private void doSwitchToIos() {
         busy = true;
-        setStatus("正在切换到 iOS 27…", ACCENT);
+        setStatus("正在写入 IOSHNEXTios 并切换到 iOS 27…", ACCENT);
         Toast.makeText(this, "正在切换到 iOS 27…", Toast.LENGTH_SHORT).show();
+        appendAppLog("doSwitchToIos: start");
         new Thread(() -> {
-            CmdResult r = runSu("sh /data/adb/ios-hyper/restart-to-ios.sh");
+            // Prefer /data/adb/ios-hyper/restart-to-ios.sh if installed, otherwise run the exact same logic built-in.
+            String cmd =
+                "if [ -f /data/adb/ios-hyper/restart-to-ios.sh ]; then\n" +
+                "  echo 'mode=external_script'\n" +
+                "  exec sh /data/adb/ios-hyper/restart-to-ios.sh\n" +
+                "fi\n" +
+                "set -e\n" +
+                "echo 'mode=builtin'\n" +
+                "SLOT=$(getprop ro.boot.slot_suffix)\n" +
+                "case \"$SLOT\" in\n" +
+                "  _a) M=b; N=1 ;;\n" +
+                "  _b) M=a; N=0 ;;\n" +
+                "  *) echo \"unknown slot: $SLOT\"; exit 1 ;;\n" +
+                "esac\n" +
+                "DEV=/dev/block/by-name/boot_$M\n" +
+                "[ -e \"$DEV\" ] || { echo \"no $DEV\"; exit 1; }\n" +
+                "MAGIC=$(dd if=\"$DEV\" bs=1 skip=8388608 count=8 2>/dev/null | tr -cd '\\40-\\176')\n" +
+                "echo \"target=$DEV magic=$MAGIC\"\n" +
+                "[ \"$MAGIC\" = \"IOSHBOOT\" ] || { echo \"boot_$M has no IOSHBOOT image (got '$MAGIC')\"; exit 1; }\n" +
+                "TMP=/data/local/tmp/ios-hyper-next.bin\n" +
+                "dd if=/dev/zero of=\"$TMP\" bs=4096 count=1 2>/dev/null\n" +
+                "printf 'IOSHNEXTios' | dd of=\"$TMP\" conv=notrunc 2>/dev/null\n" +
+                "dd if=\"$TMP\" of=\"$DEV\" bs=4096 seek=$((95 * 256)) count=1 conv=fsync 2>/dev/null\n" +
+                "sync\n" +
+                "BACK=$(dd if=\"$DEV\" bs=4096 skip=$((95 * 256)) count=1 2>/dev/null | head -c 11)\n" +
+                "rm -f \"$TMP\"\n" +
+                "echo \"wish_readback=$BACK\"\n" +
+                "[ \"$BACK\" = \"IOSHNEXTios\" ] || { echo \"wish readback mismatch\"; exit 1; }\n" +
+                "S=android.hardware.boot.IBootControl/default\n" +
+                "SET_OUT=$(service call $S 9 i32 $N 2>&1 || true)\n" +
+                "echo \"bootctl_set=$SET_OUT\"\n" +
+                "SAID=$(service call $S 1 2>&1 || true)\n" +
+                "echo \"bootctl_get=$SAID\"\n" +
+                "case \"$SAID\" in\n" +
+                "  *\"00000000 0000000$N\"*) ;;\n" +
+                "  *) echo \"slot $M could not be made active ($SAID)\"; exit 1 ;;\n" +
+                "esac\n" +
+                "echo 'restarting to iOS...'\n" +
+                "sync\n" +
+                "svc power reboot 2>/dev/null || reboot\n";
+            CmdResult r = runSu(cmd);
             busy = false;
             if (r.code != 0) {
-                runOnUiThread(() -> showMsg("切换失败 (code=" + r.code + ")", r.out));
-                setStatus("切换失败", RED);
+                runOnUiThread(() -> {
+                    new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("切换失败 (code=" + r.code + ")")
+                        .setMessage(r.out.isEmpty() ? "(无输出)" : r.out)
+                        .setPositiveButton("导出 App 日志", (d, w) -> exportAppLog())
+                        .setNegativeButton("知道了", null)
+                        .show();
+                });
+                setStatus("切换失败 (code=" + r.code + ")", RED);
             }
         }).start();
     }
