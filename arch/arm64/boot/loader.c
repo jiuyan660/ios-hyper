@@ -123,10 +123,11 @@ efi_main(efi_handle image, efi_system_table *st)
 	 * run, with no host. Not there, Volume Down, or not right: on as before (autoboot.c).
 	 */
 	if (have_payload && pi.autoboot != NULL && autoboot(&pi)) {
-		/* (USB up too when the payload asks for it: a computer plugged in may fetch the log while the kernel runs) */
+		/* (USB up too when the payload asks for it: bring up clocks & PHY via UEFI, then hand DWC3 to XNU) */
 		if (pi.usb_mode && !usb_start()) {
 			print("autoboot: no USB (the run goes on without it)\n");
 		}
+		usb_xnu_owned = 1;
 		flush_log();
 		print("== XNULOADER run (autoboot) ==\n");
 		if (run_kernel(0, 0)) {

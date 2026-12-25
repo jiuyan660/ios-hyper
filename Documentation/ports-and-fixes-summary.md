@@ -63,3 +63,16 @@
   - VP9 / AV1 视频播放流畅度与相机录像稳定性
   - 主屏「自定义」样式面板天气预览图标
   - 全屏拨号界面弹出、副号 20 位 ICCID 及 Wi-Fi 160 MHz 协商带宽
+
+
+## 7. SM8850 真有线 Apple USB Mode 1（爱思助手 / iTunes / 访达识别，已真机实测通过）
+- **硬件适配（`popsicle.dtb` 实测对齐，严守 `pmic_wr=0`）**：
+  - 新增 `drivers/board/usbcdc/soc/Sm8850.h`：DWC3 `0x0a600000`（INTID `165`）、APPS SMMU `0x15000000`（Bypass Bank, SID `0x40`）、QSCRATCH `HS_PHY_CTRL` 软件 VBUS 双位 `UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL`（`0x10100000`），静态日志 BSS 精简至 `16 KiB`。
+  - 修改 `arch/arm64/boot/loader.c` 与 `arch/arm64/boot/src/commands.c`：`autoboot` 模式下先由高通原厂 UEFI `usb_start()` 唤醒时钟与 PHY，随后置 `usb_xnu_owned = 1` 让 Core 0 停止轮询 `USB->handle_event()`，将 DWC3 100% 移交 XNU 独占。
+- **内核桥接与 IOKit 唤醒**：
+  - 新增 `drivers/board/hakios_usbmux.c`（`/dev/hakios-usbmux`、`kern.hakios.usb_enable` / `usb_mode` / `usb_serial` / `usb_stats`）与 `drivers/iokit/RedwoodUSBMux.cpp`（发布 `AppleUSBDeviceMux` + `IOUSBDeviceInterface (AppleUSBMux)` 并发送 `0xe3ff8201` 唤醒 `lockdownd`）。
+- **用户态 `hakios-usbmuxd` 与 iOS 27 `lockdownd` 修复**：
+  - 新增 `components/usb/hakios_usbmuxd.c`（修正 Apple usbmux TCP 握手序列号 `seq=0->1`、纯 `TH_ACK` 数据标志与标准窗口值 `0x0200`）。
+  - 新增 `components/usb/inject_lockdown.m`：拦截 iOS 27 `lockdownd` 对缺失 `com.apple.fairplayd*` 的阻塞查询（返回 `BOOTSTRAP_UNKNOWN_SERVICE`），彻底解决 `lockdownd` 启动后无响应 `62078` 端口问题。
+  - 在 `darwin/userland/root26-darwin.sh` 中新增 `/hakios/bin/usb-autostart.sh`（开机 6 秒后自动开启 `kern.hakios.usb_enable=2` 并启动 `hakios-usbmuxd`）及 `SHARE=""` 可选本地 `dropbear` 免密 SSH 打包支持。
+- **真机实测结果**：Windows 完整识别为 `Apple Mobile Device USB Composite Device`（`VID_05AC&PID_12A8`，UDID 对齐），手机正常弹出「信任此电脑」，爱思助手完整读取 `iPhone19,3` / `iOS 27.0 (24A437)` / `256 GB` / 已激活 / 已越狱 / 电池信息与动态服务端口，双向有线吞吐零丢包（`drops=0`）。

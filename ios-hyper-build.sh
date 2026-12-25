@@ -141,7 +141,7 @@ step_external() {
 }
 
 step_small() {
-	BOARD=popsicle SHARE=1 SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
+	BOARD=popsicle SHARE="${SHARE-1}" SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
 		bash "$REPO/darwin/userland/root26-darwin.sh"
 	cp "$IOS/root26-darwin.apfs" "$B/root.apfs"
 	cp "$IOS/flashboot.apfs" "$B/flashboot.apfs"

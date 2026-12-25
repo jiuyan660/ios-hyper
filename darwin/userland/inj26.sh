@@ -236,6 +236,11 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dyl
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sbstyle.dylib \
 	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
 	-o "$O/libhakios-sbstyle.dylib" "$RN/../components/wallpaper/sb_style_weather_fix.m"
+# lockdownd pairing & USB service routing fix (for Apple USB Mode 1 / iTunes / 3uTools)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -I"$RN/../components/usb" \
+	-framework Foundation -framework CoreFoundation -framework Security -lobjc \
+	-Wl,-undefined,dynamic_lookup \
+	-o "$O/libhakios-lockdown.dylib" "$RN/../components/usb/inject_lockdown.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here

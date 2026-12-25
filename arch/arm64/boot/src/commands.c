@@ -363,6 +363,8 @@ fb_command(char *cmd)
  * something meanwhile, without waiting for it to. This is how a run can be asked to end, and
  * the screen and the log be had while it lasts.
  */
+static int usb_xnu_owned;
+
 static void
 usb_poll_command(void)
 {
@@ -371,8 +373,8 @@ usb_poll_command(void)
 	usb_device_event_data data;
 	char cmd[128];
 
-	if (USB == NULL) {
-		return;         /* this run was not started over USB */
+	if (USB == NULL || usb_xnu_owned) {
+		return;         /* this run was not started over USB, or XNU owns DWC3 */
 	}
 	if (!usb_rx_queued && usb_connected && !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf))) {
 		usb_rx_queued = 1;

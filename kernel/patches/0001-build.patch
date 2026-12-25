@@ -67,7 +67,7 @@ diff --git a/SETUP/kextsymboltool/kextsymboltool.c b/SETUP/kextsymboltool/kextsy
 diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 --- a/bsd/conf/Makefile.arm64
 +++ b/bsd/conf/Makefile.arm64
-@@ -5,6 +5,11 @@
+@@ -5,6 +5,21 @@
  # Inline assembly doesn't interact well with LTO
  fbt_arm.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
  
@@ -76,13 +76,23 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 +# so the kernel's <stdint.h> and the rest are still the ones found.
 +apfs_deflate.o_CFLAGS_ADD += -idirafter $(shell $(CC) -print-resource-dir)/include
 +
++USBCDC_INC := -I$(SRCROOT)/bsd/dev/board/usbcdc -I$(SRCROOT)/bsd/dev/board/usbcdc/include
++QcomUsbPrepare.o_INCFLAGS += $(USBCDC_INC)
++QcomUsbQualify.o_INCFLAGS += $(USBCDC_INC)
++QcomUsbBypass.o_INCFLAGS += $(USBCDC_INC)
++QcomUsbDmaDomain.o_INCFLAGS += $(USBCDC_INC)
++Dwc3.o_INCFLAGS += $(USBCDC_INC)
++QcomUsbScreenshot.o_INCFLAGS += $(USBCDC_INC)
++QcomXnuUsbDebug.o_INCFLAGS += $(USBCDC_INC)
++hakios_usbmux.o_INCFLAGS += $(USBCDC_INC)
++
  kern_csr.o_INCFLAGS += -I$(SRCROOT)/osfmk
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
  
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,91 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,99 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -124,6 +134,14 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/torch.c	standard
 +bsd/dev/board/vbat.c	standard
 +bsd/dev/board/soccp.c	standard
++bsd/dev/board/usbcdc/soc/QcomUsbPrepare.c	standard
++bsd/dev/board/usbcdc/soc/QcomUsbQualify.c	standard
++bsd/dev/board/usbcdc/soc/QcomUsbBypass.c	standard
++bsd/dev/board/usbcdc/soc/QcomUsbDmaDomain.c	standard
++bsd/dev/board/usbcdc/usb/Dwc3.c	standard
++bsd/dev/board/usbcdc/kernel/QcomUsbScreenshot.c	standard
++bsd/dev/board/usbcdc/kernel/QcomXnuUsbDebug.c	standard
++bsd/dev/board/hakios_usbmux.c	standard
 +bsd/dev/board/cs35l43.c	standard
 +bsd/dev/board/board.c	standard
 +bsd/dev/board/backlight.c	standard
@@ -232,7 +250,7 @@ diff --git a/iokit/IOKit/IOCircularDataQueueImplementation.h b/iokit/IOKit/IOCir
 diff --git a/iokit/conf/files b/iokit/conf/files
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -80,6 +80,20 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -80,6 +80,21 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -250,6 +268,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
 +iokit/Kernel/MiniAppleCredentialManager.cpp		optional iokitcpp
 +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
++iokit/Kernel/RedwoodUSBMux.cpp			optional iokitcpp
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
