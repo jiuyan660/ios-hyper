@@ -1143,7 +1143,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			} else if (round % 12 == 0) {
 				chg_hist_add("r=%u wt %s", round, wsnap);
 			}
-			if (fastchg_wls_clr && strstr(wsnap, "m=1 ") != NULL && strstr(wsnap, "i=0000 ") == NULL) {
+			if (fastchg_wls_clr && strnstr(wsnap, "m=1 ", sizeof(wsnap)) != NULL &&
+			    strnstr(wsnap, "i=0000 ", sizeof(wsnap)) == NULL) {
 				char csnap[96] = { 0 };
 				bool cok = hakios_wls_clear_int(csnap, sizeof(csnap));
 				if (wls_clr_cnt < 4) {
