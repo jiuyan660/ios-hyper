@@ -912,7 +912,8 @@ export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bi
 mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records
 touch /private/var/hakios/lockdown_loopback_selftest
 sleep 6
-sysctl -w kern.hakios.usb_enable=2
+# (refused: another board, or the boot-arg usb=0)
+sysctl -w kern.hakios.usb_enable=2 || exit 0
 exec /hakios/bin/hakios-usbmuxd
 USBEOF
 chmod 755 "$T/bin/usb-autostart.sh"

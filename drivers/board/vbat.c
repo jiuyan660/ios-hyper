@@ -60,9 +60,10 @@ static vm_offset_t vbat_tlmm;
 #define SC8581_REG_BAT_OVP      0x01    /* bit 7: DIS (0=en); [4:0]: (mV - 4450) / 25 (0x08 = 4650 mV) */
 #define SC8581_REG_VUSB_OVP     0x03    /* bit 7: VUSB_OVP_DIS (0=enabled); [3:0]: 0x0f=6.5V, 0x03=14.0V */
 #define SC8581_VUSB_OVP_14V     0x03    /* matches popsicle-hyperos.dtb usb-ovp-threshold[1]=14000 mV */
-#define SC8581_REG_VBUS_OVP     0x05    /* [7:2]: VBUS_OVP (2:1: 7000+n*100 mV), [1:0]: OUT_OVP (4800+n*100 mV) */
-#define SC8581_VBUS_OVP_2TO1    0xca    /* 12.0V VBUS_OVP (0x32<<2) | 5.0V OUT_OVP (0x02) */
-#define SC8581_REG_BUS_OCP      0x06    /* bit 7: DIS (0=en); [4:0]: (mA - 2500) / 250 (0x08 = 4500 mA) */
+#define SC8581_REG_VBUS_OVP     0x05    /* sc8585 [5:2]: VBUS_OVP (4:1:15000+n*800, 2:1:7500+n*400 mV), [1:0]: OUT_OVP */
+#define SC8581_VBUS_OVP_2TO1    0x2e    /* sc8585 2:1: 11.9V VBUS_OVP (0x0b<<2=0x2c) | 5.0V OUT_OVP (0x02) */
+#define SC8581_REG_BUS_OCP      0x06    /* bit 7: DIS (0=en); [4:0]: (mA - 2500) / 250 (0x0c = 5500 mA) */
+#define SC8581_BUS_OCP_2TO1     0x0c    /* Stage B: 5.5A OCP for 4.8A 2:1 PPS (up from 4.5A) */
 #define SC8581_REG_CTRL         0x0b    /* bit 3: OVPGATE, bit 4: WPCGATE, bit 5: ACDRV_MANUAL, bit 7: CHG_EN */
 #define SC8581_REG_MODE         0x0e    /* bit 7: WD, bit 3: REG_RST (self-clearing), [2:0]: 0=4:1 1=2:1 2=1:1 */
 #define SC8581_REG_OVPGATE_STS  0x0f    /* bit 7: actual OVPGATE status */
@@ -96,7 +97,7 @@ static LCK_GRP_DECLARE(vbat_lock_group, "hakios-vbat");
 static LCK_MTX_DECLARE(a94000_lock, &vbat_lock_group);
 static LCK_MTX_DECLARE(chg_state_lock, &vbat_lock_group);
 
-static uint32_t sc8585_want_ovpgate = 2; /* boot-arg ovpgate=0/1/2: default 2 (sc8581 safe OVP subset, never touches CHG_EN) */
+static uint32_t sc8585_want_ovpgate; /* boot-arg ovpgate=0/1/2: default 0, nothing written to the charger; 2 (sc8581 safe OVP subset, never touches CHG_EN) with soccp=2 */
 static bool sc8585_present;
 static bool sc8585_ovpgate_confirmed;
 static bool bq_live_valid;
@@ -131,7 +132,7 @@ static int adc_live_volt_mv;
 #define CABLE_LOOK_MS           1000            /* how often the cable is looked at between two looks at the battery */
 
 static struct hakios_spmi arb;
-static uint32_t load_mv = 25;           /* boot-arg vbat_load_mv: calibrated for popsicle 4.5V cell (4092 mV -> 72%) */
+static uint32_t load_mv = 105;          /* boot-arg vbat_load_mv: the sag under load added back (see vbat_look) */
 static uint32_t iin_charging = VBAT_IIN_CHARGING;  /* boot-arg vbat_iin_charging: the input current's code from which charge goes in; 0 = on the cable is charging */
 static uint16_t adc_channel;
 static vm_offset_t adc_write;
@@ -915,8 +916,8 @@ hakios_cp_prep_2to1(void)
 	    a94000_update_bits(SC8585_ADDR, SC8581_REG_MODE, 0x07, 0x01) &&         /* 2:1 fwd mode */
 	    a94000_update_bits(SC8585_ADDR, SC8581_REG_BAT_OVP, 0x9f, 0x08) &&      /* BAT_OVP en, 4650 mV */
 	    a94000_update_bits(SC8585_ADDR, SC8581_REG_VUSB_OVP, 0x8f, SC8581_VUSB_OVP_14V) && /* 14.0V */
-	    a94000_update_bits(SC8585_ADDR, SC8581_REG_VBUS_OVP, 0xff, SC8581_VBUS_OVP_2TO1) && /* 12.0V/5.0V */
-	    a94000_update_bits(SC8585_ADDR, SC8581_REG_BUS_OCP, 0x9f, 0x08) &&      /* BUS_OCP en, 4.5A */
+	    a94000_update_bits(SC8585_ADDR, SC8581_REG_VBUS_OVP, 0x3f, SC8581_VBUS_OVP_2TO1) && /* 11.9V/5.0V */
+	    a94000_update_bits(SC8585_ADDR, SC8581_REG_BUS_OCP, 0x9f, SC8581_BUS_OCP_2TO1) && /* BUS_OCP en, 5.5A */
 	    a94000_update_bits(SC8585_ADDR, SC8581_REG_CTRL, 0x38, 0x38) &&         /* gates on, CHG_EN unchanged (0) */
 	    a94000_update_bits(SC8585_ADDR, SC8581_REG_ADC_CTRL, 0x80, 0x80);       /* ADC_EN=1 */
 	delay_for_interval(20, NSEC_PER_MSEC);
@@ -936,8 +937,8 @@ hakios_cp_prep_2to1(void)
 	bool ok = w &&
 	    ((r01 & 0x9f) == 0x08) &&
 	    ((r03 & 0x8f) == SC8581_VUSB_OVP_14V) &&
-	    (r05 == SC8581_VBUS_OVP_2TO1) &&
-	    ((r06 & 0x9f) == 0x08) &&
+	    ((r05 & 0x3f) == SC8581_VBUS_OVP_2TO1) &&
+	    ((r06 & 0x9f) == SC8581_BUS_OCP_2TO1) &&
 	    ((r0b & 0xb8) == 0x38) &&
 	    ((r0e & 0x87) == 0x01) &&
 	    ((r0f & 0x80) != 0) &&
@@ -966,7 +967,7 @@ hakios_cp_enable(bool on)
 		(void)i2c_read_regs_bus(&bus, "sc8585@6e", SC8585_ADDR, SC8581_REG_OVPGATE_STS, &r0f, 1);
 		lck_mtx_unlock(&a94000_lock);
 		if ((r0e & 0x07) != 0x01 || (r03 & 0x8f) != SC8581_VUSB_OVP_14V ||
-		    r05 != SC8581_VBUS_OVP_2TO1 || (r06 & 0x9f) != 0x08 || (r0f & 0x80) == 0) {
+		    (r05 & 0x3f) != SC8581_VBUS_OVP_2TO1 || (r06 & 0x9f) != SC8581_BUS_OCP_2TO1 || (r0f & 0x80) == 0) {
 			say("vbat: sc8585@6e REFUSE CHG_EN=1 (r03=%#x r05=%#x r06=%#x r0e=%#x r0f=%#x)\n",
 			    r03, r05, r06, r0e, r0f);
 			return false;
@@ -1260,7 +1261,7 @@ vbat_find_usbin(void)
 void
 hakios_vbat_init(void)
 {
-	uint32_t wanted = 0;
+	uint32_t wanted = 0, soccp = 0;
 	thread_t thread;
 	bool found = false;
 
@@ -1273,6 +1274,9 @@ hakios_vbat_init(void)
 	 * cable in is charging, as before 2026-12-14 */
 	PE_parse_boot_argn("vbat_iin_charging", &iin_charging, sizeof(iin_charging));
 	iin_charging = iin_charging > 0x7fff ? 0x7fff : iin_charging;
+	/* the battery's level only reads: the charger's limits are changed for fast charging alone (soccp=2), or when asked */
+	PE_parse_boot_argn("soccp", &soccp, sizeof(soccp));
+	sc8585_want_ovpgate = soccp >= 2 ? 2 : 0;
 	PE_parse_boot_argn("ovpgate", &sc8585_want_ovpgate, sizeof(sc8585_want_ovpgate));
 	if (hakios_board()->spmi.core == 0 || hakios_board()->spmi.channels == 0) {
 		say("vbat: disabled: the SoC file's spmi { } does not say where the arbiter is\n");

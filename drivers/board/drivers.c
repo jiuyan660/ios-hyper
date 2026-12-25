@@ -172,8 +172,8 @@ hakios_drivers_init(void)
 		hakios_torch_init();  /* boot-arg torch=N: the flashlight */
 	}
 	hakios_vbat_init();  /* boot-arg vbat=1: popsicle's battery level from its voltage (after the buttons' SPMI lock exists) */
+	hakios_usbmux_init(); /* SM8850 DWC3 Apple Mode 1 (0x05AC:0x12A8) /dev/hakios-usbmux */
 	hakios_soccp_init(); /* boot-arg soccp=1: popsicle's SoCCP GLINK/battmgr probe (opt-in) */
-	hakios_usbmux_init(); /* boot-arg usb_apple=1: SM8850 DWC3 Apple Mode 1 (0x05AC:0x12A8) /dev/hakios-usbmux */
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}

@@ -121,6 +121,11 @@ tags yet, so the current work is one section.
 - **The call page opens again.** Since the merge of 12-24 it crashed as soon as a call started, and the call could not be ended on
   the screen. Please update if you built `main` since then.
 - **Screenshots have their preview and Markup.** The app that shows them had no access to the GPU and stopped at once.
+- **A computer sees the phone over the cable** (Xiaomi 17 Pro Max), as it does an iPhone: pairing, iTunes, Finder, 3uTools. By
+  jiuyan660. It starts by itself; the boot argument `usb=0` switches it off, and the loader's live log over USB is there only then.
+- The battery's level comes from its own gauge on the Xiaomi 17 Pro Max. By lakemonth.
+- Fast charging and wireless charging readings, off by default (`soccp=2`), also by lakemonth. **It sets charging voltages and
+  currents and has been tried on one phone only: use it at your own risk.** Without it nothing is written to the charger.
 
 ## 2026-12-24
 

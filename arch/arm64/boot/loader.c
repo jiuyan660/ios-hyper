@@ -128,6 +128,11 @@ efi_main(efi_handle image, efi_system_table *st)
 			print("autoboot: no USB (the run goes on without it)\n");
 		}
 		usb_xnu_owned = 1;
+		for (const char *c = pi.cmdline; c != NULL && *c; c++) {
+			if (starts_with(c, "usb=0") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == ' ' || c[5] == 0)) {
+				usb_xnu_owned = 0;      /* (the kernel leaves USB alone: the log and the commands stay on it) */
+			}
+		}
 		flush_log();
 		print("== XNULOADER run (autoboot) ==\n");
 		if (run_kernel(0, 0)) {
@@ -139,6 +144,7 @@ efi_main(efi_handle image, efi_system_table *st)
 			reboot();
 		}
 		print("autoboot: the kernel was not started\n");
+		usb_xnu_owned = 0;
 		pi.usb_mode = 1;                /* (the payload read is not the loader's own any more: USB, to be looked at) */
 		if (USB != NULL) {              /* (started above: once is enough) */
 			flush_log();

@@ -8,7 +8,7 @@
  *   - Freestanding, zero dynamic allocation, zero FP (FP_ARITH=0), zero 128-bit division.
  *   - Bounds-checked against malformed descriptors, truncated reports, and bad CSWs.
  */
-#include "UsbHostClass.h"
+#include "../include/UsbHostClass.h"
 
 #ifndef EPERM
 #define EPERM       1

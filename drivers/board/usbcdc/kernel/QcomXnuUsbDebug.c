@@ -2,7 +2,7 @@
  * Native XNU backend for the freestanding DWC3 core. No EFI state,
  * Android, pstore, partition, filesystem, allocation or scheduler dependency.
  */
-#include "QcomXnuUsbDebug.h"
+#include "../include/QcomXnuUsbDebug.h"
 #include "QcomUsbBuffer.h"
 #include "QcomUsbControl.h"
 #include "QcomUsbScreenshot.h"

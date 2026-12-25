@@ -67,7 +67,7 @@ diff --git a/SETUP/kextsymboltool/kextsymboltool.c b/SETUP/kextsymboltool/kextsy
 diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 --- a/bsd/conf/Makefile.arm64
 +++ b/bsd/conf/Makefile.arm64
-@@ -5,6 +5,21 @@
+@@ -5,6 +5,22 @@
  # Inline assembly doesn't interact well with LTO
  fbt_arm.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
  
@@ -76,15 +76,16 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 +# so the kernel's <stdint.h> and the rest are still the ones found.
 +apfs_deflate.o_CFLAGS_ADD += -idirafter $(shell $(CC) -print-resource-dir)/include
 +
-+USBCDC_INC := -I$(SRCROOT)/bsd/dev/board/usbcdc -I$(SRCROOT)/bsd/dev/board/usbcdc/include
-+QcomUsbPrepare.o_INCFLAGS += $(USBCDC_INC)
-+QcomUsbQualify.o_INCFLAGS += $(USBCDC_INC)
-+QcomUsbBypass.o_INCFLAGS += $(USBCDC_INC)
-+QcomUsbDmaDomain.o_INCFLAGS += $(USBCDC_INC)
-+Dwc3.o_INCFLAGS += $(USBCDC_INC)
-+QcomUsbScreenshot.o_INCFLAGS += $(USBCDC_INC)
-+QcomXnuUsbDebug.o_INCFLAGS += $(USBCDC_INC)
-+hakios_usbmux.o_INCFLAGS += $(USBCDC_INC)
++# SM8850 USB Apple Mode 1 (usbcdc freestanding DWC3 + SMMU bypass)
++USBCDC_CFLAGS = -I$(SRCROOT)/bsd/dev/board/usbcdc/include -Wno-error -Wno-unused-function -Wno-unused-const-variable -Wno-missing-prototypes -Wno-shorten-64-to-32 -Wno-sign-conversion -Wno-conversion -Wno-implicit-int-conversion -Wno-cast-qual -Wno-cast-align -Wno-shadow -Wno-strict-prototypes
++QcomUsbPrepare.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomUsbQualify.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomUsbBypass.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomUsbDmaDomain.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++Dwc3.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomUsbScreenshot.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomXnuUsbDebug.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++hakios_usbmux.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
 +
  kern_csr.o_INCFLAGS += -I$(SRCROOT)/osfmk
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
@@ -133,7 +134,6 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/imu.c	standard
 +bsd/dev/board/torch.c	standard
 +bsd/dev/board/vbat.c	standard
-+bsd/dev/board/soccp.c	standard
 +bsd/dev/board/usbcdc/soc/QcomUsbPrepare.c	standard
 +bsd/dev/board/usbcdc/soc/QcomUsbQualify.c	standard
 +bsd/dev/board/usbcdc/soc/QcomUsbBypass.c	standard
@@ -142,6 +142,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/usbcdc/kernel/QcomUsbScreenshot.c	standard
 +bsd/dev/board/usbcdc/kernel/QcomXnuUsbDebug.c	standard
 +bsd/dev/board/hakios_usbmux.c	standard
++bsd/dev/board/soccp.c	standard
 +bsd/dev/board/cs35l43.c	standard
 +bsd/dev/board/board.c	standard
 +bsd/dev/board/backlight.c	standard
@@ -192,7 +193,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +239,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +248,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -207,7 +208,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +472,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +481,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -215,7 +216,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +496,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +505,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -272,7 +273,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
-@@ -111,8 +125,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -111,8 +126,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
