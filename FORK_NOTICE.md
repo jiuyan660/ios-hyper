@@ -16,6 +16,8 @@
    - 参考了高通平台移植经验、电源/系统调优思路与相关生态适配方案。
 2. **[`melvincarroz/ios-hyper`](https://github.com/melvincarroz/ios-hyper)**
    - 本仓库直接上游基线，提供 Xiaomi 17 Pro Max (`popsicle` / SM8850) 运行 iOS 27 的核心内核、驱动、构建系统与双系统切换基础框架。
+3. **[`jiuyan660/ios-hyper`](https://github.com/jiuyan660/ios-hyper)**
+   - 融合了 `main` 分支（`3be9755`、`0c1f247`）的移植与修复：Wi-Fi 160 MHz (`Peach*`)、SM8850 省电调度、双系统互切（`IOSHNEXTios`）、FFmpeg VP9/AV1 软解、音频插件、`RedwoodEdgeBack`、天气样式修复、相机重入保护及通话 UI 基础实现。
 
 > **合规声明**
 > - 本仓库**不包含** Apple IPSW、个人设备密钥、从手机提取的私有固件（`fw-camera/` 等）、`sm8850_adsp_*.h` 校准头文件、`ios-hyper.conf` 或签名私钥（`debug.keystore`）。
@@ -34,7 +36,7 @@
 | **电量计校准（`bq27z561`）** | ✅ 已实机验证 | `new10`：iOS `83%, 4368 mV (充电中), 40.45°C, cyc=43` vs HyperOS `86%, 4312 mV, 40.0°C, cyc=43`，读数高度一致。 |
 | **通话全屏 UI（`InCallService`）** | ✅ 已实机验证（崩溃修复） | 修复 `requestFullScreenSpringBoardPresentationWithCompletion:nil` 空指针崩溃；用户确认完整通话页面正常，日志中崩溃次数为 `0`。（灵动岛最小化/恢复待补测。） |
 | **`ScreenTimeAgent` CPU 占用** | ✅ 已实机验证 | 默认禁用（可通过 `ENABLE_SCREENTIME=1` 开启），`cputop: 30 s` 从 `~29 s` 降至 `~2 s`（`new10` 为 `0` 条）。 |
-| **Wi-Fi 160 MHz / 省电 / 双系统互切 / VP9·AV1 等融合项** | ✅ 已合并编译 | 随 `4aaae11` 合并，`new9`/`new10` 运行稳定，`gpu2-vk device lost = 0`。 |
+| **`jiuyan660/ios-hyper` 融合项（Wi-Fi 160 MHz / 省电 / 双系统互切 / VP9·AV1 等）** | ✅ 已合并编译 | 随 `4aaae11` 合并，`new9`/`new10` 运行稳定，`gpu2-vk device lost = 0`。 |
 | **Siri** | ❌ 当前不可用 | 本地 WSL 构建环境缺少 `external/anisette-deps` 静态库，回退至桩实现。 |
 | **HyperOS Root 工具箱 APK** | ✅ `v2.3` 已验证 / 🟡 `v2.6` 待实测 | `v2.3` 已实机验证刷入 `boot_b`、切 iOS 27 与日志导出；`v2.6` 已完成本地编译与签名校验，待实机安装测试。 |
 
@@ -47,7 +49,7 @@
 | Commit | 说明 |
 | :--- | :--- |
 | `b01f737` | 充电栈：保存 `QC 9V`、Type-C `2:1` PPS Stage A、`nu1671@34` 无线遥测与 PD 适配器身份探测 |
-| `4aaae11` | 合并外部移植更新（`3be9755`, `0c1f247`），保留本地充电栈与国区 Store 配置 |
+| `4aaae11` | 合并 `jiuyan660/ios-hyper` (`3be9755`, `0c1f247`)，保留本地充电栈与国区 Store 配置 |
 | `a79c3ae` | 修复 `InCallService` 传 `nil` completion 崩溃；默认禁用高占用 `ScreenTimeAgent`；`QC 9V` 探测延后 1 轮（`!edge`）解开 `1734 mA` 限流墙（解锁 `25.2 W`） |
 | `f1c85d9` | 新增 `nu1671` 中断清除序列（`wls_clr=1`）与受控单次 `QC 12V` 探测（`fastchg_qc12=1`） |
 | `bc7d951` | 修复 XNU 内核 `soccp.c` 中 `strstr` 未声明问题（改为 `strnstr`） |
@@ -57,7 +59,8 @@
 | `fe4785f` | **v2.3**：直接按十六进制校验 `IOSHBOOT`（`494f5348424f4f54`）并记录 `dd` 诊断信息（**实机可用**） |
 | `ea5db8d` | **v2.4**：日志默认导出至 `/sdcard/Documents`；顶部 **Miles** 署名徽章；中/英双语自适应；按钮精简为「`从 Download 选`」与圆角/水波纹优化；顶部刷新旁新增日/夜主题切换；底部 GitHub 致谢卡片 |
 | `84130d5` | **v2.5**：修复 `v2.4` 在 `setContentView()` 前调用 `getInsetsController()` 导致的启动闪退，并增加启动异常兜底堆栈页 |
-| *(本次)* | **v2.6**：调整 APK 与 `FORK_NOTICE.md` 致谢名单（仅保留 `chashaochang/nx789j-hackios` 与 `melvincarroz/ios-hyper`） |
+| `34676aa` | **v2.6**：调整 APK 与 `FORK_NOTICE.md` 致谢名单 |
+| *(本次)* | **v2.6**：恢复 `jiuyan660/ios-hyper` 至 APK 与 `FORK_NOTICE.md` 致谢名单（版本号保持 `v2.6`） |
 
 ---
 
@@ -67,7 +70,7 @@
 
 - **路径**：`tools/ios-hyper/switch-os/android/releases/SwitchToIos-v2.6.apk`
 - **版本**：`v2.6`（`versionCode=8`，`45,621 B`，APK Signature Scheme v3，`minSdk=31`，`targetSdk=34`）
-- **SHA-256**：`83e0b402f4650560661979a65736915f8322b74774163146db99a58f263fe170`
+- **SHA-256**：`0e8456792f4ab9b2abf0ff4afed5813e58c0803adbc36794b1a2b76fd44ab126`
 - **校验文件**：`tools/ios-hyper/switch-os/android/releases/SHA256SUMS`
 
 > **刷写安全提示**：工具箱仅在 `ro.boot.slot_suffix=_a` 且校验通过（`96 MiB`、`IOSHBOOT` 魔数、`SHA-256`）时才会备份并写入 `boot_b`，刷后自动全盘回读校验；`system27.apfs` 当前仅提供只读检查。

@@ -748,6 +748,11 @@ public class MainActivity extends Activity {
             "melvincarroz / ios-hyper",
             "https://github.com/melvincarroz/ios-hyper",
             "https://github.com/melvincarroz/ios-hyper"));
+        creditsCard.addView(creditItem(
+            "3",
+            "jiuyan660 / ios-hyper",
+            "https://github.com/jiuyan660/ios-hyper",
+            "https://github.com/jiuyan660/ios-hyper"));
         root.addView(creditsCard);
 
         updateChipStyles();
