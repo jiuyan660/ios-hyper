@@ -13,8 +13,10 @@
  *    Per iOS 27 (24A437) disassembly of -[ADDeviceAuthenticationSessionV1 signData:error:], V1 ignores the
  *    input NSData and signs an empty 0-byte buffer; V0 signs the passed NSData directly.
  */
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <apple_auth/core.hpp>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
@@ -35,6 +37,7 @@
 
 /* <servers/bootstrap.h> is not in our SDK; libxpc exports it */
 extern "C" kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp);
+extern "C" CFStringRef IDSCopyLocalDeviceUniqueID(void);
 
 #define FP_PREFIX       "com.apple.fairplayd"
 #define FP_PORTS        8
@@ -150,12 +153,19 @@ hk_mach_msg(mach_msg_header_t *msg, mach_msg_option_t option, mach_msg_size_t se
 	return mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify);
 }
 
+static CFStringRef
+hk_IDSCopyLocalDeviceUniqueID(void)
+{
+	return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("HAKIOS-LOCAL-IDS-DEVICE-0001"));
+}
+
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	const void *replacement;
 	const void *original;
 } interposers[] = {
 	{ (const void *)hk_bootstrap_look_up, (const void *)bootstrap_look_up },
 	{ (const void *)hk_mach_msg, (const void *)mach_msg },
+	{ (const void *)hk_IDSCopyLocalDeviceUniqueID, (const void *)IDSCopyLocalDeviceUniqueID },
 };
 
 /* ---- SAP v200 authentication hooks for ADDeviceAuthenticationSessionV1 / V0 ---- */
@@ -476,6 +486,113 @@ install_siri_sap_hooks(void)
 	    hooked, v1 != Nil ? 1 : 0, v0 != Nil ? 1 : 0);
 }
 
+/* ---- IDS deadlock unblock & 19.2 MHz CoreSpeech StartTime fix ---- */
+
+static void hk_ids_noop(id self, SEL _cmd) { (void)self; (void)_cmd; }
+static BOOL hk_ids_ret_no_0(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
+static BOOL hk_ids_ret_no_1(id self, SEL _cmd, BOOL a) { (void)self; (void)_cmd; (void)a; return NO; }
+static BOOL hk_ids_ret_no_4(id self, SEL _cmd, BOOL a, id b, id c, unsigned int d) {
+	(void)self; (void)_cmd; (void)a; (void)b; (void)c; (void)d; return NO;
+}
+
+static IMP g_cs_start_rec_orig = NULL;
+static BOOL
+hk_cs_start_recording(id self, SEL _cmd, NSDictionary *settings, NSError **error)
+{
+	NSDictionary *fixed = settings;
+	if (settings != nil && [settings isKindOfClass:[NSDictionary class]] && settings[@"StartTime"] != nil) {
+		NSMutableDictionary *m = [settings mutableCopy];
+		[m removeObjectForKey:@"StartTime"];
+		fixed = m;
+	}
+	return ((BOOL (*)(id, SEL, NSDictionary *, NSError **))g_cs_start_rec_orig)(self, _cmd, fixed, error);
+}
+
+/* Without on-device endpointer assets, Siri enables server-side endpointing which waits ~5.6 s of
+ * trailing silence after the last partial recognition before finalizing. Triggering stopSpeechWithOptions:nil
+ * after 850 ms of stable partial results cuts response latency to ~1 s without interrupting long utterances
+ * or affecting keyboard dictation (ADDictationConnection is untouched). */
+static const int64_t kAutoEndpointDelayNs = 850LL * NSEC_PER_MSEC;
+static _Atomic uint64_t g_ep_gen = 0;
+static IMP g_ad_partial_orig = NULL;
+static IMP g_ad_recognized_orig = NULL;
+static IMP g_ad_stop_speech_orig = NULL;
+
+static void
+hk_ad_partial(id self, SEL _cmd, id partial)
+{
+	if (g_ad_partial_orig != NULL) {
+		((void (*)(id, SEL, id))g_ad_partial_orig)(self, _cmd, partial);
+	}
+	uint64_t gen = atomic_fetch_add(&g_ep_gen, 1) + 1;
+	__weak id weakSelf = self;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kAutoEndpointDelayNs),
+	    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		if (atomic_load(&g_ep_gen) != gen) {
+			return;
+		}
+		id strongSelf = weakSelf;
+		if (strongSelf == nil) {
+			return;
+		}
+		((void (*)(id, SEL, id))objc_msgSend)(strongSelf, sel_registerName("stopSpeechWithOptions:"), nil);
+	});
+}
+
+static void
+hk_ad_recognized(id self, SEL _cmd, id r, id m, id u)
+{
+	atomic_fetch_add(&g_ep_gen, 1);
+	if (g_ad_recognized_orig != NULL) {
+		((void (*)(id, SEL, id, id, id))g_ad_recognized_orig)(self, _cmd, r, m, u);
+	}
+}
+
+static void
+hk_ad_stop_speech(id self, SEL _cmd, id opts)
+{
+	atomic_fetch_add(&g_ep_gen, 1);
+	if (g_ad_stop_speech_orig != NULL) {
+		((void (*)(id, SEL, id))g_ad_stop_speech_orig)(self, _cmd, opts);
+	}
+}
+
+static void
+install_siri_runtime_fixes(void)
+{
+	int ids_hooked = 0;
+	int cs_hooked = 0;
+	int ep_hooked = 0;
+
+	dlopen("/System/Library/PrivateFrameworks/IDS.framework/IDS", RTLD_LAZY);
+	Class ids = objc_getClass("IDSDaemonController");
+	if (ids != Nil) {
+		if (hook_method(ids, "blockUntilConnected", (IMP)hk_ids_noop) != NULL) ids_hooked++;
+		if (hook_method(ids, "_blockUntilSendQueueIsEmpty", (IMP)hk_ids_noop) != NULL) ids_hooked++;
+		if (hook_method(ids, "connectToDaemon", (IMP)hk_ids_ret_no_0) != NULL) ids_hooked++;
+		if (hook_method(ids, "connectToDaemonWithLaunch:", (IMP)hk_ids_ret_no_1) != NULL) ids_hooked++;
+		if (hook_method(ids, "connectToDaemonWithLaunch:services:commands:capabilities:", (IMP)hk_ids_ret_no_4) != NULL) ids_hooked++;
+	}
+
+	dlopen("/System/Library/PrivateFrameworks/CoreSpeech.framework/CoreSpeech", RTLD_LAZY);
+	Class cs = objc_getClass("CSSpeechController");
+	if (cs != Nil) {
+		g_cs_start_rec_orig = hook_method(cs, "startRecordingWithSettings:error:", (IMP)hk_cs_start_recording);
+		if (g_cs_start_rec_orig != NULL) cs_hooked = 1;
+	}
+
+	Class adConn = objc_getClass("ADClientConnection");
+	if (adConn != Nil) {
+		g_ad_partial_orig = hook_method(adConn, "adSpeechRecognizedPartialResult:", (IMP)hk_ad_partial);
+		g_ad_recognized_orig = hook_method(adConn, "adSpeechRecognized:usingSpeechModel:sessionUUID:", (IMP)hk_ad_recognized);
+		g_ad_stop_speech_orig = hook_method(adConn, "stopSpeechWithOptions:", (IMP)hk_ad_stop_speech);
+		if (g_ad_partial_orig != NULL) ep_hooked = 1;
+	}
+
+	say("assistantd: runtime fixes installed (ids_hooks=%d, cs_starttime_fix=%d, auto_endpoint=%d)\n",
+	    ids_hooked, cs_hooked, ep_hooked);
+}
+
 __attribute__((constructor))
 static void
 assistantd_init(void)
@@ -504,6 +621,7 @@ assistantd_init(void)
 		lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
 	}
 	install_siri_sap_hooks();
+	install_siri_runtime_fixes();
 	say("assistantd: fairplayd guard + SAP v200 signer in (MIG %d-%d: %d ms limit)\n",
 	    MIG_LOW, MIG_HIGH, WAIT_MS);
 }

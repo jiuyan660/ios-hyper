@@ -537,7 +537,7 @@ PY
 # (2026-12-18) findmydeviced SIGABRT-loops 25-30x/10min without Apple FindMy hardware lock; disable with findmybeaconingd to save CPU/heat and avoid abnormal FindMy server pings.
 for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices \
     com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd \
-    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd; do
+    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd com.apple.managedappdistributiond; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
@@ -792,6 +792,8 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
+/hakios/lib/libhakios-sirittsd.dylib sirittsd
+/hakios/lib/libhakios-screentime.dylib ScreenTimeAgent UsageTrackingAgent
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
@@ -939,21 +941,56 @@ PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.airplayd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  AirPlay: airplayd with its sound plug-in"
 fi
-# ScreenTimeAgent disabled by default: in ios-log-new8 it spun at ~98% CPU (29.5s / 30s), causing heat and drain.
-# Set ENABLE_SCREENTIME=1 when building if you explicitly want to test ScreenTime.
-if [ "${ENABLE_SCREENTIME:-0}" = "1" ] && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" ]; then
+# ScreenTimeAgent: enabled by default together with libhakios-screentime.dylib, which stops the
+# DMFConnection -> com.apple.dmd busy reconnect loop (dropping CPU from ~98% to 0.0%).
+# Set ENABLE_SCREENTIME=0 to disable.
+if [ "${ENABLE_SCREENTIME:-1}" = "1" ] && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" ]; then
 	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" "$T/LaunchDaemons/com.apple.ScreenTimeAgent.plist" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], 'rb') as f:
     job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
 job.pop('LaunchEvents', None)
 job['ThrottleInterval'] = 20
 with open(sys.argv[2], 'wb') as f:
     plistlib.dump(job, f)
 PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
-	echo "  ScreenTime: com.apple.ScreenTimeAgent registered via jbsetup job"
+	echo "  ScreenTime: com.apple.ScreenTimeAgent registered via jbsetup job (with libhakios-screentime.dylib)"
 fi
+# Runtime Settings > Apps fix & ScreenTime fallback (works without reflashing the read-only DSU system volume):
+# com.apple.managedappdistributiond hangs at startup and blocks InstalledApps.settings'
+# await AppDistributor.shouldShowAppInstallationSettings(), leaving Settings > Apps blank.
+cat > "$T/bin/settings-apps-fix.sh" <<'APPSFIXEOF'
+#!/hakios/bin/sh
+# 等待 /var/jb 挂载完成并找到可用的 launchctl（iOS 27 原生无 /bin/launchctl）
+LCTL=""
+i=0
+while [ $i -lt 30 ]; do
+	for c in /var/jb/usr/bin/launchctl /var/jb/bin/launchctl /bin/launchctl; do
+		if [ -x "$c" ]; then
+			LCTL="$c"
+			break
+		fi
+	done
+	[ -n "$LCTL" ] && break
+	sleep 2
+	i=$((i + 1))
+done
+if [ -n "$LCTL" ]; then
+	sleep 3
+	"$LCTL" remove com.apple.managedappdistributiond 2>/dev/null || true
+	killall -9 managedappdistributiond 2>/dev/null || true
+	if [ -f /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist ]; then
+		if ! "$LCTL" list 2>/dev/null | grep -q 'com\.apple\.ScreenTimeAgent$'; then
+			"$LCTL" load /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist 2>/dev/null || true
+		fi
+	fi
+fi
+APPSFIXEOF
+chmod 755 "$T/bin/settings-apps-fix.sh"
+{ echo "/hakios/bin/sh /hakios/bin/settings-apps-fix.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (popsicle, 11-23) our own tweaks for iOS 27 (TWEAKS27=DIR of .debs, default ~/port/tweaks27/debs): installed by dpkg at
 # boot when their version is new (darwin/userland/tweaks-install.sh)
 TWEAKS27=${TWEAKS27:-}

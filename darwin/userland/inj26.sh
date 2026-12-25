@@ -201,7 +201,8 @@ if [ -f "$AA_DIR/arm64e/libapple_auth_adi_arm64e.a" ] && [ -f "$AA_DIR/arm64e/li
 		-fobjc-arc -DAPPLE_AUTH_STATIC_DEFINE \
 		-I"$AA_DIR/apple-auth/include" -I"$AA_DIR/arm64e/aa_inc" \
 		-dynamiclib -install_name /hakios/lib/libhakios-assistantd.dylib \
-		-framework Foundation -framework Security -lobjc \
+		-framework CoreFoundation -framework Foundation -framework Security -lobjc \
+		-Wl,-undefined,dynamic_lookup \
 		-o "$O/libhakios-assistantd.dylib" "$RN/../components/siri/inject_assistantd.mm" \
 		"$AA_DIR/arm64e/libapple_auth_adi_arm64e.a" "$AA_DIR/arm64e/libmbedcrypto_arm64e.a"
 else
@@ -241,6 +242,14 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -
 	-framework Foundation -framework CoreFoundation -framework Security -lobjc \
 	-Wl,-undefined,dynamic_lookup \
 	-o "$O/libhakios-lockdown.dylib" "$RN/../components/usb/inject_lockdown.m"
+# ScreenTimeAgent DMFConnection dmd reconnect storm fix (drops 98% CPU spin to 0.0%)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-screentime.dylib \
+	-framework Foundation -lobjc \
+	-o "$O/libhakios-screentime.dylib" "$RN/../components/screentime/inject_screentime.m"
+# sirittsd offline Chinese Vocalizer voice path remap + Osprey skip + AudioSession fallback
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
+	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
+	-o "$O/libhakios-sirittsd.dylib" "$RN/../components/siri/inject_sirittsd.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here
