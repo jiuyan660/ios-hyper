@@ -57,7 +57,7 @@ public class MainActivity extends Activity {
     private static final String LOG_EXPORT_DIR = "/sdcard/Documents";
     private static final String PREFS_NAME = "ios_hyper_prefs";
     private static final String KEY_DARK_MODE = "dark_mode";
-    private static final String APP_VERSION = "v2.4";
+    private static final String APP_VERSION = "v2.5";
 
     // Theme palette (switched dynamically by darkMode)
     private boolean darkMode = true;
@@ -153,15 +153,24 @@ public class MainActivity extends Activity {
     }
 
     private void applySystemBars() {
-        Window w = getWindow();
-        w.setStatusBarColor(bgPage);
-        w.setNavigationBarColor(bgPage);
-        WindowInsetsController ic = w.getInsetsController();
-        if (ic != null) {
-            int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-            ic.setSystemBarsAppearance(darkMode ? 0 : mask, mask);
-        }
+        try {
+            Window w = getWindow();
+            if (w == null) return;
+            try { w.setStatusBarColor(bgPage); } catch (Throwable ignored) {}
+            try { w.setNavigationBarColor(bgPage); } catch (Throwable ignored) {}
+            View decor = w.peekDecorView();
+            if (decor == null) return;
+            decor.post(() -> {
+                try {
+                    WindowInsetsController ic = w.getInsetsController();
+                    if (ic != null) {
+                        int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                        ic.setSystemBarsAppearance(darkMode ? 0 : mask, mask);
+                    }
+                } catch (Throwable ignored) {}
+            });
+        } catch (Throwable ignored) {}
     }
 
     private int statusColor(int kind) {
@@ -184,8 +193,8 @@ public class MainActivity extends Activity {
         darkMode = !darkMode;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean(KEY_DARK_MODE, darkMode).apply();
         applyPalette();
-        applySystemBars();
         setContentView(buildUi());
+        applySystemBars();
         restoreCachedUiState();
     }
 
@@ -213,40 +222,101 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showCrashScreen(Throwable err) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append(err.getClass().getName()).append(": ").append(err.getMessage()).append('\n');
+            for (StackTraceElement el : err.getStackTrace()) {
+                sb.append("  at ").append(el.toString()).append('\n');
+            }
+            Throwable cause = err.getCause();
+            if (cause != null) {
+                sb.append("Caused by: ").append(cause.getClass().getName()).append(": ").append(cause.getMessage()).append('\n');
+                for (StackTraceElement el : cause.getStackTrace()) {
+                    sb.append("  at ").append(el.toString()).append('\n');
+                }
+            }
+            String trace = sb.toString();
+            appendAppLog("FATAL:\n" + trace);
+
+            ScrollView sv = new ScrollView(this);
+            sv.setBackgroundColor(0xFF1A0E10);
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(16), dp(24), dp(16), dp(24));
+
+            TextView title = new TextView(this);
+            title.setText("iOS-Hyper Toolbox " + APP_VERSION + " 启动异常");
+            title.setTextColor(0xFFFF6B6B);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            box.addView(title);
+
+            Button copy = new Button(this);
+            copy.setText("复制崩溃堆栈");
+            copy.setOnClickListener(v -> {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("crash", trace));
+                Toast.makeText(this, "已复制崩溃信息", Toast.LENGTH_SHORT).show();
+            });
+            box.addView(copy);
+
+            TextView body = new TextView(this);
+            body.setText(trace);
+            body.setTextColor(0xFFF1F5F9);
+            body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            body.setTypeface(Typeface.MONOSPACE);
+            body.setTextIsSelectable(true);
+            body.setPadding(0, dp(12), 0, 0);
+            box.addView(body);
+
+            sv.addView(box);
+            setContentView(sv);
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        requestWindowFeature(Window.FEATURE_NO_TITLE);
-        detectLocale();
-        loadThemePref();
-        applySystemBars();
-        lastStatusMsg = t("就绪", "Ready");
-        setContentView(buildUi());
+        try { requestWindowFeature(Window.FEATURE_NO_TITLE); } catch (Throwable ignored) {}
         initAppLog();
-        refreshStatus();
-        loadLatestCachedLog();
+        try {
+            detectLocale();
+            loadThemePref();
+            lastStatusMsg = t("就绪", "Ready");
+            setContentView(buildUi());
+            applySystemBars();
+            refreshStatus();
+            loadLatestCachedLog();
+        } catch (Throwable err) {
+            showCrashScreen(err);
+        }
     }
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        boolean prevZh = isZh;
-        detectLocale();
-        SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        boolean themeChanged = false;
-        if (!sp.contains(KEY_DARK_MODE)) {
-            int uiMode = newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK;
-            boolean sysDark = (uiMode != Configuration.UI_MODE_NIGHT_NO);
-            if (sysDark != darkMode) {
-                darkMode = sysDark;
-                applyPalette();
-                applySystemBars();
-                themeChanged = true;
+        try {
+            boolean prevZh = isZh;
+            detectLocale();
+            SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            boolean themeChanged = false;
+            if (!sp.contains(KEY_DARK_MODE)) {
+                int uiMode = newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK;
+                boolean sysDark = (uiMode != Configuration.UI_MODE_NIGHT_NO);
+                if (sysDark != darkMode) {
+                    darkMode = sysDark;
+                    applyPalette();
+                    themeChanged = true;
+                }
             }
-        }
-        if (prevZh != isZh || themeChanged) {
-            setContentView(buildUi());
-            restoreCachedUiState();
+            if (prevZh != isZh || themeChanged) {
+                setContentView(buildUi());
+                applySystemBars();
+                restoreCachedUiState();
+            }
+        } catch (Throwable err) {
+            appendAppLog("onConfigurationChanged error: " + err);
         }
     }
 
