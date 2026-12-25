@@ -524,6 +524,24 @@ i2c_read_reg16_be_bus(struct i2c_gpio *bus, const char *name, uint8_t addr, uint
 	return ok;
 }
 
+static bool
+i2c_write_reg16_be_u8(struct i2c_gpio *bus, const char *name, uint8_t addr, uint16_t reg, uint8_t val)
+{
+	bool ok = false;
+
+	if (!i2c_take_recover(bus, name)) {
+		return false;
+	}
+	i2c_gpio_start(bus);
+	ok = i2c_gpio_write(bus, (uint8_t)(addr << 1)) &&
+	    i2c_gpio_write(bus, (uint8_t)(reg >> 8)) &&
+	    i2c_gpio_write(bus, (uint8_t)(reg & 0xff)) &&
+	    i2c_gpio_write(bus, val);
+	i2c_gpio_stop(bus);
+	i2c_gpio_give_back(bus);
+	return ok;
+}
+
 static void
 chg_probe_sc8585(uint32_t ovpgate_mode)
 {
@@ -710,6 +728,57 @@ hakios_wls_probe_snap(const char *why, char *out, size_t out_cap)
 		return false;
 	}
 	return chg_probe_nu1671_snap(why, out, out_cap);
+}
+
+/*
+ * Exact interrupt-clear command sequence verified from nuvolta_1671.ko
+ * (nuvolta_1671_interrupt_work -> rx1671_write(dev, val, reg)):
+ *   0x0000 = 0x68, 0x0001 = 0x02, 0x0002 = 0xff, 0x0003 = 0xff, 0x0060 = 0x04
+ * Only runs when RX mode == 1 and INT_LO/INT_HI is actually latched.
+ */
+bool
+hakios_wls_clear_int(char *out, size_t out_cap)
+{
+	struct i2c_gpio bus = { .sda = NU1671_SDA, .scl = NU1671_SCL };
+	uint8_t mode = 0, i0_b = 0, i1_b = 0, rs_b = 0;
+	uint8_t i0_a = 0, i1_a = 0, rs_a = 0, fc_a = 0;
+	uint8_t vo[2] = { 0 }, io[2] = { 0 };
+	bool ok;
+
+	if (vbat_tlmm == 0) {
+		return false;
+	}
+	if (!i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_RX_PWR_MODE, &mode, 1) ||
+	    mode != 1) {
+		return false;
+	}
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_INT_LO, &i0_b, 1);
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_INT_HI, &i1_b, 1);
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_RX_STS, &rs_b, 1);
+	if (i0_b == 0 && i1_b == 0) {
+		return false;
+	}
+	ok = i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0000, 0x68) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0001, 0x02) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0002, 0xff) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0003, 0xff) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0060, 0x04);
+	delay_for_interval(50, NSEC_PER_MSEC);
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_INT_LO, &i0_a, 1);
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_INT_HI, &i1_a, 1);
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_RX_STS, &rs_a, 1);
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_FASTCHG_STS, &fc_a, 1);
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VOUT_LO, vo, 2);
+	(void)i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_IOUT_LO, io, 2);
+	unsigned uvo = (unsigned)(vo[0] | ((unsigned)vo[1] << 8));
+	unsigned uio = (unsigned)(io[0] | ((unsigned)io[1] << 8));
+	say("vbat: nu1671@34 clr_int ok=%d int=%02x%02x->%02x%02x r2f=%x->%x fc=%x vo=%u io=%u\n",
+	    ok, i0_b, i1_b, i0_a, i1_a, rs_b, rs_a, fc_a, uvo, uio);
+	if (out != NULL && out_cap > 0) {
+		snprintf(out, out_cap, "c=%02x%02x>%02x%02x r=%x>%x fc=%x vo=%u io=%u",
+		    i0_b, i1_b, i0_a, i1_a, rs_b, rs_a, fc_a, uvo, uio);
+	}
+	return ok;
 }
 
 bool
