@@ -2821,7 +2821,7 @@ ufs_wish_find_loader_part(void)
 static int
 ufs_sysctl_switch_hyperos(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	bool can_loader = (ufs_page != NULL && !ufs_dead);
+	bool can_loader = (ufs_page != NULL && !ufs_dead && !ufs_own_on);
 	int val = (!ufs_wish_ready && !can_loader) ? -1 : (ufs_wish_armed ? 1 : 0);
 	int error = sysctl_handle_int(oidp, &val, 0, req);
 	char who[32] = "";
@@ -2862,8 +2862,19 @@ ufs_sysctl_switch_hyperos(struct sysctl_oid *oidp, __unused void *arg1, __unused
 			    (const char *)ufs_page->part[ufs_wish_part].name, ufs_wish_lun, ufs_wish_lba);
 		}
 	} else if (can_loader) {
-		uint32_t part = ufs_wish_find_loader_part();
+		bool took_out = false;
+		uint32_t part;
 
+		lck_mtx_lock(&ufs_write_mtx);
+		if (!ufs_write_out && (ufs_native_on || ufshc_list_in())) {
+			ufs_write_was_native = ufs_native_on;
+			ufs_write_busy = true;
+			ufs_write_out = true;
+			ufs_native_on = false;
+			ufs_native_out("switch_hyperos");
+			took_out = true;
+		}
+		part = ufs_wish_find_loader_part();
 		if (part == BLOCK_MAX_PARTS) {
 			error = ENXIO;
 		} else {
@@ -2879,6 +2890,10 @@ ufs_sysctl_switch_hyperos(struct sysctl_oid *oidp, __unused void *arg1, __unused
 				printf("ufs: switch: wrote IOSHNEXTand wish to %s (loader mailbox)\n",
 				    (const char *)ufs_page->part[part].name);
 			}
+		}
+		lck_mtx_unlock(&ufs_write_mtx);
+		if (took_out) {
+			ufs_write_restore();
 		}
 	} else {
 		error = ENXIO;
@@ -2924,7 +2939,7 @@ ufs_stage2_setup(void)
 	if (ufs_klog != 0 && !ufs_klog_prepare(&klog_w)) {
 		ufs_klog = 0;
 	}
-	wish_ok = ufs_wish_prepare(&wish_w);
+	wish_ok = ufs_own_on && (ufs_nwr != 0 || ufs_klog == 1) && ufs_wish_prepare(&wish_w);
 	n = (ufs_nwr ? ufs_plan_n : 0) + (ufs_klog == 1 ? 1 : 0) + (wish_ok ? 1 : 0);
 	if (n != 0) {
 		all = kalloc_data(n * sizeof(*all), Z_WAITOK);
