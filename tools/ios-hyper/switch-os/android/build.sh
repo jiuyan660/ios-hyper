@@ -51,7 +51,9 @@ ANDROID_JAR="${ANDROID_JAR:-$ANDROID_SDK_ROOT/platforms/android-34/android.jar}"
 
 javac --release 11 -cp "$ANDROID_JAR" -d "$OUT_DIR/classes" \
     "$APP/src/com/ioshyper/switchios/MainActivity.java" \
-    "$APP/src/com/ioshyper/switchios/SwitchIosTileService.java"
+    "$APP/src/com/ioshyper/switchios/SwitchIosTileService.java" \
+    "$APP/src/com/ioshyper/switchios/ShareProvider.java" \
+    "$APP/src/com/ioshyper/switchios/LogParser.java"
 "$BT/d8" --min-api 31 --lib "$ANDROID_JAR" --output "$OUT_DIR" \
     "$OUT_DIR/classes/com/ioshyper/switchios/"*.class
 
