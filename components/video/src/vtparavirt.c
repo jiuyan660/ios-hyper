@@ -1713,9 +1713,11 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 	uint32_t codec = be32(fds + 4), width = (uint32_t)fds[32] << 8 | fds[33], height = (uint32_t)fds[34] << 8 | fds[35];
 	const uint8_t *extensions = fds + 86;
 	uint32_t extensions_size = be32(fds) - 86;
-	struct atom record;
+	struct atom record = { 0 };
+	bool has_record = false;
 	int depth = 8;
 	enum AVCodecID id;
+	const char *cname = "?";
 
 	if (codec == CC('a', 'v', 'c', '1')) {
 		if (!find_atom(extensions, extensions_size, CC('a', 'v', 'c', 'C'), &record) || record.size < 4) {
@@ -1725,7 +1727,9 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 		if (profile != 66 && profile != 77 && profile != 100) {
 			return -12910;   /* not 8-bit 4:2:0 (High 10, 4:2:2, 4:4:4): VideoToolbox decodes it another way */
 		}
+		has_record = true;
 		id = AV_CODEC_ID_H264;
+		cname = "H.264";
 	} else if (codec == CC('h', 'v', 'c', '1') || codec == CC('h', 'e', 'v', '1')) {
 		if (!find_atom(extensions, extensions_size, CC('h', 'v', 'c', 'C'), &record) || record.size < 23) {
 			return -12910;
@@ -1735,7 +1739,30 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 			return -12910;
 		}
 		depth = luma_depth > 8 ? 10 : 8;
+		has_record = true;
 		id = AV_CODEC_ID_HEVC;
+		cname = "HEVC";
+	} else if (codec == CC('v', 'p', '0', '9')) {
+		if (find_atom(extensions, extensions_size, CC('v', 'p', 'c', 'C'), &record) && record.size >= 8) {
+			/* vpcC fullbox: version(1)+flags(3)+profile(1)+level(1)+bitDepth[7:4] */
+			int bd = (record.body[6] >> 4) & 0xf;
+			if (bd == 10) {
+				depth = 10;
+			}
+			has_record = true;
+		}
+		id = AV_CODEC_ID_VP9;
+		cname = "VP9";
+	} else if (codec == CC('a', 'v', '0', '1')) {
+		if (find_atom(extensions, extensions_size, CC('a', 'v', '1', 'C'), &record) && record.size >= 4) {
+			/* av1C: marker/ver(1), seq_profile[7:5](1), high_bitdepth=bit6 of byte2 */
+			if ((record.body[2] & 0x40) != 0) {
+				depth = 10;
+			}
+			has_record = true;
+		}
+		id = AV_CODEC_ID_AV1;
+		cname = "AV1";
 	} else {
 		return -12906;
 	}
@@ -1748,15 +1775,17 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 		teardown(s);
 		return -12911;
 	}
-	s->ctx->extradata = av_mallocz(record.size + AV_INPUT_BUFFER_PADDING_SIZE);
-	if (s->ctx->extradata != NULL) {
-		memcpy(s->ctx->extradata, record.body, record.size);
-		s->ctx->extradata_size = (int)record.size;
+	if (has_record && record.size > 0) {
+		s->ctx->extradata = av_mallocz(record.size + AV_INPUT_BUFFER_PADDING_SIZE);
+		if (s->ctx->extradata != NULL) {
+			memcpy(s->ctx->extradata, record.body, record.size);
+			s->ctx->extradata_size = (int)record.size;
+		}
 	}
 	s->ctx->width = (int)width;
 	s->ctx->height = (int)height;
 	s->ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE | AV_CODEC_FLAG_LOW_DELAY;   /* (our FFmpeg's decode order: videodec.c) */
-	s->ctx->thread_count = 4;
+	s->ctx->thread_count = (width >= 1920 || height >= 1080) ? 6 : 4;
 	s->ctx->thread_type = FF_THREAD_SLICE;
 	int r = avcodec_open2(s->ctx, decoder, NULL);
 	if (r < 0) {
@@ -1773,7 +1802,7 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 		return -12904;
 	}
 	s->worker_made = true;
-	vtpv_say("paravirtual: session %s %ux%u, %d bits", id == AV_CODEC_ID_H264 ? "H.264" : "HEVC", width, height, depth);
+	vtpv_say("paravirtual: session %s %ux%u, %d bits (%d threads)", cname, width, height, depth, s->ctx->thread_count);
 	pixel_buffer_attributes(s);
 	return 0;
 }

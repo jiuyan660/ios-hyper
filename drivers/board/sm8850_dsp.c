@@ -97,6 +97,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -2456,7 +2457,15 @@ glink_room(void)
  * Boot-arg link_idle_us=1000: every millisecond always, as before.
  */
 #define LINK_IDLE_ROUNDS        5       /* (heat3 had 100: the sensor hub's readings, many a second, kept it at 1 ms all along) */
+#define LINK_DEEP_IDLE_ROUNDS   25
 static uint32_t link_idle_us = 5000;
+static uint32_t link_deep_idle_us = 15000;
+static uint32_t link_dark_idle_us = 20000;
+static int adsp_power_save = 1;
+SYSCTL_INT(_hw, OID_AUTO, hakios_adsp_power_save, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &adsp_power_save, 0, "SM8850 ADSP GLINK/speaker idle backoff (w16_power)");
+extern uint32_t hakios_backlight_power(void) __attribute__((weak));
+static volatile bool voice_wanted, voice_active, rec_in_try;
 static volatile uint32_t link_kick;
 
 static bool
@@ -3551,11 +3560,21 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	dsp_words(&last);
 	(void)PE_parse_boot_argn("link_idle_us", &link_idle_us, sizeof(link_idle_us));
 	while (link_wanted) {
-		/* (12-07) every millisecond while busy, every link_idle_us when quiet, woken by a sender either way */
+		/* (12-07 + w16_power) 1 ms while busy, 5 ms light idle, 15 ms deep idle / 20 ms screen-off idle; woken immediately by link_kick */
 		if (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked) {
 			sleep_us(1000);
 		} else {
-			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_us, NSEC_PER_USEC);
+			uint32_t wait_us = link_idle_us;
+
+			if (adsp_power_save != 0 && idle >= LINK_DEEP_IDLE_ROUNDS && !voice_active) {
+				bool screen_off = (hakios_backlight_power != NULL && hakios_backlight_power() == 0);
+
+				wait_us = screen_off ? link_dark_idle_us : link_deep_idle_us;
+				if (wait_us < link_idle_us) {
+					wait_us = link_idle_us;
+				}
+			}
+			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, wait_us, NSEC_PER_USEC);
 			if (link_kick == kicked) {
 				(void)thread_block(THREAD_CONTINUE_NULL);
 			} else {
@@ -4995,12 +5014,19 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 			spk_amp_ask(SPK_AMP_VOLUME, -(int32_t)MIN(below + extra, 800u), false);
 			busy = true;
 		}
-		sleep_ms(2);
 		{
-			/* how long the feeder stood still between two looks (2 ms asked): over 60 ms the DSP runs out */
-			uint64_t pause = now_us() - now;
+			/* w16_power: when amplifiers are off and iOS has stopped writing (>100 ms), relax 2 ms poll to 10 ms (DSP holds 80 ms) */
+			uint64_t wrote_now = spk_last_write_us;
+			bool quiet_idle = adsp_power_save != 0 && !on && !busy &&
+			    (wrote_now == 0 || now_us() - wrote_now >= SPK_ACTIVE_US);
 
-			spk_out.pause_max_us = MAX(spk_out.pause_max_us, pause);
+			sleep_ms(quiet_idle ? 10 : 2);
+			/* how long the feeder stood still between two looks (only tracked while audio is active) */
+			if (!quiet_idle) {
+				uint64_t pause = now_us() - now;
+
+				spk_out.pause_max_us = MAX(spk_out.pause_max_us, pause);
+			}
 		}
 	}
 	hakios_audio_set_sink("nothing", NULL);
@@ -5190,7 +5216,7 @@ static uint32_t rec_ios_mode;
 static volatile bool rec_ios_stopping, rec_ios_runs;
 static volatile uint32_t rec_ios_wants;         /* the device is open */
 /* (12-09 ims11) CALL AUDIO: mpss's wish, the voice thread busy, the mic thread inside rec_try, rec_try in voice mode */
-static volatile bool voice_wanted, voice_active, rec_in_try;
+/* voice_wanted, voice_active, rec_in_try forward-declared above for link_thread */
 static volatile bool voice_speaker;     /* (2026-12-11 sip9) iOS's speaker button: the top amplifier on the loudspeaker */
 static bool rec_voice;
 static void voice_graphs(uint32_t src_port);

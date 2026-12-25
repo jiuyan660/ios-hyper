@@ -54,10 +54,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFPlugInCOM.h>
 #include <CoreAudioTypes/CoreAudioTypes.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
@@ -214,6 +216,7 @@ struct device {
 	/* its clock, running while anybody does I/O */
 	unsigned running;               /* how many clients have started I/O */
 	UInt64 anchor;                  /* mach_absolute_time() when the first of them did (read and written atomically) */
+	UInt64 seed;                    /* bumped atomically when sample rate changes */
 };
 
 #define MIC_SOURCE              'imic'
@@ -244,10 +247,10 @@ static UInt32 mic_selected_count = 1;
 
 static struct device devices[] = {
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
-	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
-	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
-	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
-	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
+	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2, .seed = 1 },
+	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1, .seed = 1 },
+	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1, .seed = 1 },
+	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS, .seed = 1 },
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
 
@@ -279,6 +282,38 @@ static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
+static uint32_t codec_decim = 1u;       /* OBJECT_CODEC decimation: 1 = 48 kHz, 2 = 24 kHz, 3 = 16 kHz */
+#define CODEC_CFG_ACTION_DECIM  1ULL
+
+static inline uint32_t
+codec_current_decim(void)
+{
+	uint32_t d = __atomic_load_n(&codec_decim, __ATOMIC_ACQUIRE);
+
+	return (d == 2u || d == 3u) ? d : 1u;
+}
+
+static inline uint32_t
+codec_decim_for_rate(Float64 hz)
+{
+	if (hz == 48000.0) {
+		return 1u;
+	}
+	if (hz == 24000.0) {
+		return 2u;
+	}
+	if (hz == 16000.0) {
+		return 3u;
+	}
+	return 0u;
+}
+
+/* ZeroTimeStamp period for OBJECT_CODEC so (period * decim) stays aligned with the 48 kHz hardware clock. */
+static inline UInt32
+codec_ts_period_for(uint32_t decim)
+{
+	return decim == 2u ? (TIMESTAMP_PERIOD / 2u) : decim == 3u ? (TIMESTAMP_PERIOD / 3u) : TIMESTAMP_PERIOD;
+}
 
 static void
 say(const char *format, ...)
@@ -504,19 +539,175 @@ device_of(AudioObjectID object)
 	return NULL;
 }
 
-/* The one format of a stream: 16-bit samples at HAKIOS_AUDIO_RATE, so many channels. */
+/* The format of a stream: 16-bit PCM; OBJECT_CODEC_INPUT supports 48/24/16 kHz, all others stay at HAKIOS_AUDIO_RATE. */
 static AudioStreamBasicDescription
 format_of(AudioObjectID stream)
 {
 	const struct device *d = device_of(stream);
 	UInt32 channels = stream == d->output ? d->output_channels : d->input_channels;
+	Float64 rate = (stream == OBJECT_CODEC_INPUT) ?
+	    (Float64)(HAKIOS_AUDIO_RATE / codec_current_decim()) : (Float64)HAKIOS_AUDIO_RATE;
 
 	return (AudioStreamBasicDescription) {
-		       .mSampleRate = HAKIOS_AUDIO_RATE, .mFormatID = kAudioFormatLinearPCM,
+		       .mSampleRate = rate, .mFormatID = kAudioFormatLinearPCM,
 		       .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
 		       .mBytesPerPacket = 2 * channels, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * channels,
 		       .mChannelsPerFrame = channels, .mBitsPerChannel = 16,
 	};
+}
+
+static void codec_open(void);
+static void codec_close(void);
+static volatile UInt32 codec_running_atomic = 0u;
+static volatile uint32_t siri_mic_suspended = 0u;
+static volatile uint32_t siri_gate_busy = 0u;
+static UInt64 siri_gate_last_poll_ticks = 0ULL;
+static bool siri_gate_last_game_active = false;
+
+static bool
+codec_siri_game_opt_out(void)
+{
+	struct stat st;
+
+	return stat("/var/jb/.audio_keep_siri_in_game", &st) == 0;
+}
+
+static bool
+codec_query_game_active_cached(bool force)
+{
+	UInt64 now = mach_absolute_time();
+	UInt64 interval = (UInt64)(ticks_per_frame * (Float64)HAKIOS_AUDIO_RATE * 0.5);
+
+	if (!force && interval > 0 && now >= siri_gate_last_poll_ticks &&
+	    (now - siri_gate_last_poll_ticks) < interval) {
+		return siri_gate_last_game_active;
+	}
+	siri_gate_last_poll_ticks = now;
+
+	int active = 0;
+	size_t sz = sizeof(active);
+	if (sysctlbyname("kern.hakios.game_mode", &active, &sz, NULL, 0) == 0 && active != 0) {
+		siri_gate_last_game_active = true;
+		return true;
+	}
+	sz = sizeof(active);
+	if (sysctlbyname("hw.game_mode", &active, &sz, NULL, 0) == 0 && active != 0) {
+		siri_gate_last_game_active = true;
+		return true;
+	}
+	struct stat st;
+	siri_gate_last_game_active = (stat("/var/jb/.audio_game_active", &st) == 0);
+	return siri_gate_last_game_active;
+}
+
+static inline bool
+codec_should_suspend_passive_siri(bool game_active, UInt32 running, uint32_t decim, bool opt_out)
+{
+	return game_active && !opt_out && running == 1u && decim == 3u;
+}
+
+static void
+codec_schedule_siri_gate(bool want_suspend)
+{
+	if (!__atomic_compare_exchange_n(&siri_gate_busy, &(uint32_t){ 0u }, 1u, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		pthread_mutex_lock(&io_lock);
+		UInt32 running = __atomic_load_n(&codec_running_atomic, __ATOMIC_ACQUIRE);
+		uint32_t decim = codec_current_decim();
+		bool suspended = __atomic_load_n(&siri_mic_suspended, __ATOMIC_ACQUIRE) != 0u;
+
+		if (want_suspend && !suspended && running == 1u && decim == 3u) {
+			__atomic_store_n(&siri_mic_suspended, 1u, __ATOMIC_RELEASE);
+			codec_close();
+			say("hakios: audio: passive 16kHz Siri mic suspended (game active)\n");
+		} else if (!want_suspend && suspended) {
+			__atomic_store_n(&siri_mic_suspended, 0u, __ATOMIC_RELEASE);
+			if (running > 0u) {
+				codec_open();
+				say("hakios: audio: passive Siri mic resumed (running=%u, rate=%u Hz)\n",
+				    (unsigned)running, (unsigned)(HAKIOS_AUDIO_RATE / decim));
+			}
+		}
+		pthread_mutex_unlock(&io_lock);
+		__atomic_store_n(&siri_gate_busy, 0u, __ATOMIC_RELEASE);
+	});
+}
+
+static void
+codec_apply_decim_and_notify(uint32_t new_decim)
+{
+	struct device *codec_dev = device_of(OBJECT_CODEC);
+	uint32_t prev;
+	bool need_resume = false;
+	AudioServerPlugInHostRef cur_host;
+
+	if (new_decim != 1u && new_decim != 2u && new_decim != 3u) {
+		return;
+	}
+	pthread_mutex_lock(&lock);
+	prev = codec_current_decim();
+	if (prev != new_decim) {
+		if (codec_dev != NULL) {
+			__atomic_store_n(&codec_dev->anchor, mach_absolute_time(), __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&codec_decim, new_decim, __ATOMIC_RELEASE);
+		if (codec_dev != NULL) {
+			__atomic_fetch_add(&codec_dev->seed, 1ULL, __ATOMIC_RELEASE);
+		}
+		if (new_decim != 3u && __atomic_load_n(&siri_mic_suspended, __ATOMIC_ACQUIRE) != 0u &&
+		    __atomic_load_n(&codec_running_atomic, __ATOMIC_ACQUIRE) > 0u) {
+			need_resume = true;
+		}
+	}
+	cur_host = host;
+	pthread_mutex_unlock(&lock);
+	if (need_resume) {
+		codec_schedule_siri_gate(false);
+	}
+	if (prev == new_decim) {
+		return;
+	}
+	say("hakios: audio: Codec sample rate -> %u Hz (decim=%u)\n",
+	    (unsigned)(HAKIOS_AUDIO_RATE / new_decim), (unsigned)new_decim);
+	if (cur_host != NULL && cur_host->PropertiesChanged != NULL) {
+		AudioObjectPropertyAddress dev_changed[2] = {
+			{ kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, 0 },
+			{ kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal, 0 },
+		};
+		AudioObjectPropertyAddress str_changed[2] = {
+			{ kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, 0 },
+			{ kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal, 0 },
+		};
+		cur_host->PropertiesChanged(cur_host, OBJECT_CODEC, 2, dev_changed);
+		cur_host->PropertiesChanged(cur_host, OBJECT_CODEC_INPUT, 2, str_changed);
+	}
+}
+
+static OSStatus
+codec_request_decim_change(uint32_t new_decim)
+{
+	uint32_t cur_decim;
+	AudioServerPlugInHostRef cur_host;
+
+	if (new_decim != 1u && new_decim != 2u && new_decim != 3u) {
+		return kAudioDeviceUnsupportedFormatError;
+	}
+	pthread_mutex_lock(&lock);
+	cur_decim = codec_current_decim();
+	cur_host = host;
+	pthread_mutex_unlock(&lock);
+	if (cur_decim == new_decim) {
+		return 0;
+	}
+	if (cur_host != NULL && cur_host->RequestDeviceConfigurationChange != NULL) {
+		return cur_host->RequestDeviceConfigurationChange(
+		    cur_host, OBJECT_CODEC, CODEC_CFG_ACTION_DECIM, (void *)(uintptr_t)new_decim);
+	}
+	codec_apply_decim_and_notify(new_decim);
+	return 0;
 }
 
 static HRESULT
@@ -579,8 +770,22 @@ device_client(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID
 }
 
 static OSStatus
-configuration_change(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, __unused UInt64 action,
-    __unused void *info)
+perform_configuration_change(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt64 action, void *info)
+{
+	if (object == OBJECT_CODEC && action == CODEC_CFG_ACTION_DECIM) {
+		uint32_t new_decim = (uint32_t)(uintptr_t)info;
+
+		if (new_decim != 1u && new_decim != 2u && new_decim != 3u) {
+			return kAudioHardwareIllegalOperationError;
+		}
+		codec_apply_decim_and_notify(new_decim);
+	}
+	return 0;
+}
+
+static OSStatus
+abort_configuration_change(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object,
+    __unused UInt64 action, __unused void *info)
 {
 	return 0;
 }
@@ -596,8 +801,10 @@ struct value {
 		Float32 decimal;
 		CFStringRef string;
 		AudioValueRange range;
+		AudioValueRange ranges[3];
 		AudioStreamBasicDescription format;
 		AudioStreamRangedDescription ranged;
+		AudioStreamRangedDescription rangeds[3];
 	} u;
 };
 
@@ -800,12 +1007,23 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			v.empty = v.size == 0;
 			break;
 		case kAudioDevicePropertyNominalSampleRate:
-			v.u.number = HAKIOS_AUDIO_RATE;
+			v.u.number = (d->object == OBJECT_CODEC) ?
+			    (Float64)(HAKIOS_AUDIO_RATE / codec_current_decim()) : (Float64)HAKIOS_AUDIO_RATE;
 			v.size = sizeof(Float64);
 			break;
 		case kAudioDevicePropertyAvailableNominalSampleRates:
-			v.u.range.mMinimum = v.u.range.mMaximum = HAKIOS_AUDIO_RATE;
-			v.size = sizeof(AudioValueRange);
+			if (d->object == OBJECT_CODEC) {
+				static const Float64 codec_rates[3] = { 48000.0, 24000.0, 16000.0 };
+
+				for (unsigned i = 0; i < 3; i++) {
+					v.u.ranges[i].mMinimum = codec_rates[i];
+					v.u.ranges[i].mMaximum = codec_rates[i];
+				}
+				v.size = 3 * sizeof(AudioValueRange);
+			} else {
+				v.u.range.mMinimum = v.u.range.mMaximum = HAKIOS_AUDIO_RATE;
+				v.size = sizeof(AudioValueRange);
+			}
 			break;
 #ifdef HAKIOS_IOS27
 		case 'cust':                    /* kAudioObjectPropertyCustomPropertyInfoList: the codec's 'MCCs' */
@@ -841,7 +1059,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			v.size = 2 * sizeof(UInt32);
 			break;
 		case kAudioDevicePropertyZeroTimeStampPeriod:
-			WORD(TIMESTAMP_PERIOD);
+			WORD(d->object == OBJECT_CODEC ? codec_ts_period_for(codec_current_decim()) : TIMESTAMP_PERIOD);
 			break;
 		}
 	} else {
@@ -868,9 +1086,22 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			break;
 		case kAudioStreamPropertyAvailableVirtualFormats:
 		case kAudioStreamPropertyAvailablePhysicalFormats:
-			v.u.ranged.mFormat = format_of(object);
-			v.u.ranged.mSampleRateRange.mMinimum = v.u.ranged.mSampleRateRange.mMaximum = HAKIOS_AUDIO_RATE;
-			v.size = sizeof(AudioStreamRangedDescription);
+			if (object == OBJECT_CODEC_INPUT) {
+				static const Float64 codec_rates[3] = { 48000.0, 24000.0, 16000.0 };
+				AudioStreamBasicDescription base_fmt = format_of(object);
+
+				for (unsigned i = 0; i < 3; i++) {
+					v.u.rangeds[i].mFormat = base_fmt;
+					v.u.rangeds[i].mFormat.mSampleRate = codec_rates[i];
+					v.u.rangeds[i].mSampleRateRange.mMinimum = codec_rates[i];
+					v.u.rangeds[i].mSampleRateRange.mMaximum = codec_rates[i];
+				}
+				v.size = 3 * sizeof(AudioStreamRangedDescription);
+			} else {
+				v.u.ranged.mFormat = format_of(object);
+				v.u.ranged.mSampleRateRange.mMinimum = v.u.ranged.mSampleRateRange.mMaximum = HAKIOS_AUDIO_RATE;
+				v.size = sizeof(AudioStreamRangedDescription);
+			}
 			break;
 		}
 	}
@@ -1089,26 +1320,52 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		return 0;
 	}
 	if (address->mSelector == kAudioDevicePropertyNominalSampleRate) {
-		return size == sizeof(Float64) && *(const Float64 *)data == HAKIOS_AUDIO_RATE ? 0 : kAudioDeviceUnsupportedFormatError;
+		if (size == sizeof(Float64)) {
+			Float64 wanted_sr = *(const Float64 *)data;
+
+			if (object == OBJECT_CODEC) {
+				uint32_t new_decim = codec_decim_for_rate(wanted_sr);
+
+				if (new_decim != 0u) {
+					return codec_request_decim_change(new_decim);
+				}
+			} else if (wanted_sr == HAKIOS_AUDIO_RATE) {
+				return 0;
+			}
+		}
+		return kAudioDeviceUnsupportedFormatError;
 	}
-	/* a format: the one we have, or nothing */
+	/* a format: 48/24/16 kHz on OBJECT_CODEC_INPUT, 48 kHz on all other streams */
 	if (size != sizeof(AudioStreamBasicDescription)) {
 		return kAudioHardwareBadPropertySizeError;
 	} else {
 		const AudioStreamBasicDescription *wanted = data, format = format_of(object);
+		uint32_t new_decim = (object == OBJECT_CODEC_INPUT) ? codec_decim_for_rate(wanted->mSampleRate) :
+		    (wanted->mSampleRate == HAKIOS_AUDIO_RATE ? 1u : 0u);
 
-		return wanted->mSampleRate == format.mSampleRate && wanted->mFormatID == format.mFormatID &&
-		       wanted->mChannelsPerFrame == format.mChannelsPerFrame && wanted->mBitsPerChannel == format.mBitsPerChannel &&
-		       (wanted->mFormatFlags & kAudioFormatFlagIsSignedInteger) ? 0 : kAudioDeviceUnsupportedFormatError;
+		if (new_decim == 0u || wanted->mFormatID != format.mFormatID ||
+		    wanted->mChannelsPerFrame != format.mChannelsPerFrame || wanted->mBitsPerChannel != format.mBitsPerChannel ||
+		    !(wanted->mFormatFlags & kAudioFormatFlagIsSignedInteger)) {
+			return kAudioDeviceUnsupportedFormatError;
+		}
+		if (object == OBJECT_CODEC_INPUT) {
+			return codec_request_decim_change(new_decim);
+		}
+		return 0;
 	}
 }
 
 /*
  * The microphone (the device "Codec"): /dev/hakios-mic is open while the input runs, and the kernel
  * listens only while it is open. A read gives what has come and never waits; what it does not
- * give is silence. Said when it starts and stops, with how much came.
+ * give is silence. Protected by mic_lock + active reader refcount so stop_io() -> codec_close()
+ * drains any concurrent RT codec_read() before closing the fd.
  */
+static pthread_mutex_t mic_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mic_drain_cond = PTHREAD_COND_INITIALIZER;
 static int mic = -1;
+static unsigned mic_active_readers;
+static bool mic_closing;
 static UInt64 mic_frames, mic_heard, mic_short;
 static UInt64 mic_first;                /* the frames asked for before the first samples came (said at the stop) */
 static int mic_peak;
@@ -1116,72 +1373,174 @@ static int mic_peak;
 static void
 codec_open(void)
 {
-	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
+	int fd = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
+	int old_fd = -1;
+
+	pthread_mutex_lock(&mic_lock);
+	if (mic >= 0) {
+		__atomic_store_n(&mic_closing, true, __ATOMIC_RELEASE);
+		while (mic_active_readers > 0) {
+			pthread_cond_wait(&mic_drain_cond, &mic_lock);
+		}
+		old_fd = mic;
+		mic = -1;
+	}
+	mic = fd;
+	__atomic_store_n(&mic_closing, false, __ATOMIC_RELEASE);
 	mic_frames = mic_heard = mic_short = mic_first = 0;
 	mic_peak = 0;
-	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
+	pthread_mutex_unlock(&mic_lock);
+	if (old_fd >= 0) {
+		close(old_fd);
+	}
+	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", fd < 0 ? strerror(errno) : "open");
 }
 
 static void
 codec_close(void)
 {
-	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
-	    "%llu reads short\n", mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
-	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak, mic_short);
-	if (mic_heard > 0) {
-		say("hakios: audio: the microphone's first samples were %llu.%02llu s after the input started\n",
-		    mic_first / HAKIOS_AUDIO_RATE, mic_first % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE);
+	int fd;
+	UInt64 frames, heard, shorts, first;
+	int peak;
+
+	pthread_mutex_lock(&mic_lock);
+	__atomic_store_n(&mic_closing, true, __ATOMIC_RELEASE);
+	while (mic_active_readers > 0) {
+		pthread_cond_wait(&mic_drain_cond, &mic_lock);
 	}
-	if (mic >= 0) {
-		close(mic);
-	}
+	fd = mic;
 	mic = -1;
+	frames = mic_frames;
+	heard = mic_heard;
+	shorts = mic_short;
+	first = mic_first;
+	peak = mic_peak;
+	__atomic_store_n(&mic_closing, false, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&mic_lock);
+
+	if (fd >= 0) {
+		close(fd);
+	}
+	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
+	    "%llu reads short\n", frames / HAKIOS_AUDIO_RATE, frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
+	    heard / HAKIOS_AUDIO_RATE, heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, peak, shorts);
+	if (heard > 0) {
+		say("hakios: audio: the microphone's first samples were %llu.%02llu s after the input started\n",
+		    first / HAKIOS_AUDIO_RATE, first % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE);
+	}
 }
 
-static void
-codec_read_mono(int16_t *samples, UInt32 frames)
+static inline int16_t
+codec_decim_sample(const int16_t *base, uint32_t decim)
 {
-	ssize_t got = mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
-	UInt32 have = got > 0 ? (UInt32)got / 2 : 0;
-
-	/* (said when the input stops: this is the I/O thread, which must not wait on the log) */
-	if (have > 0 && mic_heard == 0) {
-		mic_first = mic_frames;
+	if (decim == 2u) {
+		return (int16_t)(((int32_t)base[0] + (int32_t)base[1]) / 2);
 	}
-	for (UInt32 i = 0; i < have; i++) {
-		int v = samples[i] < 0 ? -samples[i] : samples[i];
-
-		mic_peak = v > mic_peak ? v : mic_peak;
+	if (decim == 3u) {
+		return (int16_t)(((int32_t)base[0] + (int32_t)base[1] + (int32_t)base[2]) / 3);
 	}
-	if (have < frames) {
-		memset(samples + have, 0, (size_t)(frames - have) * 2);
-		mic_short += mic_heard > 0;
-	}
-	mic_frames += frames;
-	mic_heard += have;
+	return base[0];
 }
 
-/* the codec's input: the microphone's samples in each of its CODEC_CHANNELS channels */
+/* the codec's input: 48 kHz mono samples from /dev/hakios-mic, decimated to 48/24/16 kHz and replicated across CODEC_CHANNELS */
+#define CODEC_READ_SAMPLES      3072u   /* divisible by 1, 2, and 3 */
+
 static void
 codec_read(int16_t *samples, UInt32 frames)
 {
-#if CODEC_CHANNELS > 1
-	static int16_t mono[4096];
+	int16_t mono[CODEC_READ_SAMPLES];
+	uint32_t decim = codec_current_decim();
+	UInt32 max_out_chunk = CODEC_READ_SAMPLES / decim;
+	UInt32 have = 0;
+	UInt64 hw_heard = 0;
+	int fd = -1;
+	int local_peak = 0;
 
-	for (UInt32 done = 0; done < frames;) {
-		UInt32 n = frames - done < 4096 ? frames - done : 4096;
+	/* w22: asynchronously suspend/resume passive 16 kHz Hey Siri mic while a game is active */
+	{
+		UInt32 running = __atomic_load_n(&codec_running_atomic, __ATOMIC_ACQUIRE);
+		bool suspended = __atomic_load_n(&siri_mic_suspended, __ATOMIC_ACQUIRE) != 0u;
+		bool game_active = codec_query_game_active_cached(false);
+		bool want_suspend = codec_should_suspend_passive_siri(game_active, running, decim,
+		    game_active ? codec_siri_game_opt_out() : false);
 
-		codec_read_mono(mono, n);
-		for (UInt32 i = 0; i < n; i++) {
+		if (want_suspend != suspended) {
+			codec_schedule_siri_gate(want_suspend);
+		}
+	}
+
+	pthread_mutex_lock(&mic_lock);
+	if (mic >= 0 && !__atomic_load_n(&mic_closing, __ATOMIC_ACQUIRE)) {
+		fd = mic;
+		mic_active_readers++;
+	}
+	pthread_mutex_unlock(&mic_lock);
+
+	if (fd < 0) {
+		memset(samples, 0, (size_t)frames * CODEC_CHANNELS * sizeof(int16_t));
+		return;
+	}
+
+	while (have < frames && !__atomic_load_n(&mic_closing, __ATOMIC_ACQUIRE)) {
+		UInt32 out_chunk = frames - have;
+		UInt32 hw_chunk, hw_got, out_got;
+		ssize_t got;
+
+		if (out_chunk > max_out_chunk) {
+			out_chunk = max_out_chunk;
+		}
+		hw_chunk = out_chunk * decim;
+		got = read(fd, mono, (size_t)hw_chunk * sizeof(int16_t));
+		if (got <= 0) {
+			break;
+		}
+		hw_got = (UInt32)((size_t)got / sizeof(int16_t));
+		if (hw_got > hw_chunk) {
+			hw_got = hw_chunk;
+		}
+		hw_heard += hw_got;
+		out_got = hw_got / decim;
+		if (out_got == 0) {
+			break;
+		}
+		for (UInt32 i = 0; i < out_got; i++) {
+			int16_t s = codec_decim_sample(mono + (size_t)(i * decim), decim);
+			int v = s < 0 ? -(int)s : (int)s;
+			int16_t *dst = samples + (size_t)(have + i) * CODEC_CHANNELS;
+
+			if (v > local_peak) {
+				local_peak = v;
+			}
 			for (UInt32 c = 0; c < CODEC_CHANNELS; c++) {
-				samples[(done + i) * CODEC_CHANNELS + c] = mono[i];
+				dst[c] = s;
 			}
 		}
-		done += n;
+		have += out_got;
+		if (hw_got < hw_chunk) {
+			break;
+		}
 	}
-#else
-	codec_read_mono(samples, frames);
-#endif
+	if (have < frames) {
+		memset(samples + (size_t)have * CODEC_CHANNELS, 0,
+		    (size_t)(frames - have) * CODEC_CHANNELS * sizeof(int16_t));
+	}
+
+	pthread_mutex_lock(&mic_lock);
+	if (local_peak > mic_peak) {
+		mic_peak = local_peak;
+	}
+	if (hw_heard > 0 && mic_heard == 0) {
+		mic_first = mic_frames;
+	}
+	if (have < frames && mic_heard > 0) {
+		mic_short++;
+	}
+	mic_frames += (UInt64)frames * decim;
+	mic_heard += hw_heard;
+	if (--mic_active_readers == 0 && __atomic_load_n(&mic_closing, __ATOMIC_ACQUIRE)) {
+		pthread_cond_broadcast(&mic_drain_cond);
+	}
+	pthread_mutex_unlock(&mic_lock);
 }
 
 static void haptic_open(void);
@@ -1200,6 +1559,9 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	pthread_mutex_lock(&io_lock);
 	pthread_mutex_lock(&lock);
 	first = d->running++ == 0;
+	if (d->object == OBJECT_CODEC) {
+		__atomic_store_n(&codec_running_atomic, d->running, __ATOMIC_RELEASE);
+	}
 	if (first) {
 		__atomic_store_n(&d->anchor, mach_absolute_time(), __ATOMIC_RELEASE);
 		if (d->object == OBJECT_SPEAKER) {
@@ -1217,8 +1579,21 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 			haptic_open();
 		}
 		if (d->object == OBJECT_CODEC) {
-			codec_open();
+			bool game_active = codec_query_game_active_cached(true);
+			if (codec_should_suspend_passive_siri(game_active, 1u, codec_current_decim(),
+			    game_active ? codec_siri_game_opt_out() : false)) {
+				__atomic_store_n(&siri_mic_suspended, 1u, __ATOMIC_RELEASE);
+				say("hakios: audio: passive 16kHz Siri mic deferred (game active)\n");
+			} else {
+				__atomic_store_n(&siri_mic_suspended, 0u, __ATOMIC_RELEASE);
+				codec_open();
+			}
 		}
+	} else if (d->object == OBJECT_CODEC && __atomic_load_n(&siri_mic_suspended, __ATOMIC_ACQUIRE) != 0u) {
+		/* 2nd Codec client (e.g. in-game voice chat): immediately resume mic */
+		__atomic_store_n(&siri_mic_suspended, 0u, __ATOMIC_RELEASE);
+		codec_open();
+		say("hakios: audio: passive Siri mic resumed (client added)\n");
 	}
 	pthread_mutex_unlock(&io_lock);
 	return 0;
@@ -1236,15 +1611,29 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 	pthread_mutex_lock(&io_lock);
 	pthread_mutex_lock(&lock);
 	last = d->running != 0 && --d->running == 0;
+	if (d->object == OBJECT_CODEC) {
+		__atomic_store_n(&codec_running_atomic, d->running, __ATOMIC_RELEASE);
+	}
 	pthread_mutex_unlock(&lock);
 	if (last) {
 		if (d->object == OBJECT_CODEC) {
+			__atomic_store_n(&siri_mic_suspended, 0u, __ATOMIC_RELEASE);
 			codec_close();
 		} else if (d->object == OBJECT_ACTUATOR) {
 			haptic_stopped();
 		} else if (d->output != 0) {
 			say("hakios: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / HAKIOS_AUDIO_RATE,
 			    written % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, refused, HAKIOS_AUDIO_DEVICE);
+		}
+	} else if (d->object == OBJECT_CODEC) {
+		UInt32 rem = __atomic_load_n(&codec_running_atomic, __ATOMIC_ACQUIRE);
+		bool game_active = codec_query_game_active_cached(true);
+		if (__atomic_load_n(&siri_mic_suspended, __ATOMIC_ACQUIRE) == 0u &&
+		    codec_should_suspend_passive_siri(game_active, rem, codec_current_decim(),
+		        game_active ? codec_siri_game_opt_out() : false)) {
+			__atomic_store_n(&siri_mic_suspended, 1u, __ATOMIC_RELEASE);
+			codec_close();
+			say("hakios: audio: passive 16kHz Siri mic re-suspended (game active)\n");
 		}
 	}
 	pthread_mutex_unlock(&io_lock);
@@ -1261,25 +1650,39 @@ static OSStatus
 get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client,
     Float64 *sample_time, UInt64 *host_time, UInt64 *seed)
 {
-	Float64 ticks_per_period = ticks_per_frame * TIMESTAMP_PERIOD;
-	UInt64 now = mach_absolute_time(), anchor, periods;
+	UInt64 now = mach_absolute_time(), anchor, periods, cur_seed;
 	struct device *d = device_of(object);
+	uint32_t decim;
+	UInt32 ts_period;
+	Float64 ticks_per_period;
 
 	if (d == NULL) {
 		return kAudioHardwareBadObjectError;
 	}
+	cur_seed = __atomic_load_n(&d->seed, __ATOMIC_ACQUIRE);
+	decim = (d->object == OBJECT_CODEC) ? codec_current_decim() : 1u;
+	ts_period = (d->object == OBJECT_CODEC) ? codec_ts_period_for(decim) : TIMESTAMP_PERIOD;
+	/* ticks_per_frame is at 48 kHz; one codec period of ts_period frames spans (ts_period * decim) 48 kHz frames */
+	ticks_per_period = ticks_per_frame * (Float64)ts_period * (Float64)decim;
 	anchor = __atomic_load_n(&d->anchor, __ATOMIC_ACQUIRE);
 	periods = now > anchor ? (UInt64)((Float64)(now - anchor) / ticks_per_period) : 0;
-	/* (the last period that began at or before now, its start rounded as the host time given is) */
-	while (periods > 0 && now < anchor + (UInt64)((Float64)periods * ticks_per_period)) {
+	/* (the last period that began at or before now, bounded to prevent runaway loops after long sleep wake) */
+	for (unsigned guard = 0; guard < 8 && periods > 0 && now < anchor + (UInt64)((Float64)periods * ticks_per_period); guard++) {
 		periods--;
 	}
-	while (now >= anchor + (UInt64)((Float64)(periods + 1) * ticks_per_period)) {
+	for (unsigned guard = 0; guard < 8 && now >= anchor + (UInt64)((Float64)(periods + 1) * ticks_per_period); guard++) {
 		periods++;
 	}
-	*sample_time = (Float64)periods * TIMESTAMP_PERIOD;
-	*host_time = anchor + (UInt64)((Float64)periods * ticks_per_period);
-	*seed = 1;
+	{
+		UInt64 ht = anchor + (UInt64)((Float64)periods * ticks_per_period);
+
+		if (ht > now) {
+			ht = now;
+		}
+		*sample_time = (Float64)periods * (Float64)ts_period;
+		*host_time = ht;
+	}
+	*seed = cur_seed ? cur_seed : 1;
 	return 0;
 }
 
@@ -1310,6 +1713,8 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
 static int haptic = -1;          /* the motor driver; -2: not there (the kernel runs without haptic=5) */
 static unsigned haptic_played;   /* I/O cycles with something to feel in them, since the actuator started */
 static int haptic_peak;
+#define ACTUATOR_SILENT_HOLD_CHUNKS 24u /* ~128 ms @ 5.33 ms/chunk: drains tail before skipping silent write() */
+static unsigned actuator_silent_chunks = ACTUATOR_SILENT_HOLD_CHUNKS;
 
 /* (when the actuator starts, not on the I/O thread: an open() there could keep it past its deadline) */
 static void
@@ -1325,6 +1730,7 @@ haptic_open(void)
 	}
 	haptic_played = 0;
 	haptic_peak = 0;
+	actuator_silent_chunks = ACTUATOR_SILENT_HOLD_CHUNKS;
 	if (told++ < 40) {
 		say("hakios: audio: the actuator starts (%u)\n", told);
 	}
@@ -1448,6 +1854,22 @@ io_started(void)
 	}
 }
 
+static inline bool
+actuator_should_write(int peak, unsigned *silent_chunks)
+{
+	if (peak > 0) {
+		if (silent_chunks != NULL) {
+			*silent_chunks = 0u;
+		}
+		return true;
+	}
+	if (silent_chunks != NULL && *silent_chunks < ACTUATOR_SILENT_HOLD_CHUNKS) {
+		(*silent_chunks)++;
+		return true;
+	}
+	return false;
+}
+
 static void
 actuator_write(const int16_t *samples, UInt32 frames)
 {
@@ -1458,6 +1880,9 @@ actuator_write(const int16_t *samples, UInt32 frames)
 		int v = samples[i] < 0 ? -samples[i] : samples[i];
 
 		peak = v > peak ? v : peak;
+	}
+	if (!actuator_should_write(peak, &actuator_silent_chunks)) {
+		return;
 	}
 	if (fd >= 0) {
 		(void)write(fd, samples, (size_t)frames * 2);
@@ -1504,7 +1929,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 
 static AudioServerPlugInDriverInterface interface = {
 	NULL, query_interface, add_ref, release, initialize, create_device, destroy_device, device_client, device_client,
-	configuration_change, configuration_change, has_property, is_property_settable, get_property_data_size,
+	perform_configuration_change, abort_configuration_change, has_property, is_property_settable, get_property_data_size,
 	get_property_data, set_property_data, start_io, stop_io, get_zero_time_stamp, will_do_io_operation,
 	begin_end_io_operation, do_io_operation, begin_end_io_operation,
 };

@@ -51,8 +51,11 @@
 #import <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern char **environ;
 
 extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp);
 
@@ -445,6 +448,7 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 @interface HKTweaksTarget : NSObject
 + (void)open:(UIControl *)sender;
 + (void)openPort:(UIControl *)sender;
++ (void)switchToHyperOS:(UIControl *)sender;
 + (void)present:(UIViewController *)list over:(UIViewController *)host sender:(UIView *)sender;
 + (void)close:(id)sender;
 @end
@@ -500,6 +504,33 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 + (void)openPort:(UIControl *)sender
 {
 	[UIApplication.sharedApplication openURL:[NSURL URLWithString:PORT_URL] options:@{} completionHandler:nil];
+}
+
++ (void)switchToHyperOS:(UIControl *)sender
+{
+	UIViewController *host = owner_of(sender);
+	UIViewController *top = host ?: sender.window.rootViewController;
+	while (top.presentedViewController != nil) {
+		top = top.presentedViewController;
+	}
+	if (top == nil) {
+		return;
+	}
+	UIAlertController *ac = [UIAlertController
+	    alertControllerWithTitle:@"切回澎湃 OS"
+	                     message:@"手机将立即重启并跳过启动菜单直接进入澎湃 OS。"
+	              preferredStyle:UIAlertControllerStyleAlert];
+	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"立即切回"
+	                                       style:UIAlertActionStyleDestructive
+	                                     handler:^(UIAlertAction *action) {
+		(void)action;
+		pid_t pid = 0;
+		char *argv[] = { "/hakios/bin/hakios-reboot-hyperos", NULL };
+		int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
+		say(@"switchToHyperOS: spawn %s rc=%d pid=%d", argv[0], rc, (int)pid);
+	}]];
+	[top presentViewController:ac animated:YES completion:nil];
 }
 
 // the fallback (no stack above the root list, SwiftUI's class unknown, push refused or undone): a sheet with a plain stack
@@ -617,10 +648,30 @@ make_row(NSString *title, UIImage *icon, SEL action)
 	return b;
 }
 
-// one section of the list, as Apple's: rounded, its rows below each other with a line between them
+static UIImage *
+hyperos_icon(void)
+{
+	UIImage *base = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
+	if (base == nil) {
+		base = [UIImage systemImageNamed:@"power"];
+	}
+	return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(ICON_PT, ICON_PT)]
+	    imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+		(void)ctx;
+		[[UIColor systemBlueColor] setFill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, ICON_PT, ICON_PT) cornerRadius:6.5] fill];
+		if (base != nil) {
+			UIImage *white = [base imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+			CGFloat pad = 5.0;
+			[white drawInRect:CGRectMake(pad, pad, ICON_PT - pad * 2, ICON_PT - pad * 2)];
+		}
+	}];
+}
+
+// one section of the list, as Apple's: rounded, its rows below each other with lines between them
 @interface HKRowsCard : UIView
 @property (nonatomic, strong) NSArray<UIButton *> *rows;
-@property (nonatomic, strong) UIView *line;
+@property (nonatomic, strong) NSArray<UIView *> *lines;
 @end
 
 @implementation HKRowsCard
@@ -636,7 +687,9 @@ make_row(NSString *title, UIImage *icon, SEL action)
 		chev.frame = CGRectMake(rtl ? CHEVRON_END - cs.width : w - CHEVRON_END, (h - cs.height) / 2, cs.width, cs.height);
 		y += h;
 	}
-	self.line.frame = CGRectMake(rtl ? LINE_END : TITLE_X, h - 1, w - TITLE_X - LINE_END, 1);
+	for (NSUInteger i = 0; i < self.lines.count; i++) {
+		self.lines[i].frame = CGRectMake(rtl ? LINE_END : TITLE_X, h * (CGFloat)(i + 1) - 1, w - TITLE_X - LINE_END, 1);
+	}
 }
 @end
 
@@ -649,14 +702,23 @@ make_card(void)
 	card.layer.cornerRadius = ROW_RADIUS;
 	card.layer.cornerCurve = @"continuous";                      // (kCACornerCurveContinuous, without QuartzCore)
 	card.clipsToBounds = YES;
-	card.rows = @[ make_row(@"Tweaks", row_icon(), @selector(open:)), make_row(@"GitHub", port_icon(), @selector(openPort:)) ];
+	card.rows = @[
+		make_row(@"Tweaks", row_icon(), @selector(open:)),
+		make_row(@"GitHub", port_icon(), @selector(openPort:)),
+		make_row(@"切回澎湃 OS", hyperos_icon(), @selector(switchToHyperOS:)),
+	];
 	for (UIButton *row in card.rows) {
 		[card addSubview:row];
 	}
-	card.line = [UIView new];
-	card.line.backgroundColor = UIColor.separatorColor;
-	card.line.userInteractionEnabled = NO;
-	[card addSubview:card.line];
+	NSMutableArray<UIView *> *lines = [NSMutableArray array];
+	for (NSUInteger i = 1; i < card.rows.count; i++) {
+		UIView *ln = [UIView new];
+		ln.backgroundColor = UIColor.separatorColor;
+		ln.userInteractionEnabled = NO;
+		[card addSubview:ln];
+		[lines addObject:ln];
+	}
+	card.lines = lines;
 	return card;
 }
 

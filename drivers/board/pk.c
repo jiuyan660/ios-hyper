@@ -19,6 +19,7 @@
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/random.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/board/net.h>
@@ -43,6 +44,9 @@
 #include "PeachWlfw.h"
 #include "PeachCe.h"
 #include "PeachHtc.h"
+
+extern uint32_t hakios_backlight_power(void) __attribute__((weak));
+static int pk_power_save = 1;
 #include "PeachHtt.h"
 #include "PeachWmi.h"
 #include "PeachSrng.h"
@@ -2379,6 +2383,11 @@ hakios_pk_start(void)
 	peach_station_nss = pk_arg("nw_pk_nss", 2) >= 2 ? 2 : 1;
 	peach_station_he_enable = pk_arg("nw_pk_he", 1) != 0;
 	peach_station_wide_enable = pk_arg("nw_pk_80", 1) != 0;
+	{
+		unsigned max_bw = pk_arg("nw_pk_maxbw", pk_arg("nw_pk_160", 1) ? 160 : 80);
+
+		__atomic_store_n(&peach_station_max_bw, max_bw >= 160 ? 160u : 80u, __ATOMIC_RELEASE);
+	}
 	pk_5ghz_off = pk_arg("nw_pk_5ghz", 1) == 0;
 	peach_wmi_chain_mask = pk_arg("nw_pk_chains", 0);
 	peach_station_ba_enable = pk_arg("nw_pk_ba", 1) != 0;
@@ -2439,6 +2448,8 @@ hakios_pk_start(void)
 	}
 	while (!err) {
 		unsigned rsn_phase;
+		uint64_t rx_before = wifi_rx.received, tx_before = wifi_tx.submitted;
+		static unsigned pk_idle_polls;
 
 		err = peach_htc_poll(&wifi_htc);
 		if (!err) {
@@ -2601,7 +2612,34 @@ hakios_pk_start(void)
 			}
 		}
 		if (!err) {
-			wifi_sleep(NULL, wifi_awdl_waits() ? 200 : wifi_tx.bound ? 1000 : 5000);
+			unsigned sleep_us_val;
+
+			if (wifi_awdl_waits()) {
+				pk_idle_polls = 0;
+				sleep_us_val = 200;
+			} else if (!wifi_tx.bound) {
+				pk_idle_polls = 0;
+				sleep_us_val = 5000;
+			} else if (!pk_power_save || wifi_net_state != PeachNetOnline ||
+			    wifi_rx.received != rx_before || wifi_tx.submitted != tx_before ||
+			    wifi_station.ba_pending || wifi_rsn.tx_action != 0) {
+				pk_idle_polls = 0;
+				sleep_us_val = 1000;
+			} else {
+				bool screen_off = (hakios_backlight_power != NULL && hakios_backlight_power() == 0);
+
+				if (pk_idle_polls < 1000u) {
+					pk_idle_polls++;
+				}
+				if (screen_off && pk_idle_polls >= 50u) {
+					sleep_us_val = 8000;
+				} else if (pk_idle_polls >= 25u) {
+					sleep_us_val = 4000;
+				} else {
+					sleep_us_val = 1000;
+				}
+			}
+			wifi_sleep(NULL, sleep_us_val);
 		}
 	}
 	pk_note("failure: station/RSN/action %u/%u/%u, WMI event %#x", wifi_station.phase, wifi_rsn.phase, wifi_rsn.tx_action,
@@ -3165,6 +3203,27 @@ sta_channels(struct hakios_sta_channel *channels, unsigned most)
 	}
 	return n;
 }
+
+static int
+sysctl_hakios_wifi_maxbw(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int val = (int)__atomic_load_n(&peach_station_max_bw, __ATOMIC_ACQUIRE);
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val != 80 && val != 160) {
+			return EINVAL;
+		}
+		__atomic_store_n(&peach_station_max_bw, (unsigned)val, __ATOMIC_RELEASE);
+		pk_note("hw.hakios_wifi_maxbw set to %d MHz (applies on next assoc)", val);
+	}
+	return error;
+}
+SYSCTL_PROC(_hw, OID_AUTO, hakios_wifi_maxbw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_hakios_wifi_maxbw, "I", "Peach STA max 5 GHz channel width MHz (80 or 160)");
+
+SYSCTL_INT(_hw, OID_AUTO, hakios_wifi_power_save, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &pk_power_save, 0, "Peach Wi-Fi idle poll backoff (0=off, 1=on)");
 
 static struct hakios_sta_ops pk_station = {
 	.power = sta_power,

@@ -30,6 +30,7 @@
 #include "cache.h"
 #include "board.h"
 #include "log.h"
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #define SCMI_SHMEM_SIZE 0x80UL
@@ -535,6 +536,12 @@ static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = 
 extern uint64_t hakios_cpu_idle_mach(int cpu);
 extern int hakios_cpu_cluster(int cpu);
 extern uint32_t hakios_thermal_guard(void);
+extern uint64_t hakios_touch_boost_last __attribute__((weak));
+extern uint32_t hakios_backlight_power(void) __attribute__((weak));
+
+static int scmi_power_save = 1;
+SYSCTL_INT(_hw, OID_AUTO, hakios_scmi_power_save, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &scmi_power_save, 0, "SCMI dark-screen poll backoff and touch-decay hint (w21_power)");
 
 /* the highest level of a domain at or under khz (within what it may be asked for) */
 static uint32_t
@@ -598,8 +605,9 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		uint64_t now;
 		uint32_t busiest = 0, guard, cap, least, want, need;
 		bool ours = false;
+		bool screen_off = scmi_power_save != 0 && hakios_backlight_power != NULL && hakios_backlight_power() == 0;
 
-		delay_for_interval(GOV_LOOK_MS, NSEC_PER_MSEC);
+		delay_for_interval(screen_off ? 100 : GOV_LOOK_MS, NSEC_PER_MSEC);
 		now = mach_absolute_time();
 		for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 			uint64_t idle, busy;
@@ -644,6 +652,19 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			}
 			if (busiest >= jump) {
 				want = cap;
+			}
+			/* w21_power: brief touch-boost floor for main cores while touch session is fresh (<120 ms), decaying cleanly on long holds */
+			if (!prime && !screen_off && scmi_power_save != 0 && &hakios_touch_boost_last != NULL) {
+				uint64_t tb = __atomic_load_n(&hakios_touch_boost_last, __ATOMIC_ACQUIRE);
+
+				if (tb != 0 && now > tb) {
+					uint64_t age_ns = 0;
+
+					absolutetime_to_nanoseconds(now - tb, &age_ns);
+					if (age_ns < 120000000ull && want < scmi_found[d]) {
+						want = MIN(scmi_found[d], cap);
+					}
+				}
 			}
 		}
 		if (want >= at || at > cap) {

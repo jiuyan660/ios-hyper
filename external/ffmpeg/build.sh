@@ -25,7 +25,7 @@ cd "$D/build"
 	--disable-everything --disable-programs --disable-doc --disable-network --disable-autodetect \
 	--disable-avdevice --disable-avformat --disable-swscale --disable-swresample --disable-avfilter --disable-postproc \
 	--enable-static --disable-shared --enable-pic \
-	--enable-decoder=h264,hevc --enable-parser=h264,hevc \
+	--enable-decoder=h264,hevc,vp9,av1 --enable-parser=h264,hevc,vp9,av1 \
 	--disable-videotoolbox --disable-audiotoolbox --disable-securetransport --disable-iconv --disable-zlib \
 	> configure.log 2>&1 || { tail -15 configure.log; ext_die "FFmpeg's configure failed ($D/build/configure.log)"; }
 make -j"$(nproc)" > make.log 2>&1 || { grep -E 'error' make.log | head -20; ext_die "FFmpeg did not build ($D/build/make.log)"; }

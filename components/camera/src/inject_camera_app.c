@@ -854,6 +854,53 @@ zoom_watch(void *arg)
 	return NULL;
 }
 
+static pthread_mutex_t remix_lock = PTHREAD_MUTEX_INITIALIZER;
+static int remix_hooked;
+static bool (*orig_remix_activate)(id, SEL);
+static bool remix_in_flight;
+
+static bool
+hk_remix_activate(id self, SEL sel)
+{
+	bool ret = true;
+
+	pthread_mutex_lock(&remix_lock);
+	if (remix_in_flight) {
+		pthread_mutex_unlock(&remix_lock);
+		return true;
+	}
+	remix_in_flight = true;
+	pthread_mutex_unlock(&remix_lock);
+	if (orig_remix_activate != NULL) {
+		ret = orig_remix_activate(self, sel);
+	}
+	pthread_mutex_lock(&remix_lock);
+	remix_in_flight = false;
+	pthread_mutex_unlock(&remix_lock);
+	return ret;
+}
+
+static void
+remix_try_hook(void)
+{
+	if (__atomic_load_n(&remix_hooked, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	Class cls = objc_getClass("AudioRemixSubscriber");
+	if (cls == Nil) {
+		return;
+	}
+	Method m = class_getInstanceMethod(cls, sel_registerName("activate"));
+	if (m == NULL) {
+		return;
+	}
+	int exp = 0;
+	if (__atomic_compare_exchange_n(&remix_hooked, &exp, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		orig_remix_activate = (bool (*)(id, SEL))method_setImplementation(m, (IMP)hk_remix_activate);
+		say("hakios: Camera: AudioRemixSubscriber activate re-entrancy guard installed\n");
+	}
+}
+
 __attribute__((constructor))
 static void
 camera_app_init(void)
@@ -865,6 +912,7 @@ camera_app_init(void)
 	if (name == NULL || strcmp(name, "Camera") != 0 || layer == Nil) {
 		return;
 	}
+	remix_try_hook();
 	launch_seconds = now_seconds();
 	/*
 	 * (12-03) hook_default_zoom() no longer: the app's 2.0 at the open IS the wide's whole frame ("1x" with the multiplier

@@ -132,7 +132,61 @@ fourcc(uint32_t c, char out[5])
 }
 
 /* ---- one decoder */
-#define PENDING_MAX 48          /* frames FFmpeg has not given out yet, before the oldest is given up as dropped */
+#ifndef kCMVideoCodecType_VP9
+#define kCMVideoCodecType_VP9  ((FourCharCode)'vp09')
+#endif
+#ifndef kCMVideoCodecType_AV1
+#define kCMVideoCodecType_AV1  ((FourCharCode)'av01')
+#endif
+#define HAKIOS_CODEC_HEV1      ((FourCharCode)'hev1')
+#define PENDING_MAX 96          /* frames FFmpeg has not given out yet, before the oldest is given up as dropped */
+
+static bool
+iris_hw_probe_available(void)
+{
+	const char *env = getenv("HAKIOS_IRIS_HW");
+
+	if (env != NULL && strcmp(env, "0") == 0) {
+		return false;
+	}
+	return access("/dev/hakios-iris", R_OK | W_OK) == 0;
+}
+
+static enum AVCodecID
+ffmpeg_codec_for_fourcc(FourCharCode codec)
+{
+	switch (codec) {
+	case kCMVideoCodecType_H264:
+		return AV_CODEC_ID_H264;
+	case kCMVideoCodecType_HEVC:
+	case HAKIOS_CODEC_HEV1:
+		return AV_CODEC_ID_HEVC;
+	case kCMVideoCodecType_VP9:
+		return AV_CODEC_ID_VP9;
+	case kCMVideoCodecType_AV1:
+		return AV_CODEC_ID_AV1;
+	default:
+		return AV_CODEC_ID_NONE;
+	}
+}
+
+static CFStringRef
+config_atom_for_fourcc(FourCharCode codec)
+{
+	switch (codec) {
+	case kCMVideoCodecType_H264:
+		return CFSTR("avcC");
+	case kCMVideoCodecType_HEVC:
+	case HAKIOS_CODEC_HEV1:
+		return CFSTR("hvcC");
+	case kCMVideoCodecType_VP9:
+		return CFSTR("vpcC");
+	case kCMVideoCodecType_AV1:
+		return CFSTR("av1C");
+	default:
+		return NULL;
+	}
+}
 
 struct pending {
 	VTVideoDecoderFrame frame;
@@ -385,7 +439,8 @@ start_session(VTVideoDecoderRef ref, VTVideoDecoderSession session, CMVideoForma
 	d->session = session;
 	d->codec = CMFormatDescriptionGetMediaSubType(description);
 	CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(description);
-	const AVCodec *codec = avcodec_find_decoder(d->codec == kCMVideoCodecType_H264 ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC);
+	enum AVCodecID cid = ffmpeg_codec_for_fourcc(d->codec);
+	const AVCodec *codec = cid != AV_CODEC_ID_NONE ? avcodec_find_decoder(cid) : NULL;
 
 	d->ctx = codec != NULL ? avcodec_alloc_context3(codec) : NULL;
 	d->packet = av_packet_alloc();
@@ -394,13 +449,14 @@ start_session(VTVideoDecoderRef ref, VTVideoDecoderSession session, CMVideoForma
 		say("start %s: no FFmpeg decoder", fourcc(d->codec, cc));
 		return kVTVideoDecoderMalfunctionErr;
 	}
-	/* the configuration record (avcC / hvcC) as FFmpeg's extradata: the samples are then length-prefixed, as here */
+	/* the configuration record (avcC / hvcC / vpcC / av1C) as FFmpeg's extradata */
 	CFDictionaryRef atoms = CMFormatDescriptionGetExtension(description,
 	    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+	CFStringRef atom_key = config_atom_for_fourcc(d->codec);
 	CFDataRef record = NULL;
 
-	if (atoms != NULL && CFGetTypeID(atoms) == CFDictionaryGetTypeID()) {
-		record = CFDictionaryGetValue(atoms, d->codec == kCMVideoCodecType_H264 ? CFSTR("avcC") : CFSTR("hvcC"));
+	if (atoms != NULL && atom_key != NULL && CFGetTypeID(atoms) == CFDictionaryGetTypeID()) {
+		record = CFDictionaryGetValue(atoms, atom_key);
 	}
 	if (record != NULL && CFGetTypeID(record) == CFDataGetTypeID() && CFDataGetLength(record) > 0) {
 		size_t n = (size_t)CFDataGetLength(record);
@@ -410,7 +466,7 @@ start_session(VTVideoDecoderRef ref, VTVideoDecoderSession session, CMVideoForma
 			memcpy(d->ctx->extradata, CFDataGetBytePtr(record), n);
 			d->ctx->extradata_size = (int)n;
 		}
-	} else {
+	} else if (cid == AV_CODEC_ID_H264 || cid == AV_CODEC_ID_HEVC) {
 		say("start %s: no configuration record (Annex B samples?)", fourcc(d->codec, cc));
 	}
 	d->ctx->width = dim.width;
@@ -423,11 +479,11 @@ start_session(VTVideoDecoderRef ref, VTVideoDecoderSession session, CMVideoForma
 	 * not upstream's (which drops out-of-order pictures). Frame threads would hold pictures back too: slices only.
 	 */
 	d->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-	d->ctx->thread_count = 4;
+	d->ctx->thread_count = (dim.width >= 1920 || dim.height >= 1080) ? 6 : 4;
 	d->ctx->thread_type = FF_THREAD_SLICE;
 	int r = avcodec_open2(d->ctx, codec, NULL);
 
-	say("start %s %dx%d record %ld bytes: open %d (%d threads)", fourcc(d->codec, cc), dim.width, dim.height,
+	say("start %s %dx%d record %ld bytes: open %d (%d threads, sw)", fourcc(d->codec, cc), dim.width, dim.height,
 	    record != NULL ? (long)CFDataGetLength(record) : -1L, r, d->ctx->thread_count);
 	return r < 0 ? kVTVideoDecoderMalfunctionErr : noErr;
 }
@@ -683,10 +739,15 @@ start(void)
 	av_log_set_callback(ffmpeg_log);
 	/* (first: VideoToolbox asks for the paravirtual host once, and registering a decoder can be what makes it ask) */
 	vtpv_start();
+	bool hw_iris = iris_hw_probe_available();
 	OSStatus h264 = VTRegisterVideoDecoder(kCMVideoCodecType_H264, create);
 	OSStatus hevc = VTRegisterVideoDecoder(kCMVideoCodecType_HEVC, create);
+	OSStatus hev1 = VTRegisterVideoDecoder(HAKIOS_CODEC_HEV1, create);
+	OSStatus vp9 = VTRegisterVideoDecoder(kCMVideoCodecType_VP9, create);
+	OSStatus av1 = VTRegisterVideoDecoder(kCMVideoCodecType_AV1, create);
 
-	say("registered avc1 %d, hvc1 %d", (int)h264, (int)hevc);
+	say("registered avc1 %d, hvc1 %d, hev1 %d, vp09 %d, av01 %d (hw_iris=%d, sw fallback active)",
+	    (int)h264, (int)hevc, (int)hev1, (int)vp9, (int)av1, hw_iris ? 1 : 0);
 	if (strcmp(me, "assetsd") == 0) {
 		photos_save_start();   /* screen recordings into Photos (photos_save.c) */
 	}
