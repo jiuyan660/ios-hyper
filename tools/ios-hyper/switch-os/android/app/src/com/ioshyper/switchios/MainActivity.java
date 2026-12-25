@@ -57,7 +57,7 @@ public class MainActivity extends Activity {
     private static final String LOG_EXPORT_DIR = "/sdcard/Documents";
     private static final String PREFS_NAME = "ios_hyper_prefs";
     private static final String KEY_DARK_MODE = "dark_mode";
-    private static final String APP_VERSION = "v2.5";
+    private static final String APP_VERSION = "v2.6";
 
     // Theme palette (switched dynamically by darkMode)
     private boolean darkMode = true;
@@ -748,11 +748,6 @@ public class MainActivity extends Activity {
             "melvincarroz / ios-hyper",
             "https://github.com/melvincarroz/ios-hyper",
             "https://github.com/melvincarroz/ios-hyper"));
-        creditsCard.addView(creditItem(
-            "3",
-            "jiuyan660",
-            "https://github.com/jiuyan660",
-            "https://github.com/jiuyan660"));
         root.addView(creditsCard);
 
         updateChipStyles();
