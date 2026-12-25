@@ -34,7 +34,7 @@
 #include <time.h>
 #import <unistd.h>
 
-#include "board/edgeback.h"
+#include "board/redwood_edgeback.h"
 #include "board/input.h"
 #include "rw_edgeback_ui_math.h"
 

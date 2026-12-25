@@ -6487,8 +6487,9 @@ sysctl_cellular_voice_sim SYSCTL_HANDLER_ARGS
 		return ENXIO;
 	}
 	proc_selfname(who, sizeof(who));
-	if (!kauth_cred_issuser(kauth_cred_get()) && strcmp(who, "SpringBoard") != 0 && strcmp(who, "Preferences") != 0) {
-		tell("mpss: voice: slot %d asked by %s: REFUSED (root, SpringBoard or Settings only)\n", value, who);
+	if (!kauth_cred_issuser(kauth_cred_get()) && strcmp(who, "SpringBoard") != 0 && strcmp(who, "Preferences") != 0 &&
+	    strcmp(who, "MobilePhone") != 0) {
+		tell("mpss: voice: slot %d asked by %s: REFUSED (root, SpringBoard, Settings or MobilePhone only)\n", value, who);
 		return EPERM;
 	}
 	if (value != cellular_voice_sim) {
@@ -7873,8 +7874,9 @@ probe_dump(const char *who, const uint8_t *m, size_t length)
 }
 
 /*
- * (2026-12-15) n BCD bytes as digits: the ICCID's way (low nibble first) or the other; the one that starts with 89 (every ICCID
- * and every EID does), 0xf ends it
+ * (2026-12-15, 12-25) n BCD bytes as digits: low nibble first (EF_ICCID) or high nibble first;
+ * the one starting with "89" wins. Only trailing 0xf padding stops the string — an interior 0xf
+ * followed by non-0xf nibbles (e.g. China Mobile 20-digit hex ICCIDs containing 'F') is emitted as 'F'.
  */
 static void
 bcd_digits(const uint8_t *b, size_t n, char *out, size_t size)
@@ -7886,13 +7888,13 @@ bcd_digits(const uint8_t *b, size_t n, char *out, size_t size)
 			uint8_t d[2] = { (uint8_t)(order == 0 ? b[i] & 0xf : b[i] >> 4), (uint8_t)(order == 0 ? b[i] >> 4 : b[i] & 0xf) };
 
 			for (int j = 0; j < 2 && k + 1 < size; j++) {
-				if (d[j] == 0xf) {
-					goto done;
-				}
 				out[k++] = (char)(d[j] < 10 ? '0' + d[j] : 'A' + (d[j] - 10));
 			}
 		}
-done:
+		/* Trim only trailing 'F' padding (0xf nibbles at the end of EF_ICCID). */
+		while (k > 0 && out[k - 1] == 'F') {
+			k--;
+		}
 		out[k] = 0;
 		if (k >= 2 && out[0] == '8' && out[1] == '9') {
 			return;

@@ -23,19 +23,16 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
-#include <sys/board/edgeback.h>
+#include <sys/board/redwood_edgeback.h>
 #include <sys/board/input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
-#include "edgeback_core.h"
+#include "redwood_edgeback_core.h"
 
 #define RW_EB_UI_RING_CAP       64u
-
-static inline void hakios_haptic_pretend(uint32_t peak __unused) {}
-static inline bool hakios_dada_panel_is_off(void) { return false; }
 
 static LCK_GRP_DECLARE(eb_lck_grp, "redwood-edgeback");
 static LCK_MTX_DECLARE(eb_lock, &eb_lck_grp);
@@ -155,9 +152,7 @@ eb_inject_actions_locked(const struct rw_eb_actions *act, const struct rw_eb_sam
 static void
 eb_finish_actions_unlocked(const struct rw_eb_actions *act)
 {
-	if (act->haptic_peak != 0u) {
-		hakios_haptic_pretend(act->haptic_peak);
-	}
+	(void)act;
 	if (act->ui_evt_count > 0u) {
 		wakeup(&g_eb_ui_ring);
 	}
@@ -191,7 +186,7 @@ eb_synth_tick_cb(__unused thread_call_param_t p0, thread_call_param_t p1)
 }
 
 bool
-hakios_edgeback_filter(uint32_t type, uint32_t finger, uint32_t x, uint32_t y,
+redwood_edgeback_filter(uint32_t type, uint32_t finger, uint32_t x, uint32_t y,
     uint64_t time_mach, bool from_driver)
 {
 	struct rw_eb_actions act;
@@ -203,11 +198,8 @@ hakios_edgeback_filter(uint32_t type, uint32_t finger, uint32_t x, uint32_t y,
 	if (!g_eb_ready) {
 		return false;
 	}
-	if (type < HAKIOS_TOUCH_DOWN || type > HAKIOS_TOUCH_UP) {
+	if (type < REDWOOD_TOUCH_DOWN || type > REDWOOD_TOUCH_UP) {
 		return false;
-	}
-	if (hakios_dada_panel_is_off()) {
-		panel_off = true;
 	}
 
 	lck_mtx_lock(&eb_lock);
@@ -505,7 +497,7 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_edgeback_stats,
     "NX789J edge-back gesture diagnostics");
 
 void
-hakios_edgeback_init(void)
+redwood_edgeback_init(void)
 {
 	int major;
 

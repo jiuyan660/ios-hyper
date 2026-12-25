@@ -221,6 +221,7 @@ main(void)
 	const struct air wide = { 1, 1, 106, 1, 1, 1 };
 	struct air a;
 
+	peach_station_max_bw = 80;
 	join("2.4 GHz", (struct air){ 0, 0, 0, 1, 1, 1 });
 	expect(2462, 21, 21, 0); offered(0);
 
@@ -249,6 +250,17 @@ main(void)
 	a = wide; a.rule_80 = 0;
 	join("a country without 80 MHz here", a);
 	expect(5500, 16, 16, 0); offered(0);
+
+	peach_station_max_bw = 160;
+	join("160 MHz with HE", wide);
+	expect(5570, 20, 20, 1); offered(1);
+	CHECK((word(assoc + 24) & 0x40000000u) != 0, "WMI_PEER_160MHZ set");
+	CHECK(station.association.he_160 == 1, "HE 160 MHz negotiated");
+
+	a = wide; a.answers_he = 0;
+	join("160 MHz, no HE in the answer", a);
+	expect(5570, 20, 15, 1);
+	CHECK((word(assoc + 24) & 0x40000000u) != 0, "WMI_PEER_160MHZ set (VHT)");
 
 	peach_station_wide_enable = 0;
 	join("nw_pk_80=0", wide);

@@ -22,8 +22,9 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
-#include <sys/board/edgeback.h>
 #include <sys/board/input.h>
+#include <sys/board/redwood_edgeback.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <pexpert/pexpert.h>
@@ -129,41 +130,17 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
-void
-hakios_touch_inject_stamped(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach)
-{
-	struct hakios_touch *t;
-
-	lck_mtx_lock(&touch_lock);
-	if (touch_tail - touch_head == TOUCH_QUEUE) {
-		touch_head++;
-	}
-	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
-	t->time = time_mach ? time_mach : mach_absolute_time();
-	t->type = type;
-	t->finger = finger;
-	t->x = x > 65535 ? 65535 : x;
-	t->y = y > 65535 ? 65535 : y;
-	count_fingers(type, finger);
-	lck_mtx_unlock(&touch_lock);
-	wakeup(&touch_queue);
-}
-
 static void
-touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+touch_enqueue_raw(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach, bool from_driver)
 {
 	struct hakios_touch *t;
-	uint64_t now = mach_absolute_time();
 
-	if (hakios_edgeback_filter(type, finger, x, y, now, from_driver)) {
-		return;
-	}
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
-	t->time = now;
+	t->time = time_mach;
 	if (latency_lines()) {
 		uint64_t ns;
 
@@ -181,13 +158,113 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	wakeup(&touch_queue);
 }
 
+void
+hakios_touch_inject_stamped(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach)
+{
+	touch_enqueue_raw(type, finger, x, y, time_mach, true);
+}
+
+static void
+touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+{
+	uint64_t stamp = mach_absolute_time();
+
+	if (type >= HAKIOS_TOUCH_DOWN && type <= HAKIOS_TOUCH_UP &&
+	    redwood_edgeback_filter(type, finger, x, y, stamp, from_driver)) {
+		return;
+	}
+	touch_enqueue_raw(type, finger, x, y, stamp, from_driver);
+}
+
 /* when a finger last touched the screen, in absolute time */
 uint64_t hakios_touch_last;
+/* w21_power: boost timestamp that stops refreshing after 600 ms continuous hold so gaming joysticks decay cleanly */
+uint64_t hakios_touch_boost_last;
+
+#define HAKIOS_TOUCH_HOLD_MAX_NS       600000000ull
+#define HAKIOS_TOUCH_LIFT_COOLDOWN_NS  150000000ull
+#define HAKIOS_TOUCH_STALE_UP_NS       1000000000ull
+
+static int touch_hold_decay_w21 = 1;
+SYSCTL_INT(_hw, OID_AUTO, hakios_touch_hold_decay, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &touch_hold_decay_w21, 0, "Decay touch CPU boost after 600 ms continuous hold (w21_power)");
+
+static struct {
+	uint32_t active_fingers;
+	bool     session_active;
+	uint64_t session_start_ns;
+	uint64_t last_all_up_ns;
+	uint64_t last_any_touch_ns;
+} touch_boost_st_w21;
+
+static inline bool
+touch_boost_should_refresh_w21(uint32_t type, uint32_t finger, uint64_t now_ns)
+{
+	if (touch_boost_st_w21.active_fingers != 0u && touch_boost_st_w21.last_any_touch_ns != 0ull &&
+	    now_ns >= touch_boost_st_w21.last_any_touch_ns &&
+	    (now_ns - touch_boost_st_w21.last_any_touch_ns) > HAKIOS_TOUCH_STALE_UP_NS) {
+		touch_boost_st_w21.active_fingers = 0u;
+		touch_boost_st_w21.last_all_up_ns = touch_boost_st_w21.last_any_touch_ns;
+		touch_boost_st_w21.session_active = false;
+	}
+	if (type == HAKIOS_TOUCH_UP) {
+		if (finger < 32u && touch_boost_st_w21.active_fingers != 0u) {
+			touch_boost_st_w21.active_fingers &= ~(1u << finger);
+			if (touch_boost_st_w21.active_fingers == 0u) {
+				touch_boost_st_w21.last_all_up_ns = now_ns;
+				touch_boost_st_w21.session_active = false;
+			}
+		}
+		touch_boost_st_w21.last_any_touch_ns = now_ns;
+		return false;
+	}
+	if (type != HAKIOS_TOUCH_DOWN && type != HAKIOS_TOUCH_MOVE) {
+		return false;
+	}
+	bool was_empty = (touch_boost_st_w21.active_fingers == 0u);
+	if (finger < 32u) {
+		touch_boost_st_w21.active_fingers |= (1u << finger);
+	}
+	touch_boost_st_w21.last_any_touch_ns = now_ns;
+	if (was_empty) {
+		if (touch_boost_st_w21.last_all_up_ns == 0ull || now_ns < touch_boost_st_w21.last_all_up_ns ||
+		    (now_ns - touch_boost_st_w21.last_all_up_ns) >= HAKIOS_TOUCH_LIFT_COOLDOWN_NS) {
+			touch_boost_st_w21.session_active = true;
+			touch_boost_st_w21.session_start_ns = now_ns;
+		} else {
+			touch_boost_st_w21.session_active = false;
+		}
+	} else if (!touch_boost_st_w21.session_active && type == HAKIOS_TOUCH_DOWN) {
+		touch_boost_st_w21.session_active = true;
+		touch_boost_st_w21.session_start_ns = now_ns;
+	}
+	if (!touch_boost_st_w21.session_active) {
+		return false;
+	}
+	if (now_ns >= touch_boost_st_w21.session_start_ns &&
+	    (now_ns - touch_boost_st_w21.session_start_ns) >= HAKIOS_TOUCH_HOLD_MAX_NS) {
+		touch_boost_st_w21.session_active = false;
+		return false;
+	}
+	return true;
+}
 
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	hakios_touch_last = mach_absolute_time();
+	uint64_t now_mach = mach_absolute_time();
+
+	hakios_touch_last = now_mach;
+	if (!touch_hold_decay_w21) {
+		__atomic_store_n(&hakios_touch_boost_last, now_mach, __ATOMIC_RELEASE);
+	} else {
+		uint64_t now_ns = 0;
+
+		absolutetime_to_nanoseconds(now_mach, &now_ns);
+		if (touch_boost_should_refresh_w21(type, finger, now_ns)) {
+			__atomic_store_n(&hakios_touch_boost_last, now_mach, __ATOMIC_RELEASE);
+		}
+	}
 	touch_post(type, finger, x, y, true);
 }
 
@@ -405,6 +482,7 @@ hakios_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
 	}
+	redwood_edgeback_init();
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 }
 

@@ -1270,6 +1270,15 @@ int peach_wmi_wide_allowed(const PeachWmi *w, unsigned center)
             (r->rules[i].bandwidth_power & 0xffff) >= 80) return 1;
     return 0;
 }
+int peach_wmi_wide160_allowed(const PeachWmi *w, unsigned center)
+{
+    const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
+    if (!r->valid || center < 5080 || center < w->radio.low_5g || center > w->radio.high_5g) return 0;
+    for (unsigned i = r->count_2g; i < r->count_2g + r->count_5g; i++)
+        if (center - 80 >= (r->rules[i].frequencies & 0xffff) && center + 80 <= r->rules[i].frequencies >> 16 &&
+            (r->rules[i].bandwidth_power & 0xffff) >= 160) return 1;
+    return 0;
+}
 int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
 {
     if (!w || !w->ready || !w->vdev_sent || w->scan_active || !w->scan_done ||
@@ -1310,9 +1319,14 @@ int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
     if (w->vdev_ht && !(c->flags & 4)) mode = c->frequency < 2500 ? 5 : 4;
     /* (HakiOS 2026-12-06) HE20: MODE_11AX_HE20_2G 21 / MODE_11AX_HE20 16 */
     if (w->vdev_ht && w->vdev_he && !(c->flags & 4)) mode = c->frequency < 2500 ? 21 : 16;
-    /* (HakiOS) 80 MHz: MODE_11AX_HE80 18 / MODE_11AC_VHT80 10, and where that channel's middle is */
+    /* (HakiOS) 80/160 MHz: MODE_11AX_HE80 18 / MODE_11AC_VHT80 10 / MODE_11AX_HE160 20 / MODE_11AC_VHT160 15 */
     if (w->vdev_center && w->vdev_ht && c->frequency > 4900) {
-        mode = w->vdev_he ? 18 : 10; p32(p + 8, w->vdev_center);
+        if (w->vdev_bw == 160) {
+            mode = w->vdev_he ? 20 : 15;
+        } else {
+            mode = w->vdev_he ? 18 : 10;
+        }
+        p32(p + 8, w->vdev_center);
     }
     p32(p + 16, mode | ((c->flags & 2) ? 1u << 10 : 0));
     p32(p + 20, c->power << 8 | c->power << 16);
@@ -1492,11 +1506,12 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
         p32(p + 144, 1);
         p32(p + 148, (uint32_t)a->he_mac[4] | (uint32_t)a->he_mac[5] << 8);
     }
-    /* (HakiOS) VHT and 80 MHz, as ath12k: flags VHT, 40 and 80 MHz, SPATIAL_MUX for 2 streams, LDPC when the AP has it; the AP's
-     * capabilities 56; rate_caps + CW40; phymode HE80 18 / VHT80 10. A-MPDU: the longer of HT's and VHT's */
+    /* (HakiOS) VHT and 80/160 MHz, as ath12k: flags VHT, 40/80[/160] MHz, SPATIAL_MUX for 2 streams, LDPC when the AP has it;
+     * the AP's capabilities 56; rate_caps + CW40; phymode HE160 20 / HE80 18 / VHT160 15 / VHT80 10. */
     unsigned vht = ht && a->vht && w->vdev_center && w->vdev_frequency > 4900;
+    unsigned use_160 = vht && w->vdev_bw == 160 && (!he || a->he_160);
     if (vht) {
-        uint32_t flags = u32(p + 24) | 0x02000000u | 0x2000u | 0x04000000u;
+        uint32_t flags = u32(p + 24) | 0x02000000u | 0x2000u | 0x04000000u | (use_160 ? 0x40000000u : 0u);
         unsigned mpdu = (1u << (13 + ((a->vht_caps >> 23) & 7))) - 1;
         if (a->vht_caps & 0x10) flags |= 0x10000u;
         if (a->vht_nss == 2) flags |= 0x200000u;
@@ -1504,7 +1519,10 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
         p32(p + 56, a->vht_caps);
         if (mpdu > a->ht_max_mpdu) p32(p + 40, mpdu);
         if (a->vht_nss > u32(p + 52)) p32(p + 52, a->vht_nss);
-        mode = he ? 18 : 10;
+        mode = use_160 ? (he ? 20 : 15) : (he ? 18 : 10);
+        if (he && use_160) {
+            p32(p + 144, 2);
+        }
     }
     p32(p + 60, mode); p32(p + 72, a->rate_count);
     p32(p + 172, a->protected_network ? 11 : 1); /* RSNA_PSK / OPEN */
@@ -1520,9 +1538,16 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
     if (vht) { p32(p + 8, a->vht_tx_mcs | 1u << 24); p32(p + 16, a->vht_rx_mcs); }
     p += 24;
     if (he) {
-        /* (HakiOS 2026-12-06) the HE rate set (tag 0x285: RX map, TX map), as Android's first array after VHT */
-        tlv(p, TAG_ARRAY, 12); tlv(p + 4, 0x285, 8); p32(p + 8, a->he_rx_mcs); p32(p + 12, a->he_tx_mcs);
-        p += 16;
+        /* (HakiOS 2026-12-06) the HE rate set (tag 0x285: RX map, TX map): 1 entry for <=80 MHz, 2 entries when 160 MHz */
+        if (use_160) {
+            tlv(p, TAG_ARRAY, 24);
+            tlv(p + 4, 0x285, 8); p32(p + 8, a->he_rx_mcs); p32(p + 12, a->he_tx_mcs);
+            tlv(p + 16, 0x285, 8); p32(p + 20, a->he_rx_mcs_160); p32(p + 24, a->he_tx_mcs_160);
+            p += 28;
+        } else {
+            tlv(p, TAG_ARRAY, 12); tlv(p + 4, 0x285, 8); p32(p + 8, a->he_rx_mcs); p32(p + 12, a->he_tx_mcs);
+            p += 16;
+        }
         for (unsigned i = 0; i < 4; i++, p += 4) tlv(p, TAG_ARRAY, 0);
     } else for (unsigned i = 0; i < 5; i++, p += 4) tlv(p, TAG_ARRAY, 0);
     report(w, "WMI native peer assoc bytes/rates", (uint32_t)(p - w->command), a->rate_count);

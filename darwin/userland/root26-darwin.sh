@@ -100,6 +100,13 @@ pac_strip "$OBJ/icloud_label"
 $DYN -framework CoreFoundation -framework IOKit -o "$OBJ/bluetool" "$RN/../components/bluetooth/bluetool.c"
 pac_strip "$OBJ/bluetool"
 "$LDID" -S"$RN/../components/bluetooth/bluetool.entitlements" "$OBJ/bluetool"
+# (popsicle) one-tap switch back to HyperOS (writes IOSHNEXTand wish via kern.hakios.switch_hyperos and reboots)
+$DYN -o "$OBJ/hakios-reboot-hyperos" "$RN/../components/switch-os/ios/hakios_reboot_hyperos.c"
+pac_strip "$OBJ/hakios-reboot-hyperos"
+"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/hakios-reboot-hyperos"
+$DYN -fobjc-arc -framework Foundation -framework UIKit -o "$OBJ/SwitchToHyperOS" "$RN/../components/switch-os/ios/SwitchToHyperOS.m"
+pac_strip "$OBJ/SwitchToHyperOS"
+"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/SwitchToHyperOS"
 # ... and Control Center's Rear Display button (components/rear/rear_module.m), a module bundle
 $DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
 	-framework ControlCenterUIKit -o "$OBJ/RearDisplayModule" "$RN/../components/rear/rear_module.m"
@@ -130,6 +137,36 @@ cp "$OBJ/locsim" "$T/bin/locsim"
 cp "$OBJ/faceunlockd" "$T/bin/faceunlockd"
 cp "$OBJ/bluetool" "$T/bin/bluetool"
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
+cp "$OBJ/hakios-reboot-hyperos" "$T/bin/hakios-reboot-hyperos"
+chmod 4755 "$T/bin/hakios-reboot-hyperos"
+mkdir -p "$T/share/switch-os"
+python3 - "$OBJ/SwitchToHyperOS" "$RN/../components/switch-os/ios/Info.plist" "$T/share/switch-os/SwitchToHyperOS.ipa" <<'PY'
+import sys, zipfile, struct, zlib
+exe, plist, out_ipa = sys.argv[1:4]
+def make_icon_png(sz):
+    raw = bytearray()
+    for y in range(sz):
+        raw.append(0)
+        for x in range(sz):
+            dx, dy = (x - sz / 2.0) / (sz / 2.0), (y - sz / 2.0) / (sz / 2.0)
+            r = (dx * dx + dy * dy) ** 0.5
+            if 0.34 < r < 0.56 and not (dx > 0.15 and abs(dy) < 0.18):
+                raw.extend((255, 255, 255, 255))
+            else:
+                t = y / float(sz)
+                raw.extend((int(14 + 16 * t), int(116 + 38 * t), int(238 - 20 * t), 255))
+    def chunk(tag, data):
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack('>IIBBBBB', sz, sz, 8, 6, 0, 0, 0)
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + chunk(b'IEND', b'')
+with zipfile.ZipFile(out_ipa, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+    zi = zipfile.ZipInfo('Payload/SwitchToHyperOS.app/SwitchToHyperOS')
+    zi.external_attr = 0o100755 << 16
+    zf.writestr(zi, open(exe, 'rb').read())
+    zf.write(plist, 'Payload/SwitchToHyperOS.app/Info.plist')
+    zf.writestr('Payload/SwitchToHyperOS.app/AppIcon60x60@2x.png', make_icon_png(120))
+    zf.writestr('Payload/SwitchToHyperOS.app/AppIcon60x60@3x.png', make_icon_png(180))
+PY
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
 cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
@@ -237,13 +274,14 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
+/hakios/lib/libhakios-edgeback.dylib SpringBoard
+/hakios/lib/libhakios-sbstyle.dylib SpringBoard
+/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
 /hakios/lib/libhakios-opengl.dylib GeometryJump minecraftpe jetpack SystemCheck
 /hakios/lib/libhakios-followup.dylib SpringBoard Preferences appleaccountd accountsd akd
-/hakios/lib/libhakios-edgeback-sb.dylib SpringBoard
-/hakios/lib/libhakios-edgeback-app.dylib @apps /var/containers/Bundle/Application/
 CONF
 # (12-01) libhakios-followup: no "Update Apple Account Settings" follow-up (Settings' main list, its icon's badge), refused
 # in the daemons that may post it, filtered in Settings, cleared by SpringBoard (components/apple-id/src/followup.m)
@@ -318,6 +356,7 @@ fi
 # (ios-hyper) Turnip, the GPU's Vulkan driver (components/metal/tools: the Mesa build), when it has been built
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+[ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
 # (2026-12-22) Fast zip.Store / extract-dir unfairplay & ipatool overrides in /hakios/bin (preferred by installerd without reflashing DSU)
 [ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ] && install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
 # ipatool only when asked (BUNDLE_IPATOOL=1): it is 45 MB, the system image has it (/usr/local/bin), and with it here the kernel and
@@ -877,6 +916,20 @@ with open(sys.argv[2], 'wb') as f:
 PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.airplayd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  AirPlay: airplayd with its sound plug-in"
+fi
+# ScreenTimeAgent: dynamically registered via jbsetup job (no DSU reflash required), LaunchEvents stripped, throttled
+if [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" "$T/LaunchDaemons/com.apple.ScreenTimeAgent.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+job.pop('LaunchEvents', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  ScreenTime: com.apple.ScreenTimeAgent registered via jbsetup job"
 fi
 # (popsicle, 11-23) our own tweaks for iOS 27 (TWEAKS27=DIR of .debs, default ~/port/tweaks27/debs): installed by dpkg at
 # boot when their version is new (darwin/userland/tweaks-install.sh)
