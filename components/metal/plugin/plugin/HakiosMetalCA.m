@@ -2286,7 +2286,11 @@ hm_m2v_missing(const char *class, const char *selector)
  * for a moment, then the lock screen kept only its empty glass container (owner, 12-10). */
 /* (2026-12-12) Weather: on the boot line's metal_procs=Weather since 12-08 (its animated backgrounds); built in here at the
  * owner's word ("it should be built into the image"), the boot line drops it. */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather," HM_POSTERS
+/* (2026-12-25, #27) ScreenshotServicesService: a screenshot's preview and its Markup page. Without a device it aborted as soon as
+ * the screenshot was taken (PencilKit's PKMetalResourceHandler: no function "paint_kernel", setComputeFunction: with nil). The
+ * other one is Markup in Photos and Files. */
+#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"\
+        "ScreenshotServicesService,MarkupPrivateExtension," HM_POSTERS
 
 /*
  * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,

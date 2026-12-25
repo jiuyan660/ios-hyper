@@ -116,6 +116,12 @@ tags yet, so the current work is one section.
 - A 4G/5G switch in Settings > Cellular
 - Bluetooth music in full quality: stereo instead of low-bitrate mono, on the Xiaomi 17 Pro Max
 
+## 2026-12-25
+
+- **The call page opens again.** Since the merge of 12-24 it crashed as soon as a call started, and the call could not be ended on
+  the screen. Please update if you built `main` since then.
+- **Screenshots have their preview and Markup.** The app that shows them had no access to the GPU and stopped at once.
+
 ## 2026-12-24
 
 - Apps installed from the Home Screen no longer get damaged files ("Could not sign", or an app that does not open): install such apps again
