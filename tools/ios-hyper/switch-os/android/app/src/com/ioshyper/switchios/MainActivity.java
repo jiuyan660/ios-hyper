@@ -99,7 +99,7 @@ public class MainActivity extends Activity {
             File shareDir = new File(getCacheDir(), "share");
             if (!shareDir.exists()) shareDir.mkdirs();
             appLogFile = new File(shareDir, "ios-hyper-app.log");
-            appendAppLog("==== iOS-Hyper Toolbox v2.2 started ====");
+            appendAppLog("==== iOS-Hyper Toolbox v2.3 started ====");
         } catch (Exception ignored) {}
     }
 
@@ -255,7 +255,7 @@ public class MainActivity extends Activity {
         titleBox.setOrientation(LinearLayout.VERTICAL);
         titleBox.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         titleBox.addView(label("iOS-Hyper 工具箱", 22, TEXT_PRI, true));
-        TextView sub = label("Xiaomi 17 Pro Max · popsicle · v2.2", 12, TEXT_SEC, false);
+        TextView sub = label("Xiaomi 17 Pro Max · popsicle · v2.3", 12, TEXT_SEC, false);
         sub.setPadding(0, dp(2), 0, 0);
         titleBox.addView(sub);
         hdr.addView(titleBox);
@@ -469,7 +469,8 @@ public class MainActivity extends Activity {
                 "echo CURR=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)\n" +
                 "echo TEMP=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)\n" +
                 "echo CYC=$(cat /sys/class/power_supply/battery/cycle_count 2>/dev/null)\n" +
-                "echo MAGIC=$(dd if=/dev/block/by-name/boot_b bs=1M skip=8 count=1 2>/dev/null | head -c 8 | tr -cd '\\40-\\176')\n" +
+                "echo MAGIC=$(dd if=/dev/block/by-name/boot_b bs=1M skip=8 count=1 2>/dev/null | head -c 8 | tr -cd 'A-Za-z0-9')\n" +
+                "echo MHEX=$(dd if=/dev/block/by-name/boot_b bs=1M skip=8 count=1 2>/dev/null | od -An -tx1 -N16 | tr -d ' \\n')\n" +
                 "echo BSIZE=$(blockdev --getsize64 /dev/block/by-name/boot_b 2>/dev/null)\n" +
                 "echo HAS_SW=$( [ -f /data/adb/ios-hyper/restart-to-ios.sh ] && echo yes || echo no )\n"
             );
@@ -562,9 +563,15 @@ public class MainActivity extends Activity {
                 "esac\n" +
                 "DEV=/dev/block/by-name/boot_$M\n" +
                 "[ -e \"$DEV\" ] || { echo \"no $DEV\"; exit 1; }\n" +
-                "MAGIC=$(dd if=\"$DEV\" bs=1M skip=8 count=1 2>/dev/null | head -c 8 | tr -cd '\\40-\\176')\n" +
-                "echo \"target=$DEV magic=$MAGIC\"\n" +
-                "[ \"$MAGIC\" = \"IOSHBOOT\" ] || { echo \"boot_$M has no IOSHBOOT image (got '$MAGIC')\"; exit 1; }\n" +
+                "MAGIC=$(dd if=\"$DEV\" bs=1M skip=8 count=1 2>/dev/null | head -c 8)\n" +
+                "MHEX=$(dd if=\"$DEV\" bs=1M skip=8 count=1 2>/dev/null | od -An -tx1 -N16 | tr -d ' \\n')\n" +
+                "echo \"target=$DEV magic=$MAGIC hex=$MHEX\"\n" +
+                "if [ \"$MAGIC\" != \"IOSHBOOT\" ] && [ \"$(echo \"$MHEX\" | cut -c1-16)\" != \"494f5348424f4f54\" ]; then\n" +
+                "  echo \"boot_$M has no IOSHBOOT image (magic='$MAGIC' hex='$MHEX')\"\n" +
+                "  echo \"head0=$(dd if=\"$DEV\" bs=4096 count=1 2>/dev/null | od -An -tx1 -N16 | tr -d ' \\n')\"\n" +
+                "  echo \"dd_err=$(dd if=\"$DEV\" bs=1M skip=8 count=1 of=/dev/null 2>&1)\"\n" +
+                "  exit 1\n" +
+                "fi\n" +
                 "TMP=/data/local/tmp/ios-hyper-next.bin\n" +
                 "dd if=/dev/zero of=\"$TMP\" bs=4096 count=1 2>/dev/null\n" +
                 "printf 'IOSHNEXTios' | dd of=\"$TMP\" conv=notrunc 2>/dev/null\n" +
@@ -685,7 +692,9 @@ public class MainActivity extends Activity {
                 "echo SZ=$SZ\n" +
                 "SHA=$(sha256sum " + esc + " 2>/dev/null | awk '{print $1}')\n" +
                 "echo SHA=$SHA\n" +
-                "MAG=$(dd if=" + esc + " bs=1M skip=8 count=1 2>/dev/null | head -c 8 | tr -cd '\\40-\\176')\n" +
+                "MAG=$(dd if=" + esc + " bs=1M skip=8 count=1 2>/dev/null | head -c 8 | tr -cd 'A-Za-z0-9')\n" +
+                "MHEX=$(dd if=" + esc + " bs=1M skip=8 count=1 2>/dev/null | od -An -tx1 -N8 | tr -d ' \\n')\n" +
+                "if [ \"$MHEX\" = \"494f5348424f4f54\" ]; then MAG=IOSHBOOT; fi\n" +
                 "echo MAG=$MAG\n" +
                 "SUMF=$(dirname " + esc + ")/SHA256SUMS\n" +
                 "if [ -f \"$SUMF\" ]; then echo SUM=$(grep \"$(basename " + esc + ")\" \"$SUMF\" | head -n1); fi\n"
