@@ -1,0 +1,72 @@
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -288,6 +288,8 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
+     }
+     /* See if we can patch the calling TB. */
+     if (last_tb) {
++        /* RW_IOS_MPROTECT_WX: ensure code_gen_buffer is writable before patching jump */
++        tb_exec_unlock(uc);
+         tb_add_jump(last_tb, tb_exit, tb);
+     }
+ 
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1019,13 +1019,19 @@ void free_code_gen_buffer(struct uc_struct *uc)
+ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
+ {
+     TCGContext *tcg_ctx = uc->tcg_ctx;
++#if defined(__APPLE__) && (defined(__arm__) || defined(__aarch64__))
++    /* RW_IOS_MPROTECT_WX */
++    int prot = PROT_READ | PROT_WRITE;
++    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
++#else
+     int prot = PROT_WRITE | PROT_READ | PROT_EXEC;
+     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+-    size_t size = tcg_ctx->code_gen_buffer_size;
+-    void *buf;
+ #ifdef USE_MAP_JIT
+     flags |= MAP_JIT;
+ #endif
++#endif
++    size_t size = tcg_ctx->code_gen_buffer_size;
++    void *buf;
+     buf = mmap(NULL, size, prot, flags, -1, 0);
+     if (buf == MAP_FAILED) {
+         return NULL;
+@@ -1706,7 +1712,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     int gen_code_size, search_size, max_insns;
+ 
+     assert_memory_lock();
+-#ifdef HAVE_PTHREAD_JIT_PROTECT
++#if defined(HAVE_PTHREAD_JIT_PROTECT) || (defined(__APPLE__) && (defined(__arm__) || defined(__aarch64__)))
+     tb_exec_unlock(cpu->uc);
+ #endif
+     phys_pc = get_page_addr_code(env, pc);
+@@ -2189,6 +2195,27 @@ static void tb_exec_change(struct uc_struct *uc, bool executable)
+         );
+     }
+ }
++#elif defined(__APPLE__) && (defined(__arm__) || defined(__aarch64__))
++#include <sys/mman.h>
++#include <libkern/OSCacheControl.h>
++static bool tb_exec_is_locked(struct uc_struct *uc)
++{
++    return uc->current_executable;
++}
++
++static void tb_exec_change(struct uc_struct *uc, bool executable)
++{
++    if (uc->current_executable != executable && uc->tcg_ctx != NULL &&
++        uc->tcg_ctx->initial_buffer != NULL && uc->tcg_ctx->initial_buffer_size > 0) {
++        int prot = executable ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
++        if (executable) {
++            sys_icache_invalidate(uc->tcg_ctx->initial_buffer, uc->tcg_ctx->initial_buffer_size);
++        }
++        if (mprotect(uc->tcg_ctx->initial_buffer, uc->tcg_ctx->initial_buffer_size, prot) == 0) {
++            uc->current_executable = executable;
++        }
++    }
++}
+ #else /* not needed on non-Darwin platforms */
+ static bool tb_exec_is_locked(struct uc_struct *uc)
+ {

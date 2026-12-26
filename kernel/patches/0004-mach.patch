@@ -231,6 +231,26 @@ diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
  	/* Port is locked and active */
  	service_port_sblabel = label.iol_service->ispl_sblabel;
  	if (service_port_sblabel) {
+diff --git a/osfmk/kern/clock.c b/osfmk/kern/clock.c
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -403,6 +403,8 @@ clock_timebase_init(void)
+  *
+  *	User trap returns timebase constant.
+  */
++extern void hakios_timebase_info_compat(mach_timebase_info_t info);
++
+ kern_return_t
+ mach_timebase_info_trap(
+ 	struct mach_timebase_info_trap_args *args)
+@@ -411,6 +413,7 @@ mach_timebase_info_trap(
+ 	mach_timebase_info_data_t       info = {};
+ 
+ 	clock_timebase_info(&info);
++	hakios_timebase_info_compat(&info);
+ 
+ 	copyout((void *)&info, out_info_addr, sizeof(info));
+ 
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
@@ -1022,7 +1042,66 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  	*new_thread = thread;
  
  	return result;
-@@ -3088,6 +3098,26 @@ thread_get_tag(thread_t th)
+@@ -2596,6 +2606,7 @@ thread_cpu_time_usage_exceeded(ledger_warning_t warning, const void *arg0)
+ 	uint64_t        interval_ns;
+ 	uint64_t        balance_ns;
+ 	boolean_t       fatal = FALSE;
++	boolean_t       bg_rearm = FALSE;
+ 	boolean_t       send_exc_resource = TRUE; /* in addition to RESOURCE_NOTIFY */
+ 	kern_return_t   kr;
+ 
+@@ -2613,8 +2624,24 @@ thread_cpu_time_usage_exceeded(ledger_warning_t warning, const void *arg0)
+ 	 */
+ 	task_lock(task);
+ 	if (task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_FATAL_CPUMON) {
+-		fatal = TRUE;
+-		send_exc_resource = TRUE;
++		/*
++		 * If fatal was self-promoted by Strike 1 (0x20) but the app has since
++		 * returned to foreground or started realtime audio, cancel the promoted kill.
++		 */
++		if ((task->rusage_cpu_flags & 0x20) != 0 &&
++		    (task->effective_policy.tep_role == TASK_FOREGROUND_APPLICATION ||
++		    task->task_jetsam_realtime_audio)) {
++			task->rusage_cpu_flags &= ~0x20;
++		} else {
++			task->rusage_cpu_flags &= ~0x20;
++			fatal = TRUE;
++			send_exc_resource = TRUE;
++		}
++	} else if (task_is_app(task) &&
++	    task->effective_policy.tep_role != TASK_FOREGROUND_APPLICATION &&
++	    !task->task_jetsam_realtime_audio) {
++		/* Strike 1 on runaway non-foreground app: arm fresh 75%/60s fatal monitor. */
++		bg_rearm = TRUE;
+ 	}
+ 	/* Only one thread can be here at a time.  Whichever makes it through
+ 	 *  first will successfully suspend the monitor and proceed to send the
+@@ -2722,6 +2749,23 @@ thread_cpu_time_usage_exceeded(ledger_warning_t warning, const void *arg0)
+ #else
+ 		task_terminate_internal(task);
+ #endif
++	} else if (bg_rearm) {
++		task_lock(task);
++		if (task->active && task_is_app(task) &&
++		    task->effective_policy.tep_role != TASK_FOREGROUND_APPLICATION &&
++		    !task->task_jetsam_realtime_audio) {
++			thread_t th;
++			task->rusage_cpu_perthr_percentage = 75;
++			task->rusage_cpu_perthr_interval = 60ULL * NSEC_PER_SEC;
++			task->rusage_cpu_flags |= TASK_RUSECPU_FLAGS_PERTHR_LIMIT |
++			    TASK_RUSECPU_FLAGS_FATAL_CPUMON | 0x20;
++			queue_iterate(&task->threads, th, thread_t, task_threads) {
++				act_set_astledger(th);
++			}
++			printf("process %s[%d]: background CPUMON strike-1 armed fatal 75%%/60s guard\n",
++			    procname, pid);
++		}
++		task_unlock(task);
+ 	}
+ }
+ 
+@@ -3088,6 +3132,26 @@ thread_get_tag(thread_t th)
  	return thread_get_tag_internal(th);
  }
  

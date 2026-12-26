@@ -23,6 +23,7 @@
  */
 #include <fts.h>
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
@@ -737,7 +738,10 @@ static void owner_name(NSString *app, NSString *bid)
 
 /* ---- the worker ---- */
 
-static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
+static NSString *tool(NSString *name);
+static int run_capture(NSArray<NSString *> *args, NSString **output);
+static NSString *reason_of(NSString *output);
+static int install_unpacked_ex(NSString *tmp, NSString *bidHint, int unpackErr, BOOL shouldFakesign, BOOL kernelRegister)
 {
 	NSFileManager *fm = [NSFileManager defaultManager];
 	NSString *payload = [tmp stringByAppendingPathComponent:@"Payload"];
@@ -765,17 +769,19 @@ static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
 	   (sb_installer.m read_ipa does that now); kept for reference */
 	(void)owner_name;
 
-	if (access(LDID, X_OK) == 0) {
-		prog(35, HTEXTC("正在签名", "Signing"));
-		int signedCount = fakesign(app, tmp);
-		fprintf(stderr, "installerd: %d Mach-O file(s) signed ad hoc in %s\n", signedCount, appName.UTF8String);
-		if (signedCount <= 0) {
-			printf("error Could not sign %s\n", appName.UTF8String);
-			[fm removeItemAtPath:tmp error:nil];
-			return 1;
+	if (shouldFakesign) {
+		if (access(LDID, X_OK) == 0) {
+			prog(35, HTEXTC("正在签名", "Signing"));
+			int signedCount = fakesign(app, tmp);
+			fprintf(stderr, "installerd: %d Mach-O file(s) signed ad hoc in %s\n", signedCount, appName.UTF8String);
+			if (signedCount <= 0) {
+				printf("error Could not sign %s\n", appName.UTF8String);
+				[fm removeItemAtPath:tmp error:nil];
+				return 1;
+			}
+		} else {
+			fprintf(stderr, "installerd: no %s: %s keeps its own signatures (the kernel takes any)\n", LDID, appName.UTF8String);
 		}
-	} else {
-		fprintf(stderr, "installerd: no %s: %s keeps its own signatures (the kernel takes any)\n", LDID, appName.UTF8String);
 	}
 
 	prog(70, HTEXTC("正在安装", "Installing"));
@@ -804,6 +810,26 @@ static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
 	chown_tree(container, 33, 33);
 	chmod(container.fileSystemRepresentation, 0755);
 
+	if (kernelRegister) {
+		NSString *fpdec = tool(@"redwood_fpdec");
+		if (fpdec == nil || access("/dev/hakios_fp", F_OK) != 0) {
+			printf("error %s\n", HTEXTC("内核透明解密设备 /dev/hakios_fp 未就绪", "Kernel FairPlay pager /dev/hakios_fp is not ready"));
+			if (!update) [fm removeItemAtPath:container error:nil];
+			return 1;
+		}
+		prog(82, HTEXTC("正在注册内核解密", "Registering kernel FairPlay"));
+		NSString *fpOut = nil;
+		int fr = run_capture(@[ fpdec, @"--bundle", dest, @"--cred-dir", @"/private/var/hakios/fairplay",
+			@"--kernel-register", @"--no-resign", @"--json" ], &fpOut);
+		say("redwood_fpdec --kernel-register %s: rc=%d %s", bid.UTF8String, fr, reason_of(fpOut).UTF8String);
+		if (fr != 0) {
+			printf("error %s%s\n", HTEXTC("内核 FairPlay 页表注册失败：", "Kernel FairPlay registration failed: "),
+			    reason_of(fpOut).UTF8String);
+			if (!update) [fm removeItemAtPath:container error:nil];
+			return 1;
+		}
+	}
+
 	prog(90, HTEXTC("正在注册", "Registering"));
 	if (register_app(dest, bid) != 0) {
 		printf("error The app is in place but iOS did not take it (LaunchServices)\n");
@@ -813,6 +839,11 @@ static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
 	fprintf(stderr, "installerd: %s %s in %s\n", bid.UTF8String, update ? "updated" : "installed", container.UTF8String);
 	printf("done %s\n", bid.UTF8String);
 	return 0;
+}
+
+static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
+{
+	return install_unpacked_ex(tmp, bidHint, unpackErr, YES, NO);
 }
 
 static int install(NSString *ipa)
@@ -847,9 +878,12 @@ static int install(NSString *ipa)
  * hoc and installs it as any IPA. The tools live on the system image (/usr/local/bin), next to sapd.
  * Never logged or echoed: the password (it arrives on the worker's standard input, not in a request line or argv here). */
 
-#define STORE_TMP  @"/var/tmp/hakios-store"
-#define MODEL_DIR  @"/var/hakios/unfairplay"
-#define ENROLLMENT @"/var/hakios/enrollment.snapshot"
+#define STORE_TMP    @"/var/tmp/hakios-store"
+#define MODEL_DIR    @"/var/hakios/unfairplay"
+#define ENROLLMENT   @"/var/hakios/enrollment.snapshot"
+#define FP_CRED_DIR  @"/private/var/hakios/fairplay"
+#define FP_DEV_PATH  "/dev/hakios_fp"
+#define FP_ENROLL_URL @"http://127.0.0.1:6969/v1/fairplay/auto_enroll"
 
 static NSString *tool(NSString *name)
 {
@@ -1006,6 +1040,9 @@ static int account(void)
 	return 1;
 }
 
+static BOOL has_fairplay_creds(void);
+static BOOL ensure_fairplay_enrolled_if_needed(NSString **errOut);
+
 /* LOGIN: standard input = "EMAIL\nPASSWORD\n[2FA CODE]\n". Answers "done EMAIL", "need2fa" (Apple sent a code to the
  * owner's devices: ask for it and send LOGIN again with it) or "error TEXT". */
 static int login(void)
@@ -1037,6 +1074,11 @@ static int login(void)
 	BOOL success = r == 0 && [ok respondsToSelector:@selector(boolValue)] && [ok boolValue];
 	BOOL asks_code = [o.lowercaseString containsString:@"2fa code is required"] || [o.lowercaseString containsString:@"auth-code"];
 	if (success && !asks_code) {
+		if (access(FP_DEV_PATH, F_OK) == 0 && !has_fairplay_creds()) {
+			NSString *enErr = nil;
+			(void)ensure_fairplay_enrolled_if_needed(&enErr);
+			if (enErr.length > 0) say("post-login fp auto_enroll: %s", enErr.UTF8String);
+		}
 		printf("done %s\n", [em isKindOfClass:[NSString class]] ? [em UTF8String] : email.UTF8String);
 		say("signed in to the App Store tools");
 		return 0;
@@ -1191,6 +1233,115 @@ static BOOL have_model(void)
 	return items.count > 0;
 }
 
+static BOOL has_fairplay_creds(void)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	for (NSString *n in [fm contentsOfDirectoryAtPath:FP_CRED_DIR error:nil]) {
+		if ([n hasPrefix:@"."]) continue;
+		NSString *p = [FP_CRED_DIR stringByAppendingPathComponent:n];
+		struct stat st;
+		if (stat(p.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 16) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static NSData *read_ipatool_account_json(void)
+{
+	for (id group in @[ @"dev.majd.ipatool", [NSNull null] ]) {
+		NSMutableDictionary *q = [@{
+			(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+			(__bridge id)kSecAttrService: @"ipatool-auth.service",
+			(__bridge id)kSecAttrAccount: @"account",
+			(__bridge id)kSecReturnData: @YES,
+			(__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+		} mutableCopy];
+		if (group != [NSNull null]) q[(__bridge id)kSecAttrAccessGroup] = group;
+		CFTypeRef res = NULL;
+		OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &res);
+		if (st == errSecSuccess && res != NULL) {
+			NSData *d = CFBridgingRelease(res);
+			if (d.length > 0) return d;
+		} else if (res != NULL) {
+			CFRelease(res);
+		}
+	}
+	return nil;
+}
+
+static BOOL ensure_fairplay_enrolled_if_needed(NSString **errOut)
+{
+	if (has_fairplay_creds()) return YES;
+	NSData *acctData = read_ipatool_account_json();
+	if (acctData.length == 0) {
+		if (errOut) *errOut = HTEXTC(@"无法从 Keychain 读取 App Store 登录凭据", @"Could not read ipatool account from Keychain");
+		return NO;
+	}
+	id obj = [NSJSONSerialization JSONObjectWithData:acctData options:0 error:nil];
+	if (![obj isKindOfClass:[NSDictionary class]]) {
+		if (errOut) *errOut = HTEXTC(@"App Store 凭据格式无效", @"Invalid ipatool Keychain JSON");
+		return NO;
+	}
+	NSDictionary *acct = (NSDictionary *)obj;
+	NSString *dsidStr = [acct[@"directoryServicesIdentifier"] description];
+	NSString *xToken = [acct[@"passwordToken"] isKindOfClass:[NSString class]] ? acct[@"passwordToken"] : nil;
+	unsigned long long dsid = dsidStr.length > 0 ? strtoull(dsidStr.UTF8String, NULL, 10) : 0ULL;
+	if (dsid == 0ULL || xToken.length == 0) {
+		if (errOut) *errOut = HTEXTC(@"登录凭据缺少 DSID 或 token，请退出后重新登录", @"Account missing DSID or token; sign out and sign in again");
+		return NO;
+	}
+	NSMutableDictionary *payload = [@{ @"dsid": @(dsid), @"x_token": xToken } mutableCopy];
+	NSString *pod = [acct[@"pod"] isKindOfClass:[NSString class]] ? acct[@"pod"] : nil;
+	NSString *sf = [acct[@"storeFront"] isKindOfClass:[NSString class]] ? acct[@"storeFront"] : nil;
+	if (pod.length > 0) payload[@"pod"] = pod;
+	if (sf.length > 0) payload[@"storefront"] = sf;
+	NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+	[payload removeAllObjects];
+	if (body.length == 0) return NO;
+
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:FP_ENROLL_URL]];
+	req.HTTPMethod = @"POST";
+	req.HTTPBody = body;
+	req.timeoutInterval = 28.0;
+	[req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+	__block NSData *respData = nil;
+	__block NSInteger status = 0;
+	__block NSError *netErr = nil;
+	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+	cfg.timeoutIntervalForRequest = 28.0;
+	NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+	[[sess dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		if ([r isKindOfClass:[NSHTTPURLResponse class]]) status = ((NSHTTPURLResponse *)r).statusCode;
+		respData = d;
+		netErr = e;
+		dispatch_semaphore_signal(sem);
+	}] resume];
+	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
+	[sess invalidateAndCancel];
+
+	NSString *respStr = respData.length > 0 ? [[NSString alloc] initWithData:respData encoding:NSUTF8StringEncoding] : @"";
+	say("zero-VM fp auto_enroll dsid=%llu http=%ld %s", dsid, (long)status,
+	    netErr != nil ? netErr.localizedDescription.UTF8String : (respStr.length > 0 ? respStr.UTF8String : ""));
+	if (has_fairplay_creds()) return YES;
+	if (errOut) {
+		if (status == 409) {
+			*errOut = HTEXTC(@"Apple ID 已达 5 台设备授权上限，请解绑一台电脑后重试",
+			    @"Apple ID reached 5-computer authorization limit; deauthorize one machine first");
+		} else if (netErr != nil) {
+			*errOut = [NSString stringWithFormat:@"%@%@", HTEXTC(@"本地授权服务无响应：", @"Local auto-enroll service error: "),
+			    netErr.localizedDescription];
+		} else {
+			*errOut = [NSString stringWithFormat:@"%@http=%ld %s", HTEXTC(@"零虚拟机 FairPlay 授权失败：", @"Zero-VM FairPlay enrollment failed: "),
+			    (long)status, reason_of(respStr).UTF8String];
+		}
+	}
+	return NO;
+}
+
 /* the processor time PID has used so far, in seconds (how much of the wait before a download is work on the phone) */
 extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 static double work_of(pid_t pid)
@@ -1201,13 +1352,14 @@ static double work_of(pid_t pid)
 	return (double)(u.user + u.system) * t.numer / t.denom / 1e9;
 }
 
-/* GET BUNDLEID SIZE: download, decrypt, install. SIZE (bytes, from the catalog) only scales the download's progress. */
+/* GET BUNDLEID SIZE: download, decrypt/register, install. SIZE (bytes, from the catalog) only scales the download's progress. */
 static int get_app(NSString *bid, long long size)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
-	NSString *ipatool = tool(@"ipatool"), *ufp = tool(@"unfairplay");
-	if (ipatool == nil || ufp == nil) {
-		printf("error %s is not on this phone\n", ipatool == nil ? "ipatool" : "unfairplay");
+	NSString *ipatool = tool(@"ipatool"), *ufp = tool(@"unfairplay"), *fpdec = tool(@"redwood_fpdec");
+	BOOL kernelFpAvail = (fpdec != nil && access(FP_DEV_PATH, F_OK) == 0);
+	if (ipatool == nil || (ufp == nil && !kernelFpAvail)) {
+		printf("error %s is not on this phone\n", ipatool == nil ? "ipatool" : "unfairplay/redwood_fpdec");
 		return 1;
 	}
 	if (!good_bundle_id(bid)) {
@@ -1277,14 +1429,46 @@ static int get_app(NSString *bid, long long size)
 		[fm removeItemAtPath:dir error:nil];
 		return 1;
 	}
-	say("downloaded %s (%lld bytes), using %s", enc.lastPathComponent.UTF8String,
-	    [[fm attributesOfItemAtPath:enc error:nil] fileSize], ufp.UTF8String);
+	say("downloaded %s (%lld bytes), kernel_fp=%d", enc.lastPathComponent.UTF8String,
+	    [[fm attributesOfItemAtPath:enc error:nil] fileSize], kernelFpAvail ? 1 : 0);
 
-	/* 2. the decryption model, the first time (from the Mac's enrollment snapshot and this IPA) */
+	/* 2. Zero-VM kernel FairPlay path (preserves stock cryptid=1 + official Apple CMS signature) */
+	NSString *enrollErr = nil;
+	if (kernelFpAvail) {
+		prog(75, HTEXTC("正在验证授权", "Authorizing FairPlay"));
+		if (ensure_fairplay_enrolled_if_needed(&enrollErr) && has_fairplay_creds()) {
+			NSString *unpackDir = [dir stringByAppendingPathComponent:@"unpacked"];
+			[fm removeItemAtPath:unpackDir error:nil];
+			[fm createDirectoryAtPath:unpackDir withIntermediateDirectories:YES attributes:nil error:nil];
+			prog(78, HTEXTC("正在原版解包", "Unpacking stock IPA"));
+			long r = zip_extract(enc, unpackDir);
+			say("get: stock unpack %s (%ld files)", bid.UTF8String, r);
+			if (r >= 0 && [fm fileExistsAtPath:[unpackDir stringByAppendingPathComponent:@"Payload"]]) {
+				[fm removeItemAtPath:enc error:nil];
+				g_prog_base = 80;
+				g_prog_span = 20;
+				int ir = install_unpacked_ex(unpackDir, bid, 0, NO, YES);
+				say("install %s (kernel-fp): rc=%d", bid.UTF8String, ir);
+				[fm removeItemAtPath:dir error:nil];
+				return ir;
+			}
+			[fm removeItemAtPath:unpackDir error:nil];
+			say("get: stock unpack failed for %s, checking offline fallback", bid.UTF8String);
+		}
+	}
+
+	/* 3. Legacy fallback: unfairplay offline decryption model (Mac enrollment.snapshot) */
+	if (ufp == nil) {
+		printf("error %s\n", enrollErr != nil ? enrollErr.UTF8String :
+		    HTEXTC("FairPlay 授权与离线工具均不可用", "Neither FairPlay kernel cred nor unfairplay available"));
+		[fm removeItemAtPath:dir error:nil];
+		return 1;
+	}
 	if (!have_model()) {
 		if ([[fm attributesOfItemAtPath:ENROLLMENT error:nil] fileSize] == 0) {
-			printf("error %s\n", HTEXTC("尚无解密模型：未找到 Mac 导出的 enrollment.snapshot 凭证文件",
-			    "Cannot decrypt apps yet: add enrollment.snapshot, made on a Mac, on the App Store's account page"));
+			printf("error %s\n", enrollErr != nil ? enrollErr.UTF8String :
+			    HTEXTC("尚无解密模型：未找到凭据或 enrollment.snapshot",
+			    "Cannot decrypt apps yet: auto-enroll unavailable and no enrollment.snapshot found"));
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
 		}

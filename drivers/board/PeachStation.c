@@ -350,6 +350,20 @@ static unsigned wide_channel(const PeachWmi *w, const PeachWmiBss *b, unsigned *
         int diff = (int)vop[3] - (int)center;
         if (diff == 8 || diff == -8) c160 = 5000u + (unsigned)vop[3] * 5u;
     }
+    /* Fallback: Wi-Fi 6/7 APs may advertise 160 MHz in HE Operation (ext 36) VHT Operation Info sub-field. */
+    if (!c160) {
+        const unsigned char *heop = find_ext(b->ies, b->ie_bytes, 36, 9);
+        if (heop && (heop[4] & 0x40)) {
+            unsigned hw = heop[9], hc0 = heop[10], hc1 = heop[11];
+            if (hw == 1 && hc0 == center && (hc1 == 50 || hc1 == 114)) {
+                int diff = (int)hc1 - (int)center;
+                if (diff == 8 || diff == -8) c160 = 5000u + hc1 * 5u;
+            } else if (hw == 2 && (hc0 == 50 || hc0 == 114)) {
+                int diff = (int)hc0 - (int)center;
+                if (diff == 8 || diff == -8) c160 = 5000u + hc0 * 5u;
+            }
+        }
+    }
     if (c160 && valid_delta_160((int)c160 - (int)b->frequency)) {
         if (max_bw >= 160 && peach_wmi_wide160_allowed(w, c160)) {
             *out_bw = 160;

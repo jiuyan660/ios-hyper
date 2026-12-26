@@ -1205,6 +1205,22 @@ diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_
  
  /*
   * Take a (redacted) zprint snapshot along with the jetsam snapshot.
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -461,6 +461,12 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 		{
+ 			cpufamily = cpuid_get_cpufamily();
+ 		}
++		{
++			extern bool rw_minimac_is_app_store_hidden(proc_t p);
++			if (cpufamily == 0 && rw_minimac_is_app_store_hidden(req->p)) {
++				cpufamily = (int)CPUFAMILY_ARM_TILOS;
++			}
++		}
+ #else
+ #error unknown architecture
+ #endif
 diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
 --- a/bsd/kern/kern_newsysctl.c
 +++ b/bsd/kern/kern_newsysctl.c
@@ -1277,6 +1293,123 @@ diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3798,6 +3798,17 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		}
+ 		proc_unlock(pt);
+ 
++		{
++			extern bool rw_minimac_is_app_store_hidden(proc_t p);
++			extern bool rw_minimac_jb_diag_active(void);
++			if (pt == current_proc() && rw_minimac_is_app_store_hidden(pt)) {
++				retflags |= (CS_HARD | CS_KILL | CS_RESTRICT | CS_ENFORCEMENT | CS_REQUIRE_LV | CS_ENTITLEMENTS_VALIDATED);
++			}
++			if (rw_minimac_jb_diag_active()) {
++				extern void rw_minimac_jb_diag_csops(proc_t p, uint32_t ops, uint32_t flags);
++				rw_minimac_jb_diag_csops(current_proc(), ops, retflags);
++			}
++		}
+ 		if (uaddr != USER_ADDR_NULL) {
+ 			error = copyout(&retflags, uaddr, sizeof(uint32_t));
+ 		}
+@@ -3921,19 +3932,29 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		}
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+-		if (!osent) {
+-			goto out;
++		if (osent) {
++			CS_GenericBlob* xmlblob = NULL;
++			if (amfi && amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
++				start = (void*)xmlblob;
++				length = (size_t)ntohl(xmlblob->length);
++				error = csops_copy_token(start, length, usize, uaddr);
++				kfree_data(start, length);
++				goto out;
++			}
+ 		}
+-		CS_GenericBlob* xmlblob = NULL;
+-		if (amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
+-			start = (void*)xmlblob;
+-			length = (size_t)ntohl(xmlblob->length);
+-		} else {
++		/*
++		 * Stand-in AMFI (miniamfi) leaves csb_os_entitlements NULL and answers kernel
++		 * entitlement queries from the Mach-O signature's embedded XML blob via
++		 * csblob_get_entitlements(). Serve CS_OPS_ENTITLEMENTS_BLOB from that same
++		 * validated embedded blob so userland SecTaskCopyValueForEntitlement works.
++		 */
++		start = NULL;
++		length = 0;
++		error = csblob_get_entitlements(blob, &start, &length);
++		if (error) {
+ 			goto out;
+ 		}
+-
+ 		error = csops_copy_token(start, length, usize, uaddr);
+-		kfree_data(start, length);
+ 		goto out;
+ 	}
+ 	case CS_OPS_DER_ENTITLEMENTS_BLOB: {
+@@ -3965,9 +3986,23 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 					start = transmuted;
+ 					length = (size_t)ntohl(transmuted->length);
+ 				} else {
++					if (error == 0) {
++						error = EINVAL;
++					}
+ 					goto out;
+ 				}
+ 			} else {
++				extern int miniamfi_copy_der_entitlements(struct proc *proc, void **out_start, size_t *out_length);
++				void *synth = NULL;
++				size_t synth_len = 0;
++				if (miniamfi_copy_der_entitlements(pt, &synth, &synth_len) == 0 && synth != NULL) {
++					error = csops_copy_token(synth, synth_len, usize, uaddr);
++					kfree_data(synth, synth_len);
++					goto out;
++				}
++				if (error == 0) {
++					error = EINVAL;
++				}
+ 				goto out;
+ 			}
+ 		}
+@@ -4097,6 +4132,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		uint8_t fakeheader[8];
+ 		uint32_t idlen;
+ 		size_t length;
++		uint32_t csflags;
++		char synth_teamid[CS_MAX_TEAMID_LEN];
+ 
+ 		/*
+ 		 * Make identity have a blob header to make it
+@@ -4110,7 +4147,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		memset(fakeheader, 0, sizeof(fakeheader));
+ 
+ 		proc_lock(pt);
+-		if ((proc_getcsflags(pt) & (CS_VALID | CS_DEBUGGED)) == 0) {
++		csflags = proc_getcsflags(pt);
++		if ((csflags & (CS_VALID | CS_DEBUGGED)) == 0) {
+ 			proc_unlock(pt);
+ 			error = EINVAL;
+ 			break;
+@@ -4118,6 +4156,13 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		identity = ops == CS_OPS_TEAMID ? csproc_get_teamid(pt) : cs_identity_get(pt);
+ 		proc_unlock(pt);
+ 
++		if (ops == CS_OPS_TEAMID && identity == NULL && (csflags & CS_PLATFORM_BINARY) == 0) {
++			extern int miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size);
++			if (miniamfi_copy_teamid(pt, synth_teamid, sizeof(synth_teamid)) == 0 &&
++			    synth_teamid[0] != '\0') {
++				identity = synth_teamid;
++			}
++		}
+ 		if (identity == NULL) {
+ 			error = ENOENT;
+ 			goto out;
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c
@@ -1436,7 +1569,75 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2358,10 +2358,25 @@ sysctl_sysctl_bootargs
+@@ -1949,22 +1949,45 @@ sysctl_sched_enable_smt
+ SYSCTL_STRING(_kern, KERN_OSTYPE, ostype,
+     CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     ostype, 0, "");
+-SYSCTL_STRING(_kern, KERN_OSRELEASE, osrelease,
+-    CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+-    osrelease, 0, "");
++static int
++sysctl_kern_osrelease_parity SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	const char *s = rw_minimac_is_app_store_hidden(req->p) ? "25.6.0" : osrelease;
++	return sysctl_handle_string(oidp, (void *)(uintptr_t)s, 0, req);
++}
++SYSCTL_PROC(_kern, KERN_OSRELEASE, osrelease,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_kern_osrelease_parity, "A", "");
+ SYSCTL_INT(_kern, KERN_OSREV, osrevision,
+     CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     (int *)NULL, BSD, "");
+-SYSCTL_STRING(_kern, KERN_VERSION, version,
+-    CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+-    version, 0, "");
++static int
++sysctl_kern_version_parity SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	static const char stock_ver[] =
++	    "Darwin Kernel Version 25.6.0: Thu Jun 11 20:00:00 PDT 2026; root:xnu-12377.121.6~1/RELEASE_ARM64_T8150";
++	const char *s = rw_minimac_is_app_store_hidden(req->p) ? stock_ver : version;
++	return sysctl_handle_string(oidp, (void *)(uintptr_t)s, 0, req);
++}
++SYSCTL_PROC(_kern, KERN_VERSION, version,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_kern_version_parity, "A", "");
+ SYSCTL_STRING(_kern, OID_AUTO, uuid,
+     CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     &kernel_uuid_string[0], 0, "");
+ 
+-SYSCTL_STRING(_kern, OID_AUTO, osbuildconfig,
+-    CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+-    &osbuild_config[0], 0, "");
++static int
++sysctl_kern_osbuildconfig_parity SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	const char *s = rw_minimac_is_app_store_hidden(req->p) ? "release" : &osbuild_config[0];
++	return sysctl_handle_string(oidp, (void *)(uintptr_t)s, 0, req);
++}
++SYSCTL_PROC(_kern, OID_AUTO, osbuildconfig,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_MASKED,
++    NULL, 0, sysctl_kern_osbuildconfig_parity, "A", "");
+ 
+ #if DEBUG
+ #ifndef DKPR
+@@ -2255,6 +2278,12 @@ static uint64_t osvariant_status = 0;
+ STATIC int
+ sysctl_osvariant_status(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	if (req->newptr == 0 && rw_minimac_is_app_store_hidden(req->p)) { /* osvariant_status_parity_w57d */
++		uint64_t val = *(uint64_t *)arg1;
++		val = (val & ~0xffULL) | 0xaaULL;
++		return sysctl_handle_quad(oidp, &val, 0, req);
++	}
+ 	if (req->newptr != 0) {
+ 		/*
+ 		 * Can only ever be set by launchd, and only once.
+@@ -2358,10 +2387,25 @@ sysctl_sysctl_bootargs
  (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
  {
  	int error;

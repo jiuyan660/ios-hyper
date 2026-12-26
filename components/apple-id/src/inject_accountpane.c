@@ -48,8 +48,17 @@ static id msg(id o, const char *sel) { return ((id (*)(id, SEL))objc_msgSend)(o,
 static int
 is_cfu_cell(id spec)
 {
-	id name = msg(spec, "name");
+	static int has_icloud_lib = -1;
+	id name;
 	const char *n;
+
+	if (has_icloud_lib < 0) {
+		has_icloud_lib = (access("/hakios/lib/libhakios-icloud.dylib", F_OK) == 0) ? 1 : 0;
+	}
+	if (has_icloud_lib) {
+		return 0;
+	}
+	name = msg(spec, "name");
 
 	if (name == NULL) {
 		return 0;

@@ -38,6 +38,10 @@ typedef struct {
 } PeachWmiRegDomain;
 typedef struct { unsigned frequency, flags, power, antenna; } PeachWmiScanChannel;
 typedef struct {
+    uint32_t frequency, err, rx_frames, rx_clear, cycles;
+    int32_t noise;
+} PeachWmiChanInfo;
+typedef struct {
     unsigned frequency, ssid_bytes, ie_bytes, ies_truncated, dtim_period;
     uint64_t seen_us;
     int rssi;
@@ -99,6 +103,8 @@ typedef struct {
     unsigned heard[2][5], heard_pdev[2], vdev_pdev;
     unsigned scan_reg_generation;
     PeachWmiScanChannel channels[PEACH_WMI_SCAN_CHANNELS];
+    PeachWmiChanInfo chan_info[PEACH_WMI_SCAN_CHANNELS];
+    unsigned chan_info_count;
     PeachWmiBss bss[PEACH_WMI_BSS_ENTRIES];
     PeachWmiPeer peers[PEACH_WMI_PEERS];
     unsigned vdev_start_sent, vdev_started, vdev_request, vdev_frequency, vdev_reg_generation;
@@ -122,7 +128,7 @@ typedef struct {
     unsigned pt_created, pt_peer, pt_answered, pt_status, pt_filter, pt_step, pt_pdev, pt_chains, pt_tx_streams;
     /* the dual-MAC hardware mode the firmware offers (type: 1 DBS, 3 SBS, 4 DBS_SBS, 5 DBS_OR_SBS), the pdev of its other MAC,
      * and each mode's MACs with their MHz */
-    unsigned dual_valid, dual_mode, dual_type, dual_pdev, bands;
+    unsigned dual_valid, dual_mode, dual_type, dual_pdev, dual_tx_chains, dual_rx_chains, bands;
     struct { unsigned mode, pdev, low, high; } band[8];
     unsigned echo_sent, echo_seen;       /* WMI_ECHO: the last value asked and answered */
     /* the frames queued on AirDrop's vdev: state 0 free, 1 with the firmware, 2 answered (status) */
@@ -142,6 +148,8 @@ typedef struct {
  * previous country is asked back. 0 = the rules are now this country's. */
 int peach_wmi_set_country(PeachWmi *, const char alpha2[2]);
 extern unsigned peach_wmi_chain_mask;
+/* (HakiOS) 0: safe passive scan (default); 1: add ALLOW_HT/VHT/HE channel flags (still passive RX) */
+extern unsigned peach_wmi_scan_active;
 /* (HakiOS) 1: join 5 GHz with 80/160 MHz when the AP has it and the country's rules allow it (boot-arg nw_pk_80, default 1) */
 extern unsigned peach_station_wide_enable;
 /* (HakiOS) max 5 GHz STA channel bandwidth MHz (80 or 160; default 80, boot-arg nw_pk_160 / sysctl hw.hakios_wifi_maxbw) */
@@ -205,6 +213,9 @@ int peach_wmi_wmm(PeachWmi *, const unsigned char *ies, size_t bytes);
 int peach_wmi_mgmt_tx(PeachWmi *, const void *, size_t);
 /* (HakiOS) AirDrop. The vdevs INIT asks for (1: the station alone), and whether it asks for the dual-MAC mode if one is offered */
 extern unsigned peach_wmi_vdevs, peach_wmi_init_dual;
+extern unsigned peach_wmi_txpower_sar, peach_wmi_idle_ps, peach_wmi_dpd;
+int peach_wmi_set_chains(PeachWmi *, unsigned mask);
+int peach_wmi_set_sar(PeachWmi *, unsigned sar);
 /* handles events for up to US microseconds */
 int peach_wmi_pump(PeachWmi *, uint64_t us);
 /* is the firmware still answering? WMI_ECHO, up to 3 s; PeachMhiTimeout is returned, not kept as the station's error */

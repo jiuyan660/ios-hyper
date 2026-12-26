@@ -33,6 +33,7 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/random.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/ttycom.h>
 #include <sys/uio.h>
@@ -131,10 +132,23 @@ carry_wake_locked(void)
 
 /* what bluetoothd wrote, not sent yet (a line: whole packets, perhaps the start of one more), and the whole packets for
  * bluetoothd not in the channel yet (a ring): board/bt_queue.h, under bt_host_lock */
-static uint8_t tx_bytes[16384], rx_bytes[32768];
+static uint8_t tx_bytes[65536], rx_bytes[131072];
 static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
 static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
 static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
+
+SYSCTL_DECL(_kern_hakios);
+static int
+sysctl_hakios_bt_stats(struct sysctl_oid *oidp __unused, void *arg1 __unused, int arg2 __unused, struct sysctl_req *req)
+{
+	char buf[160];
+
+	snprintf(buf, sizeof(buf), "sent=%u recv=%u tx_drop=%u rx_drop=%u local=%u tx_q=%u rx_q=%u",
+	    sent, received, tx_dropped, rx_dropped, answered_here, tx_line.count, rx_ring_queue.count);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_hakios_bt_stats, "A", "Bluetooth host HCI transport queue and packet statistics");
 
 /* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
 
@@ -992,17 +1006,17 @@ controller_lost(void)
 }
 
 /*
- * How long until the next look at the controller: 3 ms while there is traffic (its receive FIFO holds 16 ms of the line, and its
- * RTS holds the controller back beyond that), 10 ms for half a second after, then 40 ms -- 25 looks a second, where one look a
- * millisecond was a thousand, all day. What bluetoothd writes wakes the thread at once.
+ * How long until the next look at the controller (microseconds): 500 us while active (keeps the 192 B GENI
+ * RX FIFO well below overrun at 3.2 Mbps), 3 ms for half a second after, then 15 ms idle.
+ * What bluetoothd writes wakes the thread at once.
  */
 static uint32_t
-look_again_ms(uint64_t last)
+look_again_us(uint64_t last)
 {
 	uint64_t ns;
 
 	absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
-	return ns < 60 * NSEC_PER_MSEC ? 3 : ns < 500 * NSEC_PER_MSEC ? 10 : 40;
+	return ns < 60 * NSEC_PER_MSEC ? 500 : ns < 500 * NSEC_PER_MSEC ? 3000 : 15000;
 }
 
 static void
@@ -1104,7 +1118,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		/* what the controller says, without a wait for a packet to begin and a few packets at most, so that bluetoothd's
 		 * packets are not kept waiting: an LE scan in a busy place has the controller send reports back to back, and a
 		 * command to stop it would wait behind them */
-		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 0)) > 0; k++) {
+		for (unsigned k = 0; k < 32 && (length = controller->receive(from_controller, sizeof(from_controller), 0)) > 0; k++) {
 			busy = true;
 			received++;
 			say_refusal(from_controller, (unsigned)length);
@@ -1215,7 +1229,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			last = mach_absolute_time();
 			continue;
 		}
-		clock_interval_to_deadline(look_again_ms(last), NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(look_again_us(last), NSEC_PER_USEC, &deadline);
 		lck_mtx_lock(&bt_host_lock);
 		if (!carry_wanted) {
 			(void)lck_mtx_sleep_deadline(&bt_host_lock, LCK_SLEEP_DEFAULT, (event_t)&carry_wanted, THREAD_UNINT, deadline);

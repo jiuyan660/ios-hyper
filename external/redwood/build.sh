@@ -22,14 +22,16 @@ W=$EXT/redwood
 mkdir -p "$W" "$OBJ"
 AR=$LLVM/llvm-ar
 
-NX_REV=2399474bf91ca7bde0b535b628e609440dfd3cf6        # nx789j-hakios-ios26
+NX_REV=ca565f868acbebb7eaca69a93fb201f3ff9e36de        # nx789j-hakios-ios26 (Phase C zero-VM APNs + NAC + fp_enroll)
 AA_REV=98c862f7bebc8283a9b87f1578e703f0765dc81d        # apple-auth v0.1.3
 MB_VER=3.6.2
 MB_SHA=8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
 
 # --- sources ---------------------------------------------------------------
 NX=$W/nx789j
-ext_git https://github.com/GIT-LINCC/nx789j-hakios-ios26.git "$NX_REV" "$NX"
+RW_PATCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ext_git https://github.com/GIT-LINCC/nx789j-hakios-ios26.git "$NX_REV" "$NX" \
+	"$RW_PATCH_DIR/nx789j-ios27.patch"
 US=$NX/userland
 AA=$W/apple-auth
 ext_git https://github.com/apple-auth/apple-auth.git "$AA_REV" "$AA" "$NX/patches/apple-auth-store-v1-md.patch"
@@ -98,14 +100,47 @@ for s in $AA_SRCS; do
 done
 "$AR" rcs "$W/libapple_auth_arm64e.a" "$AAOBJ"/*.o
 
-$CXX -fobjc-arc -I"$AA/include" -I"$MB/include" \
-	"$US/redwood_anisetted.mm" "$W/libapple_auth_arm64e.a" "$W/libmbed_arm64e.a" \
+sed 's|"/redwood/bin/redwood_fpdec"|"/hakios/bin/redwood_fpdec"|g' "$US/redwood_anisetted.mm" > "$W/redwood_anisetted_ioshyper.mm"
+$CXX -fobjc-arc -I"$US" -I"$AA/include" -I"$MB/include" \
+	"$W/redwood_anisetted_ioshyper.mm" "$US/redwood_fp_enroll.cpp" \
+	"$W/libapple_auth_arm64e.a" "$W/libmbed_arm64e.a" \
 	-framework Foundation -framework Security -lobjc \
 	-o "$OBJ/redwood_anisetted"
 "$LDID" -Cadhoc -S "$OBJ/redwood_anisetted"
 echo "  redwood_anisetted: $(stat -c %s "$OBJ/redwood_anisetted") bytes"
 
-# --- 4. libhakios-assistantd.dylib (Siri), now that its archives are there ---
+# --- 4. redwood_nacd (redwood_nacd.mm, plain arm64 non-PAC, optional when static deps exist) ---
+NAC_DEPS="$W/nac-deps"
+NAC_LIB_UC=""
+NAC_LIB_IOS=""
+for d in "$NAC_DEPS/lib" "$NAC_DEPS"; do
+	[ -f "$d/libunicorn_arm64.a" ] && [ -f "$d/libipa_nac_ios.a" ] && {
+		NAC_LIB_UC="$d/libunicorn_arm64.a"
+		NAC_LIB_IOS="$d/libipa_nac_ios.a"
+		break
+	}
+done
+NAC_INC_UC=""
+for d in "$NAC_DEPS/include" "$NAC_DEPS/unicorn-src/include"; do
+	[ -d "$d/unicorn" ] && { NAC_INC_UC="$d"; break; }
+done
+NAC_INC_CPP=""
+for d in "$NAC_DEPS/stage/iOSStore/app/src/main/cpp" "$NAC_DEPS/iOSStore/app/src/main/cpp" "$NAC_DEPS/iOSStore/src"; do
+	[ -f "$d/assets/apfs.h" ] && { NAC_INC_CPP="$d"; break; }
+done
+if [ -n "$NAC_LIB_UC" ] && [ -n "$NAC_LIB_IOS" ] && [ -n "$NAC_INC_UC" ] && [ -n "$NAC_INC_CPP" ]; then
+	"$LLVM/clang++" -target arm64-apple-ios16.5 -isysroot "$SDK" -O2 -std=c++20 \
+		-fobjc-arc --ld-path="$DARWIN_LD" -D_LIBCPP_DISABLE_AVAILABILITY \
+		-I"$US" -I"$NAC_INC_CPP" -isystem "$NAC_INC_UC" -I"$MB/include" \
+		"$US/redwood_nacd.mm" \
+		"$NAC_LIB_IOS" "$NAC_LIB_UC" \
+		-framework Foundation -framework Security -lobjc -lz -lpthread \
+		-o "$OBJ/redwood_nacd"
+	"$LDID" -Cadhoc -S "$OBJ/redwood_nacd"
+	echo "  redwood_nacd: $(stat -c %s "$OBJ/redwood_nacd") bytes"
+fi
+
+# --- 5. libhakios-assistantd.dylib (Siri), now that its archives are there ---
 bash "$(dirname "${BASH_SOURCE[0]}")/../../darwin/userland/siri.sh"
 pac_strip "$OBJ/libhakios-assistantd.dylib"
 "$LDID" -S "$OBJ/libhakios-assistantd.dylib"

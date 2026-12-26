@@ -1,0 +1,1109 @@
+diff --git a/userland/inject_store26.m b/userland/inject_store26.m
+index edd328c..f005a1b 100644
+--- a/userland/inject_store26.m
++++ b/userland/inject_store26.m
+@@ -379,7 +379,14 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
+ 		    strcmp(base, "AppleAccountUI") == 0 ||
+ 		    strcmp(base, "AppleAccountSettingsUI") == 0 ||
+ 		    strcmp(base, "AppleIDSSOAuthentication") == 0 ||
++		    strcmp(base, "AppleIDAuthSupport") == 0 ||
+ 		    strcmp(base, "CommunicationsSetupUI") == 0 ||
++		    strcmp(base, "iCloudQuota") == 0 ||
++		    strcmp(base, "iCloudQuotaUI") == 0 ||
++		    strcmp(base, "CloudDocs") == 0 ||
++		    strcmp(base, "CloudKit") == 0 ||
++		    strcmp(base, "CloudServices") == 0 ||
++		    strcmp(base, "ProtectedCloudStorage") == 0 ||
+ 		    strcmp(base, "IDS") == 0 ||
+ 		    strcmp(base, "AuthKit") == 0;
+ 	}
+@@ -2865,8 +2872,6 @@ rw_cloudd_normalize_persona_str(
+ static inline __attribute__((unused)) bool
+ rw_cloudd_host_should_disable_http3(const char *host)
+ {
+-	static const char k_suffix[] = "icloud-content.com";
+-	const size_t k_suf_len = sizeof(k_suffix) - 1u;
+ 	if (host == NULL || host[0] == '\0') {
+ 		return false;
+ 	}
+@@ -2878,11 +2883,8 @@ rw_cloudd_host_should_disable_http3(const char *host)
+ 	if (len > 0u && host[len - 1u] == '.') {
+ 		len--;
+ 	}
+-	if (len < k_suf_len) {
+-		return false;
+-	}
+-	/* Reject leading dot, double dots, or non-hostname delimiters. */
+-	if (host[0] == '.') {
++	/* Reject empty, leading dot, double dots, or non-hostname delimiters. */
++	if (len == 0u || host[0] == '.') {
+ 		return false;
+ 	}
+ 	for (size_t i = 0u; i < len; i++) {
+@@ -2898,16 +2900,21 @@ rw_cloudd_host_should_disable_http3(const char *host)
+ 			return false;
+ 		}
+ 	}
+-	size_t off = len - k_suf_len;
+-	for (size_t i = 0u; i < k_suf_len; i++) {
+-		if (rw_dd_ascii_tolower((unsigned char)host[off + i]) != (unsigned char)k_suffix[i]) {
+-			return false;
++	static const char *const k_content_doms[] = {
++		"icloud-content.com",
++		"icloud-content.com.cn",
++		"content.icloud.com",
++		"content.icloud.com.cn",
++	};
++	for (size_t i = 0u; i < sizeof(k_content_doms) / sizeof(k_content_doms[0]); i++) {
++		size_t dlen = strlen(k_content_doms[i]);
++		if (len >= dlen && rw_dd_has_suffix_ci(host, len, k_content_doms[i]) &&
++		    (len == dlen || host[len - dlen - 1u] == '.')) {
++			return true;
+ 		}
+ 	}
+-	if (off == 0u) {
+-		return true;
+-	}
+-	return host[off - 1u] == '.';
++	return rw_dd_has_suffix_ci(host, len, "-content.icloud.com") ||
++	       rw_dd_has_suffix_ci(host, len, "-content.icloud.com.cn");
+ }
+ 
+ /*
+@@ -3242,7 +3249,11 @@ rw_proc_wants_icloud_identity_align(const char *proc)
+ 	       strcmp(proc, "ind") == 0 ||
+ 	       strcmp(proc, "familycircled") == 0 ||
+ 	       strcmp(proc, "cloudd") == 0 ||
+-	       strcmp(proc, "com.apple.sbd") == 0;
++	       strcmp(proc, "com.apple.sbd") == 0 ||
++	       strcmp(proc, "bird") == 0 ||
++	       strcmp(proc, "cloudphotod") == 0 ||
++	       strcmp(proc, "icloudwebd") == 0 ||
++	       strcmp(proc, "icloudsubscriptionoptimizerd") == 0;
+ }
+ 
+ /*
+@@ -3305,117 +3316,109 @@ rw_url_is_icloud_host(const char *url)
+ 			return false;
+ 		}
+ 	}
+-	if (strcmp(host, "icloud.com") == 0) {
+-		return true;
++	static const char *const k_icloud_doms[] = {
++		"icloud.com",
++		"icloud.com.cn",
++		"icloud-content.com",
++		"icloud-content.com.cn",
++	};
++	for (size_t i = 0u; i < sizeof(k_icloud_doms) / sizeof(k_icloud_doms[0]); i++) {
++		size_t dlen = strlen(k_icloud_doms[i]);
++		if (strcmp(host, k_icloud_doms[i]) == 0) {
++			return true;
++		}
++		if (hlen > dlen + 1u && host[hlen - dlen - 1u] == '.' &&
++		    strcmp(host + (hlen - dlen), k_icloud_doms[i]) == 0) {
++			return true;
++		}
+ 	}
+-	static const char k_suf[] = ".icloud.com";
+-	const size_t suflen = sizeof(k_suf) - 1u;
+-	return hlen > suflen && strcmp(host + (hlen - suflen), k_suf) == 0;
++	return false;
+ }
+ 
+-static inline __attribute__((unused)) bool
+-rw_url_is_aa_login_delegates(const char *url)
++static inline __attribute__((unused)) const char *
++rw_aa_extract_setup_path(const char *url)
+ {
+ 	if (url == NULL || url[0] == '\0') {
+-		return false;
++		return NULL;
+ 	}
+-	size_t len = 0u;
+-	for (; url[len] != '\0'; len++) {
++	for (size_t len = 0u; url[len] != '\0'; len++) {
+ 		unsigned char c = (unsigned char)url[len];
+ 		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+-			return false;
++			return NULL;
+ 		}
+ 	}
+-	static const char k_pfx[] = "https://setup.icloud.com";
+-	const size_t plen = sizeof(k_pfx) - 1u;
+-	if (len < plen + 30u) {
+-		return false;
++	if (!rw_dd_has_prefix_ci(url, "https://")) {
++		return NULL;
+ 	}
+-	for (size_t i = 0u; i < plen; i++) {
+-		if (rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+-			return false;
++	const char *p = url + 8;
++	size_t hlen = 0u;
++	char host[128];
++	while (p[hlen] != '\0' && p[hlen] != '/' && p[hlen] != '?' && p[hlen] != ':') {
++		if (hlen + 1u >= sizeof(host)) {
++			return NULL;
+ 		}
++		host[hlen] = (char)rw_dd_ascii_tolower((unsigned char)p[hlen]);
++		hlen++;
+ 	}
+-	const char *p = url + plen;
+-	if (p[0] == ':' && p[1] == '4' && p[2] == '4' && p[3] == '3') {
+-		p += 4;
++	host[hlen] = '\0';
++	bool host_ok = (strcmp(host, "setup.icloud.com") == 0 ||
++	                strcmp(host, "setup.icloud.com.cn") == 0);
++	if (!host_ok && hlen > 17u) {
++		bool suf_ok = rw_dd_has_suffix_ci(host, hlen, "-setup.icloud.com") ||
++		              rw_dd_has_suffix_ci(host, hlen, "-setup.icloud.com.cn");
++		if (suf_ok && host[0] == 'p') {
++			size_t i = 1u;
++			while (i < hlen && host[i] >= '0' && host[i] <= '9') {
++				i++;
++			}
++			if (i > 1u && host[i] == '-') {
++				host_ok = true;
++			}
++		}
+ 	}
+-	static const char k_path[] = "/setup/iosbuddy/loginDelegates";
+-	const size_t path_len = sizeof(k_path) - 1u;
+-	if (strncmp(p, k_path, path_len) != 0) {
+-		return false;
++	if (!host_ok) {
++		return NULL;
+ 	}
+-	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
++	const char *rest = p + hlen;
++	if (rest[0] == ':') {
++		if (strncmp(rest, ":443", 4u) != 0) {
++			return NULL;
++		}
++		rest += 4;
++	}
++	return rest[0] == '/' ? rest : NULL;
+ }
+ 
+ static inline __attribute__((unused)) bool
+-rw_url_is_aa_signin_login(const char *url)
++rw_aa_match_setup_endpoint(const char *url, const char *path)
+ {
+-	if (url == NULL || url[0] == '\0') {
+-		return false;
+-	}
+-	size_t len = 0u;
+-	for (; url[len] != '\0'; len++) {
+-		unsigned char c = (unsigned char)url[len];
+-		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+-			return false;
+-		}
+-	}
+-	static const char k_pfx[] = "https://setup.icloud.com";
+-	const size_t plen = sizeof(k_pfx) - 1u;
+-	if (len < plen + 22u) {
++	const char *rest = rw_aa_extract_setup_path(url);
++	if (rest == NULL || path == NULL) {
+ 		return false;
+ 	}
+-	for (size_t i = 0u; i < plen; i++) {
+-		if (rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+-			return false;
+-		}
+-	}
+-	const char *p = url + plen;
+-	if (p[0] == ':' && p[1] == '4' && p[2] == '4' && p[3] == '3') {
+-		p += 4;
+-	}
+-	static const char k_path[] = "/setup/signin/v2/login";
+-	const size_t path_len = sizeof(k_path) - 1u;
+-	if (strncmp(p, k_path, path_len) != 0) {
++	size_t path_len = strlen(path);
++	if (strncmp(rest, path, path_len) != 0) {
+ 		return false;
+ 	}
+-	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
++	return rest[path_len] == '\0' || rest[path_len] == '?' || rest[path_len] == '/';
++}
++
++static inline __attribute__((unused)) bool
++rw_url_is_aa_login_delegates(const char *url)
++{
++	return rw_aa_match_setup_endpoint(url, "/setup/iosbuddy/loginDelegates");
++}
++
++static inline __attribute__((unused)) bool
++rw_url_is_aa_signin_login(const char *url)
++{
++	return rw_aa_match_setup_endpoint(url, "/setup/signin/v2/login");
+ }
+ 
+ static inline __attribute__((unused)) bool
+ rw_url_is_aa_login_or_create(const char *url)
+ {
+-	if (url == NULL || url[0] == '\0') {
+-		return false;
+-	}
+-	size_t len = 0u;
+-	for (; url[len] != '\0'; len++) {
+-		unsigned char c = (unsigned char)url[len];
+-		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+-			return false;
+-		}
+-	}
+-	static const char k_pfx[] = "https://setup.icloud.com";
+-	const size_t plen = sizeof(k_pfx) - 1u;
+-	if (len < plen + 29u) {
+-		return false;
+-	}
+-	for (size_t i = 0u; i < plen; i++) {
+-		if (rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+-			return false;
+-		}
+-	}
+-	const char *p = url + plen;
+-	if (p[0] == ':' && p[1] == '4' && p[2] == '4' && p[3] == '3') {
+-		p += 4;
+-	}
+-	static const char k_path[] = "/setup/login_or_create_account";
+-	const size_t path_len = sizeof(k_path) - 1u;
+-	if (strncmp(p, k_path, path_len) != 0) {
+-		return false;
+-	}
+-	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
++	return rw_aa_match_setup_endpoint(url, "/setup/login_or_create_account");
+ }
+ 
+ static inline __attribute__((unused)) bool
+@@ -3432,15 +3435,11 @@ rw_aa_login_safe_endpoint(const char *url)
+ 	if (url == NULL || url[0] == '\0') {
+ 		return "none";
+ 	}
+-	static const char k_pfx[] = "https://setup.icloud.com/";
+-	const size_t plen = sizeof(k_pfx) - 1u;
+-	for (size_t i = 0u; i < plen; i++) {
+-		if (url[i] == '\0' ||
+-		    rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+-			return "other";
+-		}
++	const char *rest = rw_aa_extract_setup_path(url);
++	if (rest == NULL) {
++		return "other";
+ 	}
+-	const char *path = url + plen;
++	const char *path = rest + 1;
+ 	if (strncmp(path, "setup/signin/v2/login", 21u) == 0 &&
+ 	    (path[21] == '\0' || path[21] == '?' || path[21] == '/')) {
+ 		return "signin_v2_login";
+@@ -3695,6 +3694,96 @@ rw_acd_should_allow_remove_override(const char *acct_type, const char *err_domai
+ 	       err_code == 17L;
+ }
+ 
++static inline __attribute__((unused)) bool
++rw_acd_contains_ci(const char *hay, const char *needle)
++{
++	if (hay == NULL || needle == NULL || needle[0] == '\0') {
++		return false;
++	}
++	size_t nlen = strlen(needle);
++	for (const char *ptr = hay; *ptr != '\0'; ptr++) {
++		size_t i = 0u;
++		while (i < nlen && ptr[i] != '\0' &&
++		       rw_dd_ascii_tolower((unsigned char)ptr[i]) == rw_dd_ascii_tolower((unsigned char)needle[i])) {
++			i++;
++		}
++		if (i == nlen) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline __attribute__((unused)) bool
++rw_acd_is_blocked_dataclass_key(const char *key)
++{
++	if (key == NULL || key[0] == '\0') {
++		return false;
++	}
++	static const char *const k_blocked[] = {
++		"Health",
++		"Journal",
++		"News",
++		"Bookmarks",
++		"Messages",
++		"Backup",
++		"Home",
++		"DeviceLocator",
++		"Fitness",
++		"MediaStream",
++		"SharedStreams",
++	};
++	for (size_t i = 0u; i < sizeof(k_blocked) / sizeof(k_blocked[0]); i++) {
++		if (rw_acd_contains_ci(key, k_blocked[i])) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline __attribute__((unused)) bool
++rw_acd_is_allowed_delete_notifier_id(const char *ident)
++{
++	if (ident == NULL || ident[0] == '\0') {
++		return false;
++	}
++	static const char *const k_allowed[] = {
++		"com.apple.AAAccountNotificationPlugin",
++		"com.apple.AADataclassEnableNotificationPlugin",
++		"com.apple.AAIDMSAccountNotificationPlugin",
++		"com.apple.AISAccountNotificationPlugin",
++		"com.apple.authkit.AKAccountNotificationPlugin",
++		"com.apple.AMSAccountNotificationPlugin",
++		"com.apple.AMSAccountSyncNotificationPlugin",
++		"com.apple.ASDAccountNotficationPlugin",
++		"com.apple.asd.ASDAccountNotificationPlugin",
++		"com.apple.AppleIDSSONotificationPlugin",
++		"com.apple.StoreKitAccountNotificationPlugin",
++		"com.apple.INDAccountNotificationPlugin",
++		"com.apple.family.AccountNotificationPlugin",
++		"com.apple.CloudDocs.CloudDocsAccountNotificationPlugin",
++		"com.apple.cloudkit.CloudKitNotificationPlugin",
++		"com.apple.PhotosAccountNotificationPlugin",
++		"com.apple.PCSAccountNotificationPlugin",
++		"com.apple.CDPAccountNotificationPlugin",
++		"com.apple.security.KeychainSyncAccountNotification",
++		"com.apple.SecureBackupAuth",
++		"com.apple.NotesAccountNotificationPlugin",
++		"com.apple.RemindersAccountNotificationPlugin",
++		"com.apple.MessageAccountNotificationPlugin",
++		"com.apple.dataaccess.DAAccountNotifier",
++		"com.apple.exchangesync.ESAccountNotifier",
++		"com.apple.corerecents.CoreRecentsAccountNotificationPlugin",
++		"com.apple.Contacts.AccountDonationWatcher",
++	};
++	for (size_t i = 0u; i < sizeof(k_allowed) / sizeof(k_allowed[0]); i++) {
++		if (strcmp(ident, k_allowed[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static inline __attribute__((unused)) bool
+ rw_fp_should_auto_enroll(
+     bool is_appstored,
+@@ -5909,24 +5998,48 @@ hook_ams_url_encode_req(id self, SEL _cmd, id req, id params)
+ 	return res;
+ }
+ 
+-static void (*orig_add_cookies4)(id, SEL, id, id, id, BOOL);
+-static void
+-hook_add_cookies4(id self, SEL _cmd, id account, id client, id bag, BOOL cleanup)
++static bool
++rw_should_skip_ams_cookies(id account)
+ {
+ 	/* Only skip anonymous/local catalog account to avoid accountsd deadlock; pass real signed-in Apple IDs through! */
+ 	if (account == nil) {
+-		return;
++		return true;
+ 	}
+ 	SEL localSel = sel_registerName("ams_isLocalAccount");
+ 	if ([account respondsToSelector:localSel] &&
+ 	    ((BOOL (*)(id, SEL))objc_msgSend)(account, localSel)) {
+-		return;
++		return true;
+ 	}
+-	if (orig_add_cookies4 != NULL) {
++	return false;
++}
++
++static void (*orig_add_cookies3)(id, SEL, id, id, id);
++static void
++hook_add_cookies3(id self, SEL _cmd, id account, id client, id bag)
++{
++	if (!rw_should_skip_ams_cookies(account) && orig_add_cookies3 != NULL) {
++		orig_add_cookies3(self, _cmd, account, client, bag);
++	}
++}
++
++static void (*orig_add_cookies4)(id, SEL, id, id, id, BOOL);
++static void
++hook_add_cookies4(id self, SEL _cmd, id account, id client, id bag, BOOL cleanup)
++{
++	if (!rw_should_skip_ams_cookies(account) && orig_add_cookies4 != NULL) {
+ 		orig_add_cookies4(self, _cmd, account, client, bag, cleanup);
+ 	}
+ }
+ 
++static void (*orig_add_cookies5)(id, SEL, id, id, id, BOOL, BOOL);
++static void
++hook_add_cookies5(id self, SEL _cmd, id account, id client, id bag, BOOL cleanup, BOOL exclude)
++{
++	if (!rw_should_skip_ams_cookies(account) && orig_add_cookies5 != NULL) {
++		orig_add_cookies5(self, _cmd, account, client, bag, cleanup, exclude);
++	}
++}
++
+ static BOOL
+ hook_no_remote_signing(id self, SEL _cmd)
+ {
+@@ -6472,7 +6585,9 @@ install_store_hooks(void)
+ 		cnt += rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false, (IMP)hook_fp_devtype, (IMP *)&orig_fp_devtype) ? 1 : 0;
+ 		cnt += rw_hook_method("ACAccountStore", "_ams_localiTunesAccountForAccountMediaType:updateStorefront:", false, (IMP)hook_acct_for_media, (IMP *)&orig_acct_for_media) ? 1 : 0;
+ 		cnt += rw_hook_method("ACAccountStore", "_updateStorefrontInLocalAccount:", false, (IMP)hook_update_sf, (IMP *)&orig_update_sf) ? 1 : 0;
++		cnt += rw_hook_method("NSMutableURLRequest", "ams_addCookiesForAccount:clientInfo:bag:", false, (IMP)hook_add_cookies3, (IMP *)&orig_add_cookies3) ? 1 : 0;
+ 		cnt += rw_hook_method("NSMutableURLRequest", "ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:", false, (IMP)hook_add_cookies4, (IMP *)&orig_add_cookies4) ? 1 : 0;
++		cnt += rw_hook_method("NSMutableURLRequest", "ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:excludeAccountIdentifierCookies:", false, (IMP)hook_add_cookies5, (IMP *)&orig_add_cookies5) ? 1 : 0;
+ 		cnt += rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
+ 		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
+ 		if (g_is_appstored) {
+@@ -9011,7 +9126,8 @@ static void
+ rw_gsa_diag_append(const char *hook_name, const char *url_cstr, const char *op_cstr,
+     int has_cpd, int aligned)
+ {
+-	if (!(g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_sbd)) {
++	if (!(g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_sbd ||
++	      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "bird") == 0 || strcmp(g_proc, "icloudwebd") == 0)) {
+ 		return;
+ 	}
+ 	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
+@@ -10158,6 +10274,451 @@ hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autorele
+ 	return ok;
+ }
+ 
++static bool
++rw_signout_is_apple_account(id account)
++{
++	if (account == nil || ![account respondsToSelector:sel_registerName("accountType")]) {
++		return false;
++	}
++	id at = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("accountType"));
++	if (at == nil || ![at respondsToSelector:sel_registerName("identifier")]) {
++		return false;
++	}
++	id ident = ((id (*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
++	return [ident isKindOfClass:[NSString class]] &&
++	       [(NSString *)ident isEqualToString:@"com.apple.account.AppleAccount"];
++}
++
++static NSDictionary *
++rw_signout_filter_actions(id actionsObj, size_t *droppedOut)
++{
++	if (droppedOut != NULL) {
++		*droppedOut = 0u;
++	}
++	if (![actionsObj isKindOfClass:[NSDictionary class]]) {
++		return nil;
++	}
++	NSDictionary *actions = (NSDictionary *)actionsObj;
++	if (actions.count == 0u) {
++		return actions;
++	}
++	NSMutableDictionary *filtered = [NSMutableDictionary dictionaryWithCapacity:actions.count];
++	size_t dropped = 0u;
++	for (id k in actions) {
++		if ([k isKindOfClass:[NSString class]] &&
++		    rw_acd_is_blocked_dataclass_key([(NSString *)k UTF8String])) {
++			dropped++;
++			continue;
++		}
++		filtered[k] = actions[k];
++	}
++	if (droppedOut != NULL) {
++		*droppedOut = dropped;
++	}
++	return filtered;
++}
++
++static void
++rw_signout_log(const char *fmt, ...)
++{
++	char line[320];
++	va_list ap;
++	int n;
++
++	va_start(ap, fmt);
++	n = vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	if (n <= 0) {
++		return;
++	}
++	if ((size_t)n >= sizeof(line)) {
++		n = (int)(sizeof(line) - 1u);
++	}
++	if (line[n - 1] != '\n') {
++		if ((size_t)n >= sizeof(line) - 1u) {
++			line[n - 1] = '\n';
++		} else {
++			line[n++] = '\n';
++			line[n] = '\0';
++		}
++	}
++	rw_gsa_diag_write_line(line, (size_t)n);
++	rw_log("redwood_store%s", line);
++}
++
++static void (*orig_aaui_continue_signout)(id, SEL, id);
++static void
++hook_aaui_continue_signout(id self, SEL _cmd, id actions)
++{
++	size_t dropped = 0u;
++	id eff = actions;
++	if ([actions isKindOfClass:[NSDictionary class]]) {
++		eff = rw_signout_filter_actions(actions, &dropped);
++	}
++	rw_signout_log("[%s] SignOut continueSignOut actions=%lu dropped=%zu remain=%lu",
++	    g_proc,
++	    [actions isKindOfClass:[NSDictionary class]] ? (unsigned long)[(NSDictionary *)actions count] : 0UL,
++	    dropped,
++	    [eff isKindOfClass:[NSDictionary class]] ? (unsigned long)[(NSDictionary *)eff count] : 0UL);
++	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_aaui_continue_signout, __ATOMIC_ACQUIRE);
++	if (orig_fn != NULL) {
++		orig_fn(self, _cmd, eff);
++	}
++}
++
++static BOOL (*orig_acd_dom_perform)(id, SEL, id, id, id, NSError *__autoreleasing *);
++static BOOL
++hook_acd_dom_perform(id self, SEL _cmd, id actions, id account, id children, NSError *__autoreleasing *error)
++{
++	BOOL (*orig_fn)(id, SEL, id, id, id, NSError *__autoreleasing *) =
++	    __atomic_load_n(&orig_acd_dom_perform, __ATOMIC_ACQUIRE);
++	if (!rw_signout_is_apple_account(account)) {
++		return (orig_fn != NULL) ? orig_fn(self, _cmd, actions, account, children, error) : YES;
++	}
++	size_t dropped = 0u;
++	NSDictionary *filtered = rw_signout_filter_actions(actions, &dropped);
++	unsigned long remCount = (filtered != nil) ? (unsigned long)filtered.count : 0UL;
++	rw_signout_log("[%s] SignOut DOM perform total=%lu dropped=%zu remain=%lu",
++	    g_proc,
++	    [actions isKindOfClass:[NSDictionary class]] ? (unsigned long)[(NSDictionary *)actions count] : 0UL,
++	    dropped, remCount);
++	if (remCount == 0UL || orig_fn == NULL) {
++		if (error != NULL) {
++			*error = nil;
++		}
++		return YES;
++	}
++	int64_t t0 = rw_monotonic_ms();
++	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++	__block BOOL bOk = NO;
++	__block NSError *bErr = nil;
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		NSError *localErr = nil;
++		bOk = orig_fn(self, _cmd, filtered, account, children, &localErr);
++		bErr = localErr;
++		dispatch_semaphore_signal(sem);
++	});
++	long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
++	int64_t dt = rw_monotonic_ms() - t0;
++	if (waited != 0) {
++		rw_signout_log("[%s] SignOut DOM perform TIMEOUT (%lldms) -> override YES", g_proc, (long long)dt);
++		if (error != NULL) {
++			*error = nil;
++		}
++		return YES;
++	}
++	if (!bOk) {
++		const char *edom = (bErr != nil && bErr.domain != nil && bErr.domain.UTF8String != NULL)
++		    ? bErr.domain.UTF8String : "none";
++		rw_signout_log("[%s] SignOut DOM perform done err=%s:%ld (%lldms) -> override YES",
++		    g_proc, edom, bErr != nil ? (long)bErr.code : 0L, (long long)dt);
++		if (error != NULL) {
++			*error = nil;
++		}
++		return YES;
++	}
++	rw_signout_log("[%s] SignOut DOM perform ok (%lldms)", g_proc, (long long)dt);
++	if (error != NULL) {
++		*error = nil;
++	}
++	return YES;
++}
++
++static id (*orig_acd_unsafe_plugins)(id, SEL, id, id, id);
++static id
++hook_acd_unsafe_plugins(id self, SEL _cmd, id newAcct, id oldAcct, id changeType)
++{
++	id (*orig_fn)(id, SEL, id, id, id) = __atomic_load_n(&orig_acd_unsafe_plugins, __ATOMIC_ACQUIRE);
++	id res = (orig_fn != NULL) ? orig_fn(self, _cmd, newAcct, oldAcct, changeType) : nil;
++	if (res == nil || newAcct != nil || !rw_signout_is_apple_account(oldAcct)) {
++		return res;
++	}
++	if (![changeType respondsToSelector:@selector(intValue)] || [changeType intValue] != 3) {
++		return res;
++	}
++	BOOL isSet = [res isKindOfClass:[NSSet class]];
++	BOOL isArr = !isSet && [res isKindOfClass:[NSArray class]];
++	if (!isSet && !isArr) {
++		return res;
++	}
++	NSMutableArray *kept = [NSMutableArray array];
++	size_t filteredCnt = 0u;
++	for (id entry in (id<NSFastEnumeration>)res) {
++		NSString *ident = nil;
++		if ([entry respondsToSelector:sel_registerName("identifier")]) {
++			id v = ((id (*)(id, SEL))objc_msgSend)(entry, sel_registerName("identifier"));
++			if ([v isKindOfClass:[NSString class]]) ident = (NSString *)v;
++		}
++		if (ident == nil && [entry respondsToSelector:sel_registerName("bundle")]) {
++			id b = ((id (*)(id, SEL))objc_msgSend)(entry, sel_registerName("bundle"));
++			if ([b respondsToSelector:sel_registerName("bundleIdentifier")]) {
++				id bid = ((id (*)(id, SEL))objc_msgSend)(b, sel_registerName("bundleIdentifier"));
++				if ([bid isKindOfClass:[NSString class]]) ident = (NSString *)bid;
++			}
++		}
++		if (ident == nil || !rw_acd_is_allowed_delete_notifier_id(ident.UTF8String)) {
++			filteredCnt++;
++			continue;
++		}
++		[kept addObject:entry];
++	}
++	rw_signout_log("[%s] SignOut notifier whitelist kept=%lu skipped=%zu",
++	    g_proc, (unsigned long)kept.count, filteredCnt);
++	return isSet ? [NSSet setWithArray:kept] : [kept copy];
++}
++
++static BOOL (*orig_acd_will_change)(id, SEL, int, id, id, id);
++static BOOL
++hook_acd_will_change(id self, SEL _cmd, int changeType, id store, id newAcct, id oldAcct)
++{
++	BOOL (*orig_fn)(id, SEL, int, id, id, id) = __atomic_load_n(&orig_acd_will_change, __ATOMIC_ACQUIRE);
++	bool is_apple = rw_signout_is_apple_account(oldAcct) || rw_signout_is_apple_account(newAcct);
++	if (!is_apple || (changeType != 1 && changeType != 2 && changeType != 3)) {
++		return (orig_fn != NULL) ? orig_fn(self, _cmd, changeType, store, newAcct, oldAcct) : YES;
++	}
++	if (orig_fn == NULL) {
++		return YES;
++	}
++	const char *phase = (changeType == 3) ? "SignOut" : "SignIn";
++	int64_t t0 = rw_monotonic_ms();
++	rw_signout_log("[%s] %s postWillChange (type=%d) start", g_proc, phase, changeType);
++	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++	__block BOOL bOk = YES;
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		bOk = orig_fn(self, _cmd, changeType, store, newAcct, oldAcct);
++		dispatch_semaphore_signal(sem);
++	});
++	long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
++	int64_t dt = rw_monotonic_ms() - t0;
++	if (waited != 0) {
++		rw_signout_log("[%s] %s postWillChange (type=%d) TIMEOUT (%lldms) -> YES", g_proc, phase, changeType, (long long)dt);
++		return YES;
++	}
++	rw_signout_log("[%s] %s postWillChange (type=%d) done ok=%d (%lldms)", g_proc, phase, changeType, bOk ? 1 : 0, (long long)dt);
++	return (changeType == 3) ? YES : bOk;
++}
++
++static void (*orig_acd_did_change)(id, SEL, int, id, id, id);
++static void
++hook_acd_did_change(id self, SEL _cmd, int changeType, id store, id newAcct, id oldAcct)
++{
++	void (*orig_fn)(id, SEL, int, id, id, id) = __atomic_load_n(&orig_acd_did_change, __ATOMIC_ACQUIRE);
++	bool is_apple = rw_signout_is_apple_account(oldAcct) || rw_signout_is_apple_account(newAcct);
++	if (!is_apple || (changeType != 1 && changeType != 2 && changeType != 3)) {
++		if (orig_fn != NULL) {
++			orig_fn(self, _cmd, changeType, store, newAcct, oldAcct);
++		}
++		return;
++	}
++	if (orig_fn == NULL) {
++		return;
++	}
++	const char *phase = (changeType == 3) ? "SignOut" : "SignIn";
++	int64_t t0 = rw_monotonic_ms();
++	rw_signout_log("[%s] %s postDidChange (type=%d) start", g_proc, phase, changeType);
++	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		orig_fn(self, _cmd, changeType, store, newAcct, oldAcct);
++		dispatch_semaphore_signal(sem);
++	});
++	long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
++	int64_t dt = rw_monotonic_ms() - t0;
++	rw_signout_log("[%s] %s postDidChange (type=%d) %s (%lldms)",
++	    g_proc, phase, changeType, waited != 0 ? "TIMEOUT" : "done", (long long)dt);
++}
++
++static void
++rw_run_acd_dc_notif_with_timeout(void (*fn)(id, SEL, id, id), id self, SEL _cmd, id account, id dataclasses, const char *tag)
++{
++	int64_t t0 = rw_monotonic_ms();
++	unsigned long dcCount = [dataclasses respondsToSelector:@selector(count)] ? (unsigned long)[dataclasses count] : 0UL;
++	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		fn(self, _cmd, account, dataclasses);
++		dispatch_semaphore_signal(sem);
++	});
++	long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
++	int64_t dt = rw_monotonic_ms() - t0;
++	rw_signout_log("[%s] Acct %s (%lu) %s (%lldms)",
++	    g_proc, tag, dcCount, waited != 0 ? "TIMEOUT" : "done", (long long)dt);
++}
++
++static void (*orig_acd_will_dc)(id, SEL, id, id);
++static void
++hook_acd_will_dc(id self, SEL _cmd, id account, id dataclasses)
++{
++	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_acd_will_dc, __ATOMIC_ACQUIRE);
++	if (orig_fn == NULL) {
++		return;
++	}
++	if (!rw_signout_is_apple_account(account)) {
++		orig_fn(self, _cmd, account, dataclasses);
++		return;
++	}
++	rw_run_acd_dc_notif_with_timeout(orig_fn, self, _cmd, account, dataclasses, "postWillPerformDC");
++}
++
++static void (*orig_acd_did_dc)(id, SEL, id, id);
++static void
++hook_acd_did_dc(id self, SEL _cmd, id account, id dataclasses)
++{
++	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_acd_did_dc, __ATOMIC_ACQUIRE);
++	if (orig_fn == NULL) {
++		return;
++	}
++	if (!rw_signout_is_apple_account(account)) {
++		orig_fn(self, _cmd, account, dataclasses);
++		return;
++	}
++	rw_run_acd_dc_notif_with_timeout(orig_fn, self, _cmd, account, dataclasses, "postDidPerformDC");
++}
++
++typedef void (^rw_bool_err_cb_t)(BOOL, NSError *);
++
++static rw_bool_err_cb_t
++rw_wrap_bool_err_watchdog(const char *tag, const char *detail, int64_t timeoutSec, rw_bool_err_cb_t origComp)
++{
++	if (origComp == nil) {
++		return nil;
++	}
++	int64_t t0 = rw_monotonic_ms();
++	NSString *tagStr = [NSString stringWithUTF8String:(tag != NULL ? tag : "Acct")];
++	NSString *detStr = [NSString stringWithUTF8String:(detail != NULL ? detail : "")];
++	rw_bool_err_cb_t origCopy = [origComp copy];
++	__block int32_t fired = 0;
++
++	if (timeoutSec > 0) {
++		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, timeoutSec * NSEC_PER_SEC),
++		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++			if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
++				int64_t dt = rw_monotonic_ms() - t0;
++				rw_signout_log("[%s] %s%s TIMEOUT (%lldms) -> override YES",
++				    g_proc, tagStr.UTF8String, detStr.UTF8String, (long long)dt);
++				origCopy(YES, nil);
++			}
++		});
++	}
++	return [^(BOOL ok, NSError *err) {
++		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
++			int64_t dt = rw_monotonic_ms() - t0;
++			const char *edom = (err != nil && err.domain != nil && err.domain.UTF8String != NULL)
++			    ? err.domain.UTF8String : "none";
++			rw_signout_log("[%s] %s%s done ok=%d err=%s:%ld (%lldms)",
++			    g_proc, tagStr.UTF8String, detStr.UTF8String, ok ? 1 : 0,
++			    edom, err != nil ? (long)err.code : 0L, (long long)dt);
++			origCopy(ok, err);
++		}
++	} copy];
++}
++
++typedef void (*rw_signout_del_fn_t)(id, SEL, id, id, rw_bool_err_cb_t);
++
++static void
++rw_invoke_signout_del_watched(rw_signout_del_fn_t *origSlot, const char *tag, int64_t timeoutSec,
++    id self, SEL _cmd, id flow, id acct, rw_bool_err_cb_t completion)
++{
++	rw_signout_log("[%s] %s start", g_proc, tag);
++	rw_signout_del_fn_t orig_fn = __atomic_load_n(origSlot, __ATOMIC_ACQUIRE);
++	rw_bool_err_cb_t wrapped = rw_wrap_bool_err_watchdog(tag, "", timeoutSec, completion);
++	if (orig_fn != NULL) {
++		orig_fn(self, _cmd, flow, acct, wrapped);
++	} else if (wrapped != nil) {
++		wrapped(YES, nil);
++	}
++}
++
++static rw_signout_del_fn_t orig_aaui_so_dis_fm;
++static void hook_aaui_so_dis_fm(id s, SEL c, id f, id a, rw_bool_err_cb_t cb)
++{ rw_invoke_signout_del_watched(&orig_aaui_so_dis_fm, "SignOut disableFindMy", 5LL, s, c, f, a, cb); }
++
++static rw_signout_del_fn_t orig_aaui_so_walrus;
++static void hook_aaui_so_walrus(id s, SEL c, id f, id a, rw_bool_err_cb_t cb)
++{ rw_invoke_signout_del_watched(&orig_aaui_so_walrus, "SignOut walrus", 10LL, s, c, f, a, cb); }
++
++static rw_signout_del_fn_t orig_aaui_so_acct;
++static void hook_aaui_so_acct(id s, SEL c, id f, id a, rw_bool_err_cb_t cb)
++{ rw_invoke_signout_del_watched(&orig_aaui_so_acct, "SignOut delAcct", 15LL, s, c, f, a, cb); }
++
++static rw_signout_del_fn_t orig_aaui_conv_dis_fm;
++static void hook_aaui_conv_dis_fm(id s, SEL c, id f, id a, rw_bool_err_cb_t cb)
++{ rw_invoke_signout_del_watched(&orig_aaui_conv_dis_fm, "SignOut conv.disableFindMy", 5LL, s, c, f, a, cb); }
++
++static rw_signout_del_fn_t orig_aaui_conv_walrus;
++static void hook_aaui_conv_walrus(id s, SEL c, id f, id a, rw_bool_err_cb_t cb)
++{ rw_invoke_signout_del_watched(&orig_aaui_conv_walrus, "SignOut conv.walrus", 10LL, s, c, f, a, cb); }
++
++static rw_signout_del_fn_t orig_aaui_conv_acct;
++static void hook_aaui_conv_acct(id s, SEL c, id f, id a, rw_bool_err_cb_t cb)
++{ rw_invoke_signout_del_watched(&orig_aaui_conv_acct, "SignOut conv.delAcct", 15LL, s, c, f, a, cb); }
++
++static void (*orig_aa_signin_fm)(id, SEL, id, void (^)(BOOL));
++static void
++hook_aa_signin_fm(id self, SEL _cmd, id account, void (^completion)(BOOL))
++{
++	rw_signout_log("[%s] SignIn _enableFindMyIfPossible -> NO (no findmydeviced)", g_proc);
++	if (completion != nil) {
++		void (^cb)(BOOL) = [completion copy];
++		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++			cb(NO);
++		});
++	}
++}
++
++static void (*orig_aa_signin_cdp)(id, SEL, id, id, rw_bool_err_cb_t);
++static void
++hook_aa_signin_cdp(id self, SEL _cmd, id account, id authResults, rw_bool_err_cb_t completion)
++{
++	rw_signout_log("[%s] SignIn validateAndEnrollCDP start", g_proc);
++	void (*orig_fn)(id, SEL, id, id, rw_bool_err_cb_t) = __atomic_load_n(&orig_aa_signin_cdp, __ATOMIC_ACQUIRE);
++	rw_bool_err_cb_t wrapped = rw_wrap_bool_err_watchdog("SignIn CDP", "", 10LL, completion);
++	if (orig_fn != NULL) {
++		orig_fn(self, _cmd, account, authResults, wrapped);
++	} else if (wrapped != nil) {
++		wrapped(YES, nil);
++	}
++}
++
++static void (*orig_aida_signin_svc)(id, SEL, id, id, rw_bool_err_cb_t);
++static void
++hook_aida_signin_svc(id self, SEL _cmd, id serviceType, id context, rw_bool_err_cb_t completion)
++{
++	const char *svc = ([serviceType isKindOfClass:[NSString class]] && ((NSString *)serviceType).UTF8String != NULL)
++	    ? ((NSString *)serviceType).UTF8String : "(unknown)";
++	char det[128];
++	snprintf(det, sizeof(det), "(%s)", svc);
++	rw_signout_log("[%s] SignIn service%s start", g_proc, det);
++	void (*orig_fn)(id, SEL, id, id, rw_bool_err_cb_t) = __atomic_load_n(&orig_aida_signin_svc, __ATOMIC_ACQUIRE);
++	rw_bool_err_cb_t wrapped = rw_wrap_bool_err_watchdog("SignIn service", det, 12LL, completion);
++	if (orig_fn != NULL) {
++		orig_fn(self, _cmd, serviceType, context, wrapped);
++	} else if (wrapped != nil) {
++		wrapped(YES, nil);
++	}
++}
++
++typedef void (*rw_did_save_fn_t)(id, SEL, id, id, id);
++static rw_did_save_fn_t orig_aaui_did_save;
++static rw_did_save_fn_t orig_aaui_del_did_save;
++
++static void
++rw_log_did_save(rw_did_save_fn_t *origSlot, const char *who, id self, SEL _cmd, id mgr, id account, id errObj)
++{
++	NSError *err = [errObj isKindOfClass:[NSError class]] ? (NSError *)errObj : nil;
++	const char *edom = (err != nil && err.domain != nil && err.domain.UTF8String != NULL) ? err.domain.UTF8String : "none";
++	rw_signout_log("[%s] SignIn %s.didSaveAccount ok=%d err=%s:%ld",
++	    g_proc, who, account != nil ? 1 : 0, edom, err != nil ? (long)err.code : 0L);
++	rw_did_save_fn_t orig_fn = __atomic_load_n(origSlot, __ATOMIC_ACQUIRE);
++	if (orig_fn != NULL) {
++		orig_fn(self, _cmd, mgr, account, errObj);
++	}
++}
++
++static void hook_aaui_did_save(id s, SEL c, id m, id a, id e)
++{ rw_log_did_save(&orig_aaui_did_save, "flow", s, c, m, a, e); }
++
++static void hook_aaui_del_did_save(id s, SEL c, id m, id a, id e)
++{ rw_log_did_save(&orig_aaui_del_did_save, "del", s, c, m, a, e); }
++
+ /*
+  * Phase B: Prevent Settings "Signing in..." 180s hang on IDSSignInController
+  * when iMessage/FaceTime APNs registration is unavailable during zero-VM login.
+@@ -11013,8 +11574,19 @@ install_anisette_hooks(void)
+ 	static bool done_aa_ff = false;
+ 	static bool done_aaui_ff = false;
+ 	static bool done_aaui_so_ui = false;
++	static bool done_aaui_so_cont = false;
+ 	static bool done_ids_signin = false;
+ 	static bool done_acd_can_rm = false;
++	static bool done_acd_dom = false;
++	static bool done_acd_notif_flt = false;
++	static bool done_acd_notif_io = false;
++	static bool done_aa_signin_fm = false;
++	static bool done_aa_signin_cdp = false;
++	static bool done_aida_signin = false;
++	static bool done_aaui_signin_save = false;
++	static bool done_aaui_signin_del_save = false;
++	static bool done_aaui_so_del_ext = false;
++	static bool done_aaui_conv_del_ext = false;
+ 
+ 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
+ 		done_akd_aps = true;
+@@ -11176,6 +11748,70 @@ install_anisette_hooks(void)
+ 				rw_record_boot_hooks(RW_GRP_AA, 1);
+ 			}
+ 		}
++		if (!done_aaui_so_cont && objc_getClass("AAUISignOutController") != Nil) {
++			done_aaui_so_cont = true;
++			if (rw_hook_method("AAUISignOutController", "_mainQueue_continueSignOutWithDataclassActions:",
++			        false, (IMP)hook_aaui_continue_signout, (IMP *)&orig_aaui_continue_signout)) {
++				rw_record_boot_hooks(RW_GRP_AA, 1);
++			}
++		}
++		if (!done_aaui_so_del_ext && objc_getClass("AAUISignOutFlowControllerDelegate") != Nil) {
++			done_aaui_so_del_ext = true;
++			int sc = 0;
++			sc += rw_hook_method("AAUISignOutFlowControllerDelegate", "signOutFlowController:disableFindMyDeviceForAccount:completion:",
++			    false, (IMP)hook_aaui_so_dis_fm, (IMP *)&orig_aaui_so_dis_fm) ? 1 : 0;
++			sc += rw_hook_method("AAUISignOutFlowControllerDelegate", "signOutFlowController:performWalrusValidationForAccount:completion:",
++			    false, (IMP)hook_aaui_so_walrus, (IMP *)&orig_aaui_so_walrus) ? 1 : 0;
++			sc += rw_hook_method("AAUISignOutFlowControllerDelegate", "signOutFlowController:signOutAccount:completion:",
++			    false, (IMP)hook_aaui_so_acct, (IMP *)&orig_aaui_so_acct) ? 1 : 0;
++			rw_record_boot_hooks(RW_GRP_AA, sc);
++		}
++		if (!done_aaui_conv_del_ext && objc_getClass("AAUIAccountConversionSignOutFlowControllerDelegate") != Nil) {
++			done_aaui_conv_del_ext = true;
++			int cc = 0;
++			cc += rw_hook_method("AAUIAccountConversionSignOutFlowControllerDelegate", "signOutFlowController:disableFindMyDeviceForAccount:completion:",
++			    false, (IMP)hook_aaui_conv_dis_fm, (IMP *)&orig_aaui_conv_dis_fm) ? 1 : 0;
++			cc += rw_hook_method("AAUIAccountConversionSignOutFlowControllerDelegate", "signOutFlowController:performWalrusValidationForAccount:completion:",
++			    false, (IMP)hook_aaui_conv_walrus, (IMP *)&orig_aaui_conv_walrus) ? 1 : 0;
++			cc += rw_hook_method("AAUIAccountConversionSignOutFlowControllerDelegate", "signOutFlowController:signOutAccount:completion:",
++			    false, (IMP)hook_aaui_conv_acct, (IMP *)&orig_aaui_conv_acct) ? 1 : 0;
++			rw_record_boot_hooks(RW_GRP_AA, cc);
++		}
++		if (!done_aa_signin_fm && objc_getClass("AASignInFlowController") != Nil) {
++			done_aa_signin_fm = true;
++			if (rw_hook_method("AASignInFlowController", "_enableFindMyIfPossibleWithAccount:completion:",
++			        false, (IMP)hook_aa_signin_fm, (IMP *)&orig_aa_signin_fm)) {
++				rw_record_boot_hooks(RW_GRP_AA, 1);
++			}
++		}
++		if (!done_aa_signin_cdp && objc_getClass("AASignInFlowController") != Nil) {
++			done_aa_signin_cdp = true;
++			if (rw_hook_method("AASignInFlowController", "_onqueue_validateAndEnrollCDPStateForAccount:withAuthResults:completion:",
++			        false, (IMP)hook_aa_signin_cdp, (IMP *)&orig_aa_signin_cdp)) {
++				rw_record_boot_hooks(RW_GRP_AA, 1);
++			}
++		}
++		if (!done_aaui_signin_save && objc_getClass("AAUISignInFlowController") != Nil) {
++			done_aaui_signin_save = true;
++			if (rw_hook_method("AAUISignInFlowController", "signInOperationManager:didSaveAccount:error:",
++			        false, (IMP)hook_aaui_did_save, (IMP *)&orig_aaui_did_save)) {
++				rw_record_boot_hooks(RW_GRP_AA, 1);
++			}
++		}
++		if (!done_aaui_signin_del_save && objc_getClass("AAUISignInFlowControllerDelegate") != Nil) {
++			done_aaui_signin_del_save = true;
++			if (rw_hook_method("AAUISignInFlowControllerDelegate", "signInOperationManager:didSaveAccount:error:",
++			        false, (IMP)hook_aaui_del_did_save, (IMP *)&orig_aaui_del_did_save)) {
++				rw_record_boot_hooks(RW_GRP_AA, 1);
++			}
++		}
++		if (!done_aida_signin && objc_getClass("AIDAServiceOwnersManager") != Nil) {
++			done_aida_signin = true;
++			if (rw_hook_method("AIDAServiceOwnersManager", "signInService:withContext:completion:",
++			        false, (IMP)hook_aida_signin_svc, (IMP *)&orig_aida_signin_svc)) {
++				rw_record_boot_hooks(RW_GRP_AA, 1);
++			}
++		}
+ 		if (g_is_preferences && !done_ids_signin && objc_getClass("IDSSignInController") != Nil) {
+ 			done_ids_signin = true;
+ 			int icnt = 0;
+@@ -11197,6 +11833,33 @@ install_anisette_hooks(void)
+ 			rw_record_boot_hooks(RW_GRP_AA, 1);
+ 		}
+ 	}
++	if (g_is_accountsd && !done_acd_notif_flt && objc_getClass("ACDAccountNotifier") != Nil) {
++		done_acd_notif_flt = true;
++		if (rw_hook_method("ACDAccountNotifier", "_unsafe_pluginsRegisteredForNewAccount:oldAccount:changeType:",
++		        false, (IMP)hook_acd_unsafe_plugins, (IMP *)&orig_acd_unsafe_plugins)) {
++			rw_record_boot_hooks(RW_GRP_AA, 1);
++		}
++	}
++	if (g_is_accountsd && !done_acd_notif_io && objc_getClass("ACDAccountNotifier") != Nil) {
++		done_acd_notif_io = true;
++		int ncnt = 0;
++		ncnt += rw_hook_method("ACDAccountNotifier", "postWillChangeNotificationForType:inStore:newAccount:oldAccount:",
++		    false, (IMP)hook_acd_will_change, (IMP *)&orig_acd_will_change) ? 1 : 0;
++		ncnt += rw_hook_method("ACDAccountNotifier", "postDidChangeNotificationForType:inStore:newAccount:oldAccount:",
++		    false, (IMP)hook_acd_did_change, (IMP *)&orig_acd_did_change) ? 1 : 0;
++		ncnt += rw_hook_method("ACDAccountNotifier", "postWillPerformDataclassActionsOnAccount:forDataclasses:",
++		    false, (IMP)hook_acd_will_dc, (IMP *)&orig_acd_will_dc) ? 1 : 0;
++		ncnt += rw_hook_method("ACDAccountNotifier", "postDidPerformDataclassActionsOnAccount:forDataclasses:",
++		    false, (IMP)hook_acd_did_dc, (IMP *)&orig_acd_did_dc) ? 1 : 0;
++		rw_record_boot_hooks(RW_GRP_AA, ncnt);
++	}
++	if (g_is_accountsd && !done_acd_dom && objc_getClass("ACDDataclassOwnersManager") != Nil) {
++		done_acd_dom = true;
++		if (rw_hook_method("ACDDataclassOwnersManager", "performDataclassActions:forAccount:withChildren:withError:",
++		        false, (IMP)hook_acd_dom_perform, (IMP *)&orig_acd_dom_perform)) {
++			rw_record_boot_hooks(RW_GRP_AA, 1);
++		}
++	}
+ 	if (rw_proc_wants_icloud_identity_align(g_proc) && !g_is_cloudd) {
+ 		if (!done_aa_base_req && objc_getClass("AARequest") != Nil) {
+ 			done_aa_base_req = true;
+@@ -11406,7 +12069,7 @@ install_anisette_hooks(void)
+ 			}
+ 		}
+ 	}
+-	if (!done_ams_ani && !g_is_preferences && !g_is_sbd && objc_getClass("AMSAnisette") != Nil) {
++	if (!done_ams_ani && !g_is_preferences && !g_is_sbd && !g_is_icloud_kc_only && objc_getClass("AMSAnisette") != Nil) {
+ 		int cnt = 0;
+ 		/* Do NOT short-circuit +headersForRequest:account:type:bag: so stock AMS merges both V1 MD & V1.5 AMD */
+ 		cnt += rw_hook_method("AMSAnisette", "_headersForRequest:account:type:",
+@@ -15057,15 +15720,29 @@ rw_cloudd_maybe_normalize_persona_ns(id maybe_str, NSUInteger *type_out, const c
+ 	return [NSString stringWithUTF8String:norm_buf];
+ }
+ 
+-/* Hook 1: +[CKPersona personaWithIdentifier:error:] (23G90 CloudKit 0x188b5440c) */
++typedef id (*rw_ckp_with_id_err_fn_t)(id, SEL, NSString *, NSError *__autoreleasing *);
++static id
++rw_call_ckp_with_id_err(rw_ckp_with_id_err_fn_t *orig_slot, const char *tag,
++    id self, SEL _cmd, NSString *identifier, NSError *__autoreleasing *error)
++{
++	NSString *eff_id = rw_cloudd_maybe_normalize_persona_ns(identifier, NULL, tag);
++	rw_ckp_with_id_err_fn_t orig_fn = __atomic_load_n(orig_slot, __ATOMIC_ACQUIRE);
++	return orig_fn != NULL ? orig_fn(self, _cmd, eff_id, error) : nil;
++}
++
++/* Hook 1: +[CKPersona personaWithIdentifier:error:] (26) / +[CKPersona resolvePersonaWithIdentifier:error:] (27) */
+ static id (*orig_ckp_with_id_err)(id, SEL, NSString *, NSError *__autoreleasing *);
+ static id
+ hook_ckp_with_id_err(id self, SEL _cmd, NSString *identifier, NSError *__autoreleasing *error)
+ {
+-	NSString *eff_id = rw_cloudd_maybe_normalize_persona_ns(identifier, NULL, "CKPersona.withIdErr");
+-	id (*orig_fn)(id, SEL, NSString *, NSError *__autoreleasing *) =
+-	    __atomic_load_n(&orig_ckp_with_id_err, __ATOMIC_ACQUIRE);
+-	return orig_fn != NULL ? orig_fn(self, _cmd, eff_id, error) : nil;
++	return rw_call_ckp_with_id_err(&orig_ckp_with_id_err, "CKPersona.withIdErr", self, _cmd, identifier, error);
++}
++
++static id (*orig_ckp_resolve_id_err)(id, SEL, NSString *, NSError *__autoreleasing *);
++static id
++hook_ckp_resolve_id_err(id self, SEL _cmd, NSString *identifier, NSError *__autoreleasing *error)
++{
++	return rw_call_ckp_with_id_err(&orig_ckp_resolve_id_err, "CKPersona.resolveIdErr", self, _cmd, identifier, error);
+ }
+ 
+ /* Hook 2: -[CKPersona initWithIdentifier:type:] (23G90 CloudKit 0x188ad56d8, ARC init ABI) */
+@@ -15331,6 +16008,8 @@ install_cloudd_compat_hooks(void)
+ 	if (objc_getClass("CKPersona") != Nil) {
+ 		cnt += rw_hook_method("CKPersona", "personaWithIdentifier:error:", true,
+ 		    (IMP)hook_ckp_with_id_err, (IMP *)&orig_ckp_with_id_err) ? 1 : 0;
++		cnt += rw_hook_method("CKPersona", "resolvePersonaWithIdentifier:error:", true,
++		    (IMP)hook_ckp_resolve_id_err, (IMP *)&orig_ckp_resolve_id_err) ? 1 : 0;
+ 		cnt += rw_hook_method("CKPersona", "initWithIdentifier:type:", false,
+ 		    (IMP)hook_ckp_init_id_type, (IMP *)&orig_ckp_init_id_type) ? 1 : 0;
+ 	}
+@@ -16084,7 +16763,7 @@ redwood_store26_init(void)
+ 			install_cloudd_compat_hooks();
+ 			rw_cloudd_register_add_image_if_needed();
+ 		}
+-		if (g_is_sbd) {
++		if (g_is_sbd || strcmp(g_proc, "bird") == 0 || strcmp(g_proc, "cloudphotod") == 0) {
+ 			install_anisette_hooks();
+ 		}
+ 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {

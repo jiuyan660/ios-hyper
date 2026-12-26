@@ -115,6 +115,7 @@ struct hakios_battery_state {
 	 * writes them: what a source leaves here is not looked at.
 	 */
 	int32_t minutes_to_empty, minutes_to_full;
+	int32_t soh_pct;                /* 0 when not known, 1..100 from fuel gauge StateOfHealth */
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
 void hakios_vbat_init(void);           /* boot-arg vbat=1: popsicle's battery level from its voltage (bsd/dev/board/vbat.c) */

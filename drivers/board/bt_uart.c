@@ -45,19 +45,36 @@ hakios_bt_uart_busy(void)
 	return bringing_up && !wifi_may_start;
 }
 /*
- * (2026-12-23) boot-arg bt_fast=N (default 1; 0: 115200 as before): the line at 8,000,000 baud, as Android has it on this chip. Asked of the PERI
- * core before its patch (peri_speed), and the same code goes into both configurations' tag 17. A start that fails with it is
- * tried again at 115200. kern.hakios.bt_baud: 0 until the controller is Darwin's, then the line's speed.
+ * boot-arg bt_fast=N (default 1 = 8 Mbps stock WCN7850 PERI high-speed hardened with 32 KB rx_kept,
+ * 500 us host polling & IBS retry; 2 = 3.0 Mbps; 0 = 115200).
+ * A start that fails with fast baud falls back to 115200. kern.hakios.bt_baud reports live speed.
  */
-#define FAST_BAUD       8000000u
-#define FAST_CODE       0x15
+#define FAST_BAUD_3M0   3000000u
+#define FAST_CODE_3M0   0x0e    /* QCA_BAUDRATE_3000000 */
+#define FAST_BAUD_8M    8000000u
+#define FAST_CODE_8M    0x15    /* QCA_BAUDRATE_8000000 (verified on popsicle WCN7850 PERI) */
+static uint32_t fast_baud = FAST_BAUD_8M;
+static uint8_t fast_code = FAST_CODE_8M;
 static uint32_t line_baud = 115200, source_hz = 7372800;
 static bool fast_wanted;                /* this attempt is to go fast */
 static unsigned fast_source;            /* the clock whose loopback passed: 6 GPLL0's half (300 MHz), 1 GPLL0 (600 MHz), 0 none */
 static uint32_t bt_baud_now;
+static uint32_t bt_uart_rx_overruns, bt_uart_out_of_step, bt_uart_tx_retries, bt_uart_tx_lost_flag;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_baud, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_baud_now, 0,
     "the Bluetooth controller's line: 0 not up yet, else its speed in baud");
+static int
+sysctl_hakios_bt_uart_stats(struct sysctl_oid *oidp __unused, void *arg1 __unused, int arg2 __unused, struct sysctl_req *req)
+{
+	char buf[160];
+
+	snprintf(buf, sizeof(buf), "baud=%u src=%u rx_overruns=%u out_of_step=%u tx_retries=%u tx_lost=%u",
+	    bt_baud_now, fast_source, bt_uart_rx_overruns, bt_uart_out_of_step,
+	    bt_uart_tx_retries, bt_uart_tx_lost_flag);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_uart_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_hakios_bt_uart_stats, "A", "Bluetooth GENI UART health and error counters");
 static uint32_t saved_wlan_en[2];       /* bluetooth { } wlan-en, as found: its configuration, its output level */
 static uint32_t rx_poll_us = 100;       /* how often the receive FIFO is looked at: 1 ms once the controller is Darwin's */
 /* how much of the clock controller is mapped: SM8850 has QUP wrapper 3's engine clocks at 0xa86xx (the iOS 16.5 port's
@@ -523,7 +540,7 @@ transmit_failed(void)
  * taken out of the FIFO meanwhile, kept here until receive_byte() comes for it. Its RTS is our only other brake, and the
  * 16.5 port read in a thread of its own.
  */
-static uint8_t rx_kept[4096];
+static uint8_t rx_kept[32768];
 static unsigned rx_kept_head, rx_kept_count;
 
 /* a word out of the receive FIFO: how many bytes of it are valid (its lowest first), 0: none there */
@@ -579,9 +596,15 @@ drain(void)
 static void
 transmit_wait(uint32_t words, uint32_t *waited)
 {
-	uint32_t us = line_baud > 115200 ? words * 5u : words * 347u;
+	uint32_t us;
 
-	us = us < 100 ? 100 : us > 2000 ? 2000 : us;
+	if (line_baud > 115200) {
+		us = words * 8u;
+		us = us < 50 ? 50 : us > 500 ? 500 : us;
+	} else {
+		us = words * 347u;
+		us = us < 100 ? 100 : us > 2000 ? 2000 : us;
+	}
 	drain();
 	sleep_us(us);
 	*waited += us;
@@ -661,6 +684,7 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 		if (irq) {
 			wr(SE(0x648), irq);
 			if (irq & S_ERRORS) {
+				bt_uart_rx_overruns++;
 				hakios_say("bt-uart: RX error %#x\n", irq);
 				return false;
 			}
@@ -741,12 +765,28 @@ uart_loopback(void)
 	return got == sizeof(probe) && !memcmp(back, probe, sizeof(probe));
 }
 
-/* The engine at BAUD from here on (115200 or FAST_BAUD, the latter from the clock SOURCE), 16 samples a bit; nothing on the line meanwhile */
+/* The engine at BAUD from here on (115200, 3200000 or 8000000, fast from clock SOURCE), 16 samples a bit; nothing on the line meanwhile */
 static bool
 uart_speed(uint32_t baud, unsigned source)
 {
 	bool fast = baud != 115200;
-	uint32_t m = fast ? (source == 1 ? 16 : 32) : 384, n = fast ? 75 : 15625, div;
+	uint32_t m, n, div;
+
+	if (baud == FAST_BAUD_3M0) {
+		/* 300 MHz * 4/25 = 48 MHz = 16 * 3.0 Mbps (600 MHz * 2/25 = 48 MHz), exact 0 ppm */
+		m = source == 1 ? 2 : 4;
+		n = 25;
+		source_hz = 16u * FAST_BAUD_3M0;
+	} else if (baud == FAST_BAUD_8M) {
+		/* 300 MHz * 32/75 = 128 MHz = 16 * 8.0 Mbps (600 MHz * 16/75 = 128 MHz), exact 0 ppm */
+		m = source == 1 ? 16 : 32;
+		n = 75;
+		source_hz = 16u * FAST_BAUD_8M;
+	} else {
+		m = 384;
+		n = 15625;
+		source_hz = 7372800;
+	}
 
 	uart_stop_rx();
 	wr(RCG(8), m);
@@ -759,7 +799,6 @@ uart_speed(uint32_t baud, unsigned source)
 		return false;
 	}
 	line_baud = baud;
-	source_hz = fast ? 16 * FAST_BAUD : 7372800;
 	div = source_hz / (line_baud * 16);
 	wr(SE(0x48), (div << 4) | 1);
 	wr(SE(0x4c), (div << 4) | 1);
@@ -775,15 +814,15 @@ fast_try(void)
 
 	fast_source = 0;
 	if (rd(RCG(0x14)) & 1) {
-		hakios_say("bt-uart: %u baud: the engine's clock is in DFS mode: not tried\n", FAST_BAUD);
+		hakios_say("bt-uart: %u baud: the engine's clock is in DFS mode: not tried\n", fast_baud);
 		return;
 	}
 	for (unsigned i = 0; i < 2 && fast_source == 0; i++) {
-		if (uart_speed(FAST_BAUD, sources[i]) && uart_loopback()) {
+		if (uart_speed(fast_baud, sources[i]) && uart_loopback()) {
 			fast_source = sources[i];
 		}
 	}
-	hakios_say("bt-uart: %u baud: the engine's own loopback %s (clock source %u)\n", FAST_BAUD, fast_source ? "passes" : "FAILS",
+	hakios_say("bt-uart: %u baud: the engine's own loopback %s (clock source %u)\n", fast_baud, fast_source ? "passes" : "FAILS",
 	    fast_source);
 	(void)uart_speed(115200, 6);
 }
@@ -979,7 +1018,7 @@ download(const char *name)
 		return false;
 	}
 	f = bt_qca_identify(data, size > 0xffffffffu ? 0 : (uint32_t)size);
-	if (line_baud == FAST_BAUD && f.kind == BT_QCA_NVM) {
+	if (line_baud == fast_baud && f.kind == BT_QCA_NVM) {
 		/* the configuration names the line's speed too: a copy of it with ours (as it is, it would go back to 115200) */
 		static uint8_t copy[32768];
 		uint32_t at = bt_qca_nvm_tag(data, (uint32_t)size, 17, 2);
@@ -989,8 +1028,8 @@ download(const char *name)
 			return false;
 		}
 		memcpy(copy, data, (size_t)size);
-		hakios_say("bt-uart: /%s/%s: the line's speed %#x -> %#x\n", directory, name, copy[at + 1], FAST_CODE);
-		copy[at + 1] = FAST_CODE;
+		hakios_say("bt-uart: /%s/%s: the line's speed %#x -> %#x\n", directory, name, copy[at + 1], fast_code);
+		copy[at + 1] = fast_code;
 		data = copy;
 	}
 	if (f.kind == BT_QCA_NOT_ONE) {
@@ -1212,7 +1251,7 @@ static void peri_wake(void);
 static bool
 peri_speed(void)
 {
-	static const uint8_t command[] = { 0x31, 0x00, 0xf1, 0xff, 0x02, 0x02, FAST_CODE };
+	uint8_t command[] = { 0x31, 0x00, 0xf1, 0xff, 0x02, 0x02, fast_code };
 	static uint8_t got[64];
 	uint32_t g;
 	bool good;
@@ -1220,7 +1259,7 @@ peri_speed(void)
 	wr(SE(0x2ac), 1u << 31 | 1u << 1);      /* SE_UART_MANUAL_RFR: by hand, not ready */
 	good = transmit(command, sizeof(command));
 	sleep_ms(5);
-	good = good && uart_speed(FAST_BAUD, fast_source);
+	good = good && uart_speed(fast_baud, fast_source);
 	sleep_ms(5);
 	wr(SE(0x2ac), 0);
 	if (!good) {
@@ -1229,7 +1268,7 @@ peri_speed(void)
 	g = peri_answer(got, sizeof(got), 1000);
 	peri_say("speed", got, g);
 	good = g >= 11 && got[2] == 0xff && got[7] == 0xf1 && got[8] == 0xff && got[10] == 0x02;
-	hakios_say("bt-uart: the line at %u baud: %s\n", FAST_BAUD, good ? "THE CONTROLLER ANSWERS" : "no answer");
+	hakios_say("bt-uart: the line at %u baud: %s\n", fast_baud, good ? "THE CONTROLLER ANSWERS" : "no answer");
 	return good;
 }
 
@@ -1288,7 +1327,7 @@ peri_start(uint32_t how)
 				if (!(how & 4)) {
 					pn[idx + 12] &= (uint8_t)~0x80;
 				}
-				pn[idx + 13] = line_baud == FAST_BAUD ? FAST_CODE : 0;
+				pn[idx + 13] = line_baud == fast_baud ? fast_code : 0;
 			} else if (tag == 27 && tag_len >= 1) {
 				hakios_say("bt-uart: PERI NVM tag 27: %02x (deep sleep %s)\n", pn[idx + 12],
 				    (how & 2) ? "as the file has it" : "off");
@@ -1434,7 +1473,18 @@ controller_send(const uint8_t *h4, unsigned length)
 		asleep = false;
 	}
 	if (!transmit(h4, length)) {
+		if (peri_loaded) {
+			/* PERI IBS glitch recovery: wake the controller once and retry before declaring tx_lost. */
+			bt_uart_tx_retries++;
+			peri_wake();
+			asleep = false;
+			sleep_ms(10);
+			if (transmit(h4, length)) {
+				return 0;
+			}
+		}
 		tx_lost = true;
+		bt_uart_tx_lost_flag = 1;
 		hakios_say("bt-uart: a packet of %u bytes went out in part, or not at all: the controller is out of step with "
 		    "what would follow, and is sent nothing more\n", length);
 		return EIO;
@@ -1455,6 +1505,7 @@ out_of_step(void)
 	uint64_t until = now_us() + 50000;
 	uint8_t byte;
 
+	bt_uart_out_of_step++;
 	rx_left = 0;
 	while (dropped < 65536 && now_us() < until && receive_byte(&byte, now_us() + 5000 < until ? now_us() + 5000 : until)) {
 		dropped++;
@@ -1561,10 +1612,12 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	 * itself is not to reach a controller that would take it for the start of a packet. Then the power, the pins, BT_EN. */
  retry:
 	{
-		/* bt_fast (on unless 0; only a chip with a PERI core): the first two attempts; then at 115200, as before (clocks_on() and power_on() start from there) */
+		/* bt_fast: 1 (default) = 8 Mbps (stock WCN7850 PERI), 2 = 3.0 Mbps, 0 = 115200 */
 		uint32_t fast = 1;
 
 		PE_parse_boot_argn("bt_fast", &fast, sizeof(fast));
+		fast_baud = fast == 2 ? FAST_BAUD_3M0 : FAST_BAUD_8M;
+		fast_code = fast == 2 ? FAST_CODE_3M0 : FAST_CODE_8M;
 		fast_wanted = fast != 0 && (peri & 1) != 0 && attempt < 2;
 		line_baud = 115200;
 		source_hz = 7372800;
@@ -1596,7 +1649,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		bool answered = false;
 
 		hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
-		for (unsigned w = 0; w < (line_baud == FAST_BAUD ? 1 : sizeof(ways) / sizeof(ways[0])) && !answered; w++) {
+		for (unsigned w = 0; w < (line_baud == fast_baud ? 1 : sizeof(ways) / sizeof(ways[0])) && !answered; w++) {
 			if (w > 0) {            /* (the first way is how power_on() left it) */
 				uart_stop_rx();
 				if (!uart_init(ways[w].sampling, ways[w].flow)) {
@@ -1658,7 +1711,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			 * attached; do NOT overwrite the loader's valid MAC with zeros -- marconi-bt rejects all-00s */
 			hakios_say("bt-uart: the controller's address not read or all-00s: the loader's valid MAC is kept\n");
 		}
-		rx_poll_us = line_baud == FAST_BAUD ? 100 : 1000;       /* (inside a packet; between packets board/bt_host.c waits, and looks with no wait at all) */
+		rx_poll_us = line_baud > 115200 ? 50 : 1000;       /* (inside a packet; between packets board/bt_host.c waits, and looks with no wait at all) */
 		bt_baud_now = line_baud;
 		error = board_bt_start(&qualcomm_uart);
 

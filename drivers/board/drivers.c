@@ -26,6 +26,7 @@
 #include "log.h"
 
 extern void hakios_bt_uart_init(void);
+extern void hakios_fairplay_init(void);       /* bsd/dev/hakios_fairplay.c */
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_rear_init(void);             /* bsd/dev/board/rear.c */
@@ -83,6 +84,7 @@ hakios_drivers_init(void)
 	/* what everything else reads */
 	hakios_input_init();           /* /dev/hakios-touch: the queue every source of touches and keys feeds */
 	hakios_hid_init();             /* /dev/hakios-hid: the HID devices programs make (board/hid.c, MiniIOHIDResource.cpp) */
+	hakios_fairplay_init();        /* /dev/hakios_fp: in-kernel transparent FairPlay apple_protect_pager */
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
 
 	/* the processor */

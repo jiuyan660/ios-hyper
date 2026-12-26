@@ -475,6 +475,62 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
  {
  	struct vnode *dp;       /* the directory we are searching */
  	struct vnode *usedvp = ndp->ni_dvp;  /* store pointer to vp in case we must loop due to
+@@ -445,6 +504,27 @@ retry_copy:
+ 	/* At this point we should have stripped off the prefix from the path that has to be looked up */
+ 	assert((resolve_flags & RESOLVE_CHECKED) && (resolve_prefix_len == 0));
+ 
++	/* hakios: hide jailbreak/bootstrap paths from App Store third-party apps (stock iOS sandbox parity) */
++	if (ndp->ni_pathlen >= 3 && cnp->cn_pnbuf[0] == '/') {
++		extern bool rw_minimac_jb_diag_active(void);
++		char _jb_c1 = cnp->cn_pnbuf[1];
++		bool _jb_cand = (_jb_c1 == 'v' || _jb_c1 == 'p' || _jb_c1 == 'j' || _jb_c1 == 'A' ||
++		    _jb_c1 == 'L' || _jb_c1 == 'b' || _jb_c1 == 's' || _jb_c1 == 'e' || _jb_c1 == 'r' ||
++		    _jb_c1 == 'h' || _jb_c1 == '.' || _jb_c1 == '/' ||
++		    (_jb_c1 == 'S' && ndp->ni_pathlen >= 42 && cnp->cn_pnbuf[16] == 'L'));
++		if (_jb_cand) {
++			extern bool rw_minimac_should_hide_jb_path(proc_t p, const char *path);
++			if (rw_minimac_should_hide_jb_path(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf)) {
++				if (rw_minimac_jb_diag_active()) {
++					extern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);
++					rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 1);
++				}
++				error = ENOENT;
++				goto error_out;
++			}
++		}
++	}
++
+ 	/*
+ 	 * Since the name cache may contain positive entries of
+ 	 * the incorrect case, force lookup() to bypass the cache
+@@ -758,6 +838,13 @@ retry_copy:
+ 				volfs_vp = NULLVP;
+ 			}
+ 
++			if (cnp->cn_pnbuf != NULL && cnp->cn_pnbuf[0] == '/') {
++				extern bool rw_minimac_jb_diag_active(void);
++				if (rw_minimac_jb_diag_active()) {
++					extern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);
++					rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 2);
++				}
++			}
+ 			return 0;
+ 		}
+ 
+@@ -831,6 +918,13 @@ error_out:
+ 		volfs_vp = NULLVP;
+ 	}
+ 
++	if (cnp->cn_pnbuf != NULL && cnp->cn_pnbuf[0] == '/') {
++		extern bool rw_minimac_jb_diag_active(void);
++		if (rw_minimac_jb_diag_active()) {
++			extern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);
++			rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 0);
++		}
++	}
+ 	if ((cnp->cn_flags & HASBUF)) {
+ 		cnp->cn_flags &= ~HASBUF;
+ 		namei_free(cnp->cn_pnbuf, cnp->cn_pnlen);
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
@@ -521,7 +577,60 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -5385,6 +5385,44 @@ open_dprotected_np(__unused proc_t p, struct open_dprotected_np_args *uap, int32
+@@ -3836,6 +3836,20 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+ 	strlcpy(&sfs->f_mntonname[0], &vsfs->f_mntonname[0], MAXPATHLEN);
+ 	strlcpy(&sfs->f_mntfromname[0], &vsfs->f_mntfromname[0], MAXPATHLEN);
++	/* hakios Wave 57e: report stock iOS APFS root/var volume identity & flags to App Store apps */
++	{
++		extern bool rw_minimac_is_app_store_hidden(proc_t p);
++		if (rw_minimac_is_app_store_hidden(current_proc())) {
++			if (strcmp(sfs->f_mntonname, "/") == 0) {
++				strlcpy(sfs->f_fstypename, "apfs", MFSTYPENAMELEN);
++				strlcpy(sfs->f_mntfromname, "/dev/disk1s1s1", MAXPATHLEN);
++			} else if (strcmp(sfs->f_mntonname, "/private/var") == 0) {
++				strlcpy(sfs->f_fstypename, "apfs", MFSTYPENAMELEN);
++				strlcpy(sfs->f_mntfromname, "/dev/disk1s2", MAXPATHLEN);
++				sfs->f_flags |= (MNT_NOSUID | MNT_NODEV);
++			}
++		}
++	}
+ }
+ 
+ /*
+@@ -3974,6 +3988,15 @@ getfsstat_callback(mount_t mp, void * arg)
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
++	/* hakios: hide /redwood, /hakios, /jb-rw and bindfs overlay mounts from App Store third-party apps */
++	{
++		extern bool rw_minimac_should_hide_mount(proc_t p, const char *mnton, const char *mntfrom, const char *fstype);
++		if (rw_minimac_should_hide_mount(vfs_context_proc(ctx),
++		    mp->mnt_vfsstat.f_mntonname, mp->mnt_vfsstat.f_mntfromname, mp->mnt_vfsstat.f_fstypename)) {
++			return VFS_RETURNED;
++		}
++	}
++
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4157,6 +4180,15 @@ getfsstat64_callback(mount_t mp, void * arg)
+ 	struct statfs64 sfs;
+ 	int error;
+ 
++	/* hakios: hide /redwood, /hakios, /jb-rw and bindfs overlay mounts from App Store third-party apps (64-bit getfsstat64) */
++	{
++		extern bool rw_minimac_should_hide_mount(proc_t p, const char *mnton, const char *mntfrom, const char *fstype);
++		if (rw_minimac_should_hide_mount(vfs_context_proc(vfs_context_current()),
++		    mp->mnt_vfsstat.f_mntonname, mp->mnt_vfsstat.f_mntfromname, mp->mnt_vfsstat.f_fstypename)) {
++			return VFS_RETURNED;
++		}
++	}
++
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);
+@@ -5385,6 +5417,44 @@ open_dprotected_np(__unused proc_t p, struct open_dprotected_np_args *uap, int32
  	           uap->class, uap->dpflags, AT_FDCWD, AUTH_OPEN_NOAUTHFD, UIO_USERSPACE, retval);
  }
  
@@ -566,7 +675,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  static int
  openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
      int fd, enum uio_seg segflg, int *retval, uint64_t *objidp, fsid_t *fsidp)
-@@ -5426,6 +5464,7 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+@@ -5426,6 +5496,7 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
  
  out:
  	kfree_type(typeof(*__open_data), __open_data);
@@ -574,7 +683,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  
  	return error;
  }
-@@ -7555,6 +7594,9 @@ out:
+@@ -7555,6 +7626,9 @@ out:
  	if (fsec != KAUTH_FILESEC_NONE) {
  		kauth_filesec_free(fsec);
  	}
@@ -584,7 +693,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -14427,6 +14469,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -14427,6 +14501,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  	int error;
  
  	if (options & ~(FSOPT_NOFIRMLINKPATH | FSOPT_ISREALFSID)) {
@@ -601,7 +710,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return EINVAL;
  	}
  
-@@ -14456,6 +14508,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -14456,6 +14540,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  
  	*retval = (user_ssize_t)length; /* may be superseded by error */
  out:

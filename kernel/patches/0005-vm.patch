@@ -1,7 +1,28 @@
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -1724,7 +1724,19 @@ after_root_check:
+@@ -1198,7 +1198,19 @@ static int kern_secure_kernel = 1;
+ static int kern_secure_kernel = 0;
+ #endif
+ 
+-SYSCTL_INT(_kern, OID_AUTO, secure_kernel, CTLFLAG_RD | CTLFLAG_LOCKED, &kern_secure_kernel, 0, "");
++static int
++sysctl_kern_secure_kernel SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	int val = kern_secure_kernel;
++	if (rw_minimac_is_app_store_hidden(req->p)) {
++		val = 1;
++	}
++	return sysctl_handle_int(oidp, &val, 0, req);
++}
++SYSCTL_PROC(_kern, OID_AUTO, secure_kernel,
++    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_kern_secure_kernel, "I", "");
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_trace_level, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_trace_level, 0, "");
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_version, CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -1724,7 +1736,19 @@ after_root_check:
  #define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
  #endif
  			error = vnode_lookup(PREBOOT_CRYPTEX_PATH, 0, &preboot_vp, vfs_context_current());
@@ -40,6 +61,22 @@ diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
  #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
  #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
  #define SHARED_REGION_NESTING_MIN_ARM64         ?
+diff --git a/osfmk/vm/vm_apple_protect.c b/osfmk/vm/vm_apple_protect.c
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -631,9 +631,10 @@ retry_src_fault:
+ 		}
+ 		if (ret) {
+ 			/*
+-			 * Decryption failed.  Abort the fault.
++			 * Decryption failed.  Honor KERN_MEMORY_ERROR as a fatal fault
++			 * (SIGBUS) instead of entering an infinite KERN_ABORTED retry loop.
+ 			 */
+-			retval = KERN_ABORTED;
++			retval = (ret == KERN_MEMORY_ERROR) ? KERN_MEMORY_ERROR : KERN_ABORTED;
+ 		}
+ 
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
