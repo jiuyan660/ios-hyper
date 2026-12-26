@@ -30,7 +30,7 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
  * offset inside the kernel's memory window, once; it then survives any
  * number of kernel runs (nothing writes to it: the root is read-only).
  */
-#define RESIDENT_RD_OFFSET  0x08000000ULL
+#define RESIDENT_RD_OFFSET  0x0A000000ULL
 #define RESIDENT_RD_RESERVE 0x30000000ULL         /* RAM that must remain for the kernel itself */
 #define PAGE_SIZE_MAX       0x4000ULL
 
