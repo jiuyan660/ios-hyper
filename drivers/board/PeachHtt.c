@@ -96,6 +96,19 @@ void peach_htt_receive(PeachHtt *h, const void *packet, size_t n)
         }
         return;
     }
+    if ((word & 255) == 5 || (word & 255) == 6) { /* htt_rx_addba / htt_rx_delba: one word */
+        if (!h->confirmed || n != 4) {
+            h->error = PeachCeProtocol; return;
+        }
+        /* The AP opened or closed a receive block-ack session. The hardware's
+         * REO reorders the frames: no DMA ownership and no ACK here. */
+        if (h->addba_reports < 8) {
+            h->addba_reports++;
+            if (h->htc->ops.log) h->htc->ops.log(h->htc->ops.context,
+                "HTT receive block-ack notice/bytes", word, (uint32_t)n);
+        }
+        return;
+    }
     if ((word & 255) == 0xb) { /* htt_sec_ind: 7 words, not a key ACK */
         unsigned type = (word >> 8) & 127, unicast = (word >> 15) & 1;
         if (!h->confirmed || n != 28 || (type && type != 6)) {

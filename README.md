@@ -74,7 +74,7 @@ Each item has been checked on the developer's phone.
 | Video | H.264 and HEVC played with software decoding (FFmpeg) |
 | Files | The Files app with persistent storage (On My iPhone) and Recently Deleted |
 | Apps | Decrypted IPAs install directly through an option in wiggle mode on the home screen |
-| App Store | Apple's own App Store with fully functional downloads and installs through user's Apple ID. Requires en enrollment key (see the guide) |
+| App Store | Apple's own App Store, account page and sign-in, with downloads and installs through your Apple ID. Downloads ask for a second sign-in once, and protected apps need a decryption key (see the [guide](Documentation/appleid-setup-guide.md)) |
 | iCloud | A local USB bridge enables Apple ID connectivity via its owner's Mac for native iCloud authentication from Settings. |
 
 ## Games
@@ -93,9 +93,7 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 
 ## Not yet
 
-- Siri and Apple Intelligence.
-- USB to a computer while iOS runs.
-- The battery percentage is an estimate from the battery's voltage.
+- Apple Intelligence. Its look can be switched on (`siri_look=1`, off by default), without the features behind it.
 - Pedometer (step counting), NFC reader.
 - CarPlay, Touch ID
 - Dual SIM support

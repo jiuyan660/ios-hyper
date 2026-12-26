@@ -13,3 +13,6 @@ __attribute__((visibility("hidden"))) void hakios_installer_talk(NSString *reque
 /* hakios_account.m */
 __attribute__((visibility("hidden"))) void hakios_account_install(void);
 __attribute__((visibility("hidden"))) void hakios_account_present_signin(void);
+
+/* hakios_key.m: the row for enrollment.snapshot on Apple's own account page */
+__attribute__((visibility("hidden"))) void hakios_key_install(void);

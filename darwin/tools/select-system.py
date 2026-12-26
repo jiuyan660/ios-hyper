@@ -86,8 +86,9 @@ WHOLE_MODELS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/R
                 'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/',
                 # (2026-12-01) the tones' catalog and its own tones (.caf/.m4r, left out by SKIP_EXT): with Library/Ringtones
                 'System/Library/PrivateFrameworks/ToneLibrary.framework/',
-                # Siri offline Chinese Vocalizer voice (Tingting + common tables, ~11 MB) so sirittsd can speak without SEP/Osprey
+                # Siri's spoken answers without Apple's servers: the shared tables, English (Samantha) and Chinese (~13 MB)
                 'System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework/TTSResources/common/',
+                'System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework/TTSResources/en-US/Samantha/',
                 'System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework/TTSResources/zh-CN/')
 # ... but '.dat' and '.bin' are also what these keep the tables in that the user interface is made with:
 # the layouts of the on-screen keyboard, the emoji, the list of public domain suffixes

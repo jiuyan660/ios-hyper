@@ -7722,17 +7722,92 @@ local_account_of(id store, const char *who)
 	return account;
 }
 
+/*
+ * THE ACCOUNT SOMEBODY REALLY SIGNED IN WITH (12-25). The two questions below were always answered with the local
+ * (signed-out) account. Apple's own sign-in then ended with "We tried to make the account active, but after
+ * authentication a different account is active", and the account page never left its spinner. An account of the iTunes
+ * Store type that is authenticated and has a DSID is the answer whenever there is one; the App Store also marks it active
+ * if nobody did. HAKIOS_SIGNED_IN_ACCOUNT=0: the local account always, as before.
+ */
+static id
+signed_in_account(id store)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static id kept;
+	static time_t asked;
+	static bool said, activated;
+	const char *want = knob("HAKIOS_SIGNED_IN_ACCOUNT");
+	time_t now = time(NULL);
+	id type, all, best = NULL;
+	bool best_active = false;
+	long i, n;
+
+	if (want != NULL && *want == '0') {
+		return NULL;
+	}
+	pthread_mutex_lock(&lock);
+	if (asked != 0 && now >= asked && now - asked < 3) {
+		best = kept;
+		pthread_mutex_unlock(&lock);
+		return best;
+	}
+	asked = now;
+	pthread_mutex_unlock(&lock);
+
+	type = ((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("accountTypeWithAccountTypeIdentifier:"),
+	    (id)CFSTR("com.apple.account.iTunesStore"));
+	all = type != NULL ? ((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("accountsWithAccountType:"), type) : NULL;
+	n = all != NULL ? ((long (*)(id, SEL))objc_msgSend)(all, sel_registerName("count")) : 0;
+	for (i = 0; i < n; i++) {
+		id a = ((id (*)(id, SEL, unsigned long))objc_msgSend)(all, sel_registerName("objectAtIndex:"), (unsigned long)i);
+		bool active;
+
+		if (a == made_account || !((BOOL (*)(id, SEL))objc_msgSend)(a, sel_registerName("isAuthenticated")) ||
+		    ((id (*)(id, SEL))objc_msgSend)(a, sel_registerName("ams_DSID")) == NULL ||
+		    (old_is_local_account != NULL && old_is_local_account(a, sel_registerName("ams_isLocalAccount")))) {
+			continue;
+		}
+		active = ((BOOL (*)(id, SEL))objc_msgSend)(a, sel_registerName("isActive"));
+		if (best == NULL || (active && !best_active)) {
+			best = a;
+			best_active = active;
+		}
+	}
+	if (best != NULL) {
+		/* (never let go of: a caller on another thread may still hold the one before; an account object every 3 s at most) */
+		((id (*)(id, SEL))objc_msgSend)(best, sel_registerName("retain"));
+	}
+	pthread_mutex_lock(&lock);
+	kept = best;
+	pthread_mutex_unlock(&lock);
+	if (best != NULL && !said) {
+		said = true;
+		say("hakios: store(%s): a signed-in account is there (%s); it is the answer from now on\n", who_i_am(),
+		    best_active ? "active" : "not active yet");
+	}
+	if (best != NULL && !best_active && !activated && strcmp(who_i_am(), "AppStore") == 0) {
+		activated = true;
+		((void (*)(id, SEL, BOOL))objc_msgSend)(best, sel_registerName("setActive:"), YES);
+		(void)((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("ams_saveAccount:"), best);
+		say("hakios: store(AppStore): the signed-in account is marked active\n");
+	}
+	return best;
+}
+
 static id
 new_active_account(id self, SEL cmd)
 {
+	id mine = signed_in_account(self);
+
 	(void)cmd;
-	return local_account_of(self, "ams_activeiTunesAccount");
+	return mine != NULL ? mine : local_account_of(self, "ams_activeiTunesAccount");
 }
 
 static id
 new_active_account_type(id self, SEL cmd, void *media_type)
 {
-	id account = local_account_of(self, "ams_activeiTunesAccountForMediaType:");
+	id mine = signed_in_account(self);
+	id account = mine != NULL ? mine : local_account_of(self, "ams_activeiTunesAccountForMediaType:");
 	Class promise_class;
 	const char *bare;
 

@@ -83,6 +83,10 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-sileotrace.dylib -o "$O/lib
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib -framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc -o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
 # tweaks' settings panes in Settings: a "Tweaks" row under iOS 27's SwiftUI root list (components/settings/tweak_prefs.m, 11-24)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -framework Foundation -framework UIKit -framework CoreGraphics -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/power/battery_health.m"
+# iOS 27's Apple Intelligence look around today's Siri, off unless siri_look=1 (components/siri/siri_look.m, siri_look_settings.m). The
+# second one names two functions that only Settings has, so they are looked up when it loads
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirilook.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook.dylib" "$RN/../components/siri/siri_look.m"
+$DYN -fobjc-arc -dynamiclib -Wl,-undefined,dynamic_lookup -install_name /hakios/lib/libhakios-sirilook-settings.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook-settings.dylib" "$RN/../components/siri/siri_look_settings.m"
 # the device passcode, built in (components/passcode/passcode.m, 11-24 -- was the tweak Enable Passcode 1.5): iOS 27's
 # LocalAuthentication passcode path answered from /var/mobile/Library/Preferences/com.hakios.passcode.plist
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-passcode.dylib -framework Foundation -lobjc -o "$O/libhakios-passcode.dylib" "$RN/../components/passcode/passcode.m"
@@ -195,19 +199,7 @@ $DYN -I"$OBJ/files-gen" -fno-exceptions -fno-rtti -fobjc-weak -dynamiclib -insta
 # (2026-11-28, DIAGNOSTIC) Files' Recently Deleted: every trash / remove call and its end, in Files and fileproviderd
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-trashprobe.dylib -framework Foundation -lobjc -o "$O/libhakios-trashprobe.dylib" "$RN/../components/files/inject_trashprobe.m"
 # (ios-hyper) the libraries added after the first generation, with the options they are built with on the phone
-AA_DIR=${XNUDEPS:-/root/xnu-12377-hakios-deps}/external/anisette-deps
-if [ -f "$AA_DIR/arm64e/libapple_auth_adi_arm64e.a" ] && [ -f "$AA_DIR/arm64e/libmbedcrypto_arm64e.a" ]; then
-	xnu-clang++ -arch arm64e -isysroot "$SDK" -mios-version-min=16.0 --ld-path="$DARWIN_LD" -O2 -std=c++20 \
-		-fobjc-arc -DAPPLE_AUTH_STATIC_DEFINE \
-		-I"$AA_DIR/apple-auth/include" -I"$AA_DIR/arm64e/aa_inc" \
-		-dynamiclib -install_name /hakios/lib/libhakios-assistantd.dylib \
-		-framework CoreFoundation -framework Foundation -framework Security -lobjc \
-		-Wl,-undefined,dynamic_lookup \
-		-o "$O/libhakios-assistantd.dylib" "$RN/../components/siri/inject_assistantd.mm" \
-		"$AA_DIR/arm64e/libapple_auth_adi_arm64e.a" "$AA_DIR/arm64e/libmbedcrypto_arm64e.a"
-else
-	$DYN -dynamiclib -install_name /hakios/lib/libhakios-assistantd.dylib -o "$O/libhakios-assistantd.dylib" "$RN/../components/siri/inject_assistantd.c"
-fi
+bash "$RN/userland/siri.sh"
 # (ios-hyper) the speaker chains: Apple's N104 files from YOUR unpacked IPSW, edited by mktune.py (never in the repository)
 mkdir -p "$OBJ/audiotune-gen"
 python3 -I "$RN/../components/audiotune/mktune.py" "$IOS/rootfs/Library/Audio/Tunings/N104/VAD" "$OBJ/audiotune-gen/audiotune_files.h"
@@ -225,7 +217,7 @@ FULLFSYNC_TMP=$(mktemp -d)
 xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O2 -dynamiclib -install_name /hakios/lib/libhakios-fullfsync.dylib \
 	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
-	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/appstore_corner_fix.c"
+	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/hakios_key.m" "$RN/../components/store/appstore_corner_fix.c"
 # global edge-back gesture (SpringBoard overlay + in-app root/scroll guard + Settings -> General entry)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib -I"$RN/../include" -I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
@@ -242,11 +234,11 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -
 	-framework Foundation -framework CoreFoundation -framework Security -lobjc \
 	-Wl,-undefined,dynamic_lookup \
 	-o "$O/libhakios-lockdown.dylib" "$RN/../components/usb/inject_lockdown.m"
-# ScreenTimeAgent DMFConnection dmd reconnect storm fix (drops 98% CPU spin to 0.0%)
+# ScreenTimeAgent DMFConnection reconnect storm fix & UsageTrackingAgent activity fix
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-screentime.dylib \
 	-framework Foundation -lobjc \
 	-o "$O/libhakios-screentime.dylib" "$RN/../components/screentime/inject_screentime.m"
-# sirittsd offline Chinese Vocalizer voice path remap + Osprey skip + AudioSession fallback
+# sirittsd: offline voice remap (if DSU lacks voice) + Osprey skip + valid audio session fallback
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
 	-o "$O/libhakios-sirittsd.dylib" "$RN/../components/siri/inject_sirittsd.m"

@@ -104,3 +104,8 @@ $CXX -fobjc-arc -I"$AA/include" -I"$MB/include" \
 	-o "$OBJ/redwood_anisetted"
 "$LDID" -Cadhoc -S "$OBJ/redwood_anisetted"
 echo "  redwood_anisetted: $(stat -c %s "$OBJ/redwood_anisetted") bytes"
+
+# --- 4. libhakios-assistantd.dylib (Siri), now that its archives are there ---
+bash "$(dirname "${BASH_SOURCE[0]}")/../../darwin/userland/siri.sh"
+pac_strip "$OBJ/libhakios-assistantd.dylib"
+"$LDID" -S "$OBJ/libhakios-assistantd.dylib"

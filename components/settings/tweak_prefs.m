@@ -68,6 +68,7 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
 #define CARD_TAG 0x7EA5                                          // holds both rows
 #define CHEVRON_TAG 0x7EA6
 #define PORT_ICON @"/hakios/share/port-icon/github@3x.png"       // (darwin/userland/port-icon)
+#define HYPEROS_ICON  @"/hakios/share/port-icon/hyperos@3x.png"   // the row that restarts into HyperOS (a symbol without it)
 #define PORT_URL  @"https://github.com/melvincarroz"
 // a row of Apple's, measured in a screenshot of iOS 27.0's Settings (points)
 #define ICON_X 18
@@ -516,12 +517,13 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 	if (top == nil) {
 		return;
 	}
+	BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
 	UIAlertController *ac = [UIAlertController
-	    alertControllerWithTitle:@"切回澎湃 OS"
-	                     message:@"手机将立即重启并跳过启动菜单直接进入澎湃 OS。"
+	    alertControllerWithTitle:zh ? @"切换到澎湃 OS？" : @"Switch to HyperOS?"
+	                     message:zh ? @"手机将立即重启并直接进入澎湃 OS。" : @"Your phone will restart now."
 	              preferredStyle:UIAlertControllerStyleAlert];
-	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-	[ac addAction:[UIAlertAction actionWithTitle:@"立即切回"
+	[ac addAction:[UIAlertAction actionWithTitle:zh ? @"取消" : @"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:zh ? @"重新启动" : @"Restart"
 	                                       style:UIAlertActionStyleDestructive
 	                                     handler:^(UIAlertAction *action) {
 		(void)action;
@@ -639,6 +641,7 @@ make_row(NSString *title, UIImage *icon, SEL action)
 	c.contentInsets = NSDirectionalEdgeInsetsMake(10, ICON_X, 10, 40);
 	b.configuration = c;
 	b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+	b.tintAdjustmentMode = UIViewTintAdjustmentModeNormal;       // (the titles stay black behind an alert)
 	UIImageView *chev = [[UIImageView alloc] initWithImage:chevron()];
 	chev.tintColor = UIColor.tertiaryLabelColor;
 	chev.userInteractionEnabled = NO;
@@ -651,6 +654,10 @@ make_row(NSString *title, UIImage *icon, SEL action)
 static UIImage *
 hyperos_icon(void)
 {
+	UIImage *img = [UIImage imageWithContentsOfFile:HYPEROS_ICON];
+	if (img != nil) {
+		return icon_sized(img);
+	}
 	UIImage *base = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
 	if (base == nil) {
 		base = [UIImage systemImageNamed:@"power"];
@@ -704,8 +711,8 @@ make_card(void)
 	card.clipsToBounds = YES;
 	card.rows = @[
 		make_row(@"Tweaks", row_icon(), @selector(open:)),
+		make_row(@"HyperOS", hyperos_icon(), @selector(switchToHyperOS:)),
 		make_row(@"GitHub", port_icon(), @selector(openPort:)),
-		make_row(@"切回澎湃 OS", hyperos_icon(), @selector(switchToHyperOS:)),
 	];
 	for (UIButton *row in card.rows) {
 		[card addSubview:row];

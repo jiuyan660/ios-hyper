@@ -1,5 +1,21 @@
 # Apple ID and App Store credentials
 
+## App Store on the phone
+
+1. Open the App Store, tap the account button and sign in on Apple's own page. The first time, the page can take a few minutes to
+   appear.
+2. Tap Get on an app. Downloads are made by a separate tool, so a second window asks for the same Apple ID **once**. That window is
+   ours, not Apple's.
+3. Protected apps need `enrollment.snapshot`, made once on your own Mac (below). Add it on the account page: **Decryption Key >
+   Choose File**. The same row replaces or resets it. A key built into the image works too.
+
+> [!WARNING]
+> The phone makes its own device codes for the sign-in and describes itself to Apple as a Mac, so your device list may show a
+> MacBook. Apple does not support this, and nobody can promise that it is without risk for the account. Use a spare Apple ID if
+> losing access to your main one would hurt, and do not repeat a sign-in that was refused.
+
+## Files from your Mac
+
 This port has no Secure Enclave and no factory certificate, so signing in to an Apple ID and downloading from the App Store
 need credentials from **your own** Mac.
 

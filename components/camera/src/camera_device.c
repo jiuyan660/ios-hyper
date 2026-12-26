@@ -945,6 +945,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
+				/* (the graph writes kCFNull to take its handler away: calling that ended cameracaptured, lakemonth) */
+				if (h != NULL && CFGetTypeID(h) == CFNullGetTypeID()) {
+					h = NULL;
+				}
 				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
 			}
 		}

@@ -104,9 +104,6 @@ pac_strip "$OBJ/bluetool"
 $DYN -o "$OBJ/hakios-reboot-hyperos" "$RN/../components/switch-os/ios/hakios_reboot_hyperos.c"
 pac_strip "$OBJ/hakios-reboot-hyperos"
 "$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/hakios-reboot-hyperos"
-$DYN -fobjc-arc -framework Foundation -framework UIKit -o "$OBJ/SwitchToHyperOS" "$RN/../components/switch-os/ios/SwitchToHyperOS.m"
-pac_strip "$OBJ/SwitchToHyperOS"
-"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/SwitchToHyperOS"
 # Apple USB Mode 1 usbmuxd TCP-over-USB multiplexer (/dev/hakios-usbmux -> 127.0.0.1:62078 etc.)
 $DYN -o "$OBJ/hakios-usbmuxd" "$RN/../components/usb/hakios_usbmuxd.c"
 pac_strip "$OBJ/hakios-usbmuxd"
@@ -140,39 +137,13 @@ cp "$OBJ/reard" "$T/bin/reard"
 cp "$OBJ/locsim" "$T/bin/locsim"
 cp "$OBJ/faceunlockd" "$T/bin/faceunlockd"
 cp "$OBJ/bluetool" "$T/bin/bluetool"
+cp "$OBJ/hakios-reboot-hyperos" "$T/bin/hakios-reboot-hyperos"
+chmod 4755 "$T/bin/hakios-reboot-hyperos"
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
 cp "$OBJ/hakios-reboot-hyperos" "$T/bin/hakios-reboot-hyperos"
 chmod 4755 "$T/bin/hakios-reboot-hyperos"
 cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
 chmod 755 "$T/bin/hakios-usbmuxd"
-mkdir -p "$T/share/switch-os"
-python3 - "$OBJ/SwitchToHyperOS" "$RN/../components/switch-os/ios/Info.plist" "$T/share/switch-os/SwitchToHyperOS.ipa" <<'PY'
-import sys, zipfile, struct, zlib
-exe, plist, out_ipa = sys.argv[1:4]
-def make_icon_png(sz):
-    raw = bytearray()
-    for y in range(sz):
-        raw.append(0)
-        for x in range(sz):
-            dx, dy = (x - sz / 2.0) / (sz / 2.0), (y - sz / 2.0) / (sz / 2.0)
-            r = (dx * dx + dy * dy) ** 0.5
-            if 0.34 < r < 0.56 and not (dx > 0.15 and abs(dy) < 0.18):
-                raw.extend((255, 255, 255, 255))
-            else:
-                t = y / float(sz)
-                raw.extend((int(14 + 16 * t), int(116 + 38 * t), int(238 - 20 * t), 255))
-    def chunk(tag, data):
-        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
-    ihdr = struct.pack('>IIBBBBB', sz, sz, 8, 6, 0, 0, 0)
-    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + chunk(b'IEND', b'')
-with zipfile.ZipFile(out_ipa, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-    zi = zipfile.ZipInfo('Payload/SwitchToHyperOS.app/SwitchToHyperOS')
-    zi.external_attr = 0o100755 << 16
-    zf.writestr(zi, open(exe, 'rb').read())
-    zf.write(plist, 'Payload/SwitchToHyperOS.app/Info.plist')
-    zf.writestr('Payload/SwitchToHyperOS.app/AppIcon60x60@2x.png', make_icon_png(120))
-    zf.writestr('Payload/SwitchToHyperOS.app/AppIcon60x60@3x.png', make_icon_png(180))
-PY
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
 cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
@@ -263,7 +234,7 @@ printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/db/m2v\n' >> "$T/etc/var.skel"
 mkdir -p "$T/var/hakios_sapd"
 printf 'http://127.0.0.1:6969\n' > "$T/var/hakios_sapd/anisette_url.txt"
-printf 'd\t755\t0\t0\t/private/var/hakios_sapd\nd\t700\t0\t0\t/private/var/hakios_sapd/adi\nF\t644\t0\t0\t/private/var/hakios_sapd/anisette_url.txt\t/private/var/hakios_sapd/anisette_url.txt\nd\t755\t501\t501\t/private/var/hakios\nd\t755\t501\t501\t/private/var/hakios/fairplay\n' >> "$T/etc/var.skel"
+printf 'd\t755\t0\t0\t/private/var/hakios_sapd\nd\t700\t0\t0\t/private/var/hakios_sapd/adi\nF\t644\t0\t0\t/private/var/hakios_sapd/anisette_url.txt\t/var/hakios_sapd/anisette_url.txt\nd\t755\t501\t501\t/private/var/hakios\nd\t755\t501\t501\t/private/var/hakios/fairplay\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
 # every application (below)
 cat > "$T/etc/inject.conf" <<'CONF'
@@ -275,6 +246,8 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-installer.dylib SpringBoard
 /hakios/lib/libhakios-homescreen.dylib SpringBoard
 /hakios/lib/libhakios-tweakprefs.dylib Preferences
+/hakios/lib/libhakios-sirilook.dylib SpringBoard Preferences Siri SystemVoiceAssistant
+/hakios/lib/libhakios-sirilook-settings.dylib Preferences
 /hakios/lib/libhakios-passcode.dylib SpringBoard Preferences
 /hakios/lib/libhakios-faceid.dylib SpringBoard Preferences
 /hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences
@@ -900,14 +873,14 @@ mkdir -p "$T/share/tweaks-icon"
 cp "$RN/userland/tweaks-icon/"tweak*.png "$T/share/tweaks-icon/"
 # (2026-12-20) and the picture of the GitHub row below it
 mkdir -p "$T/share/port-icon"
-cp "$RN/userland/port-icon/"github*.png "$T/share/port-icon/"
+cp "$RN/userland/port-icon/"*.png "$T/share/port-icon/"
 # (2026-12-17) the package manager's prefix: the programs its tweaks name listed for init's next boot, its packages' launch
 # daemons started, both again whenever a package changes them (components/tweaks/jbsetup.c; nothing without a prefix or
 # with notweaks=1)
 { echo "/hakios/bin/jbsetup boot &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # Auto-enable SM8850 Apple USB Mode 1 (0x05AC:0x12A8) + hakios-usbmuxd after boot settles
 cat > "$T/bin/usb-autostart.sh" <<'USBEOF'
-#!/hakios/bin/sh
+#!/var/jb/bin/sh
 export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/sbin:/sbin:/usr/bin:/bin
 mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records
 touch /private/var/hakios/lockdown_loopback_selftest
@@ -917,7 +890,7 @@ sysctl -w kern.hakios.usb_enable=2 || exit 0
 exec /hakios/bin/hakios-usbmuxd
 USBEOF
 chmod 755 "$T/bin/usb-autostart.sh"
-{ echo "/hakios/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/var/jb/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 if [ -x "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ]; then
 	{ echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 fi
@@ -965,7 +938,8 @@ fi
 # await AppDistributor.shouldShowAppInstallationSettings(), leaving Settings > Apps blank.
 cat > "$T/bin/settings-apps-fix.sh" <<'APPSFIXEOF'
 #!/hakios/bin/sh
-# 等待 /var/jb 挂载完成并找到可用的 launchctl（iOS 27 原生无 /bin/launchctl）
+# waits for /var/jb and its launchctl (iOS 27 has no /bin/launchctl)
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin
 LCTL=""
 i=0
 while [ $i -lt 30 ]; do
@@ -981,7 +955,7 @@ while [ $i -lt 30 ]; do
 done
 if [ -n "$LCTL" ]; then
 	sleep 3
-	"$LCTL" remove com.apple.managedappdistributiond 2>/dev/null || true
+	"$LCTL" remove com.apple.managedappdistributiond 2>/dev/null && echo "settings-apps: managedappdistributiond off" || echo "settings-apps: managedappdistributiond was not running"
 	killall -9 managedappdistributiond 2>/dev/null || true
 	if [ -f /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist ]; then
 		if ! "$LCTL" list 2>/dev/null | grep -q 'com\.apple\.ScreenTimeAgent$'; then
@@ -1111,7 +1085,7 @@ if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then
 	mkdir -p "$T/var/hakios"
 	install -m 0600 "$ENROLLMENT_SNAPSHOT" "$T/var/hakios/enrollment.snapshot"
 	printf 'd\t755\t0\t0\t/private/var/hakios\n' >> $T/etc/var.skel
-	printf 'f\t600\t0\t0\t/private/var/hakios/enrollment.snapshot\t/var/hakios/enrollment.snapshot\n' >> $T/etc/var.skel
+	printf 'F\t600\t0\t0\t/private/var/hakios/enrollment.snapshot\t/var/hakios/enrollment.snapshot\n' >> $T/etc/var.skel
 fi
 # (ios-hyper) settings iOS itself changes later are put in place only where the phone has none yet ("F": /private/var is
 # kept on the flash between boots; "f" would put the image's copy back at every boot, init/init.c)

@@ -49,6 +49,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -923,6 +924,15 @@ capture_init(void)
 	camera = access("/dev/hakios-camera", F_OK) == 0;
 	if (torch < 0 && !camera) {
 		return;                 /* neither a flashlight (torch=3) nor a camera (cam=5) in the kernel: Apple's code */
+	}
+	/*
+	 * The picture the GPU makes is copied out of its memory by the processor (gpu_isp.c). Turnip maps that memory uncached unless
+	 * asked, and reading it so was most of the time a preview frame took; cached, with the refresh metal2vulkan does around every
+	 * command buffer, it is quick (lakemonth's find). Read once, at the first mapping, so set before Metal is there.
+	 * The file /private/var/tmp/camera-gpu-wc keeps it as it was, to compare.
+	 */
+	if (camera && access("/private/var/tmp/camera-gpu-wc", F_OK) != 0) {
+		setenv("TU_CACHED_MAP", "1", 0);
 	}
 	_dyld_register_func_for_add_image(image_added);
 }

@@ -2289,8 +2289,9 @@ hm_m2v_missing(const char *class, const char *selector)
 /* (2026-12-25, #27) ScreenshotServicesService: a screenshot's preview and its Markup page. Without a device it aborted as soon as
  * the screenshot was taken (PencilKit's PKMetalResourceHandler: no function "paint_kernel", setComputeFunction: with nil). The
  * other one is Markup in Photos and Files. */
+/* (2026-12-26) IntelligentLight: draws the light around the screen while Siri listens (siri_look=1). */
 #define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.MapKit.SnapshotService,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"\
-        "ScreenshotServicesService,MarkupPrivateExtension,SpringBoard,Siri,SystemVoiceAssistant," HM_POSTERS
+        "ScreenshotServicesService,MarkupPrivateExtension,SpringBoard,Siri,SystemVoiceAssistant,IntelligentLight," HM_POSTERS
 
 /*
  * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,

@@ -68,7 +68,7 @@ echo "PHONE_PULL=$HOME/ios-hyper-phone"              >> ios-hyper.conf
 | 视频 | 通过软件解码（FFmpeg）播放 H.264 和 HEVC 视频 |
 | 文件 | “文件” App，支持持久存储（“我的 iPhone”）和“最近删除” |
 | App | 已解密的 IPA 可直接安装：在主屏幕编辑模式（图标抖动时）中有安装选项 |
-| App Store | Apple 官方的 App Store，可用你的 Apple 账户正常下载和安装 App。需要一个注册文件（enrollment snapshot，见指南） |
+| App Store | Apple 官方的 App Store、账户页面和登录，可用你的 Apple 账户下载和安装 App。下载时需要再登录一次（仅一次）；受保护的 App 需要解密密钥（见[指南](Documentation/appleid-setup-guide.md)） |
 | iCloud | 通过本地 USB 桥接，借助机主的 Mac 连接 Apple 账户，在“设置”中进行原生 iCloud 登录 |
 
 ## 游戏
@@ -87,8 +87,6 @@ Metal 经由 metal2vulkan，OpenGL ES 经由 zink。以下四款游戏都能以�
 ## 尚未支持
 
 - Siri 和 Apple 智能。
-- iOS 运行时通过 USB 连接电脑。
-- 电池电量百分比是根据电池电压估算的（充电状态和数据线插拔显示正确）。
 - 计步器、NFC 读卡器。
 - 隔空投送、CarPlay
 - 触控 ID
