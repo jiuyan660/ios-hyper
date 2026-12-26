@@ -156,7 +156,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # /dev/hakios-camera (components/camera/src/inject_capture.c; the capture device and its picture processor are 16.5's,
 # components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: HAKIOS_IOS27)
 # (2026-12-01) + gpu_isp.c: the preview made on the GPU (its kernel's metallib in gisp_metallib.h, work/gpuisp/mk-kernel.sh)
-$DYN -O2 -DHAKIOS_IOS27 -I"$RN/../components/camera/src" -I"$RN/.." -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
+$DYN -O2 -DHAKIOS_IOS27 -I"$RN/../components/camera/src" -I"$RN/.." -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation -framework CoreGraphics \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -framework Metal -lobjc -o "$O/libhakios-capture.dylib" \
 	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" \
 	"$RN/../components/camera/src/gpu_isp.c"

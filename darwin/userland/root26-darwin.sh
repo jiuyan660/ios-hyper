@@ -699,12 +699,14 @@ echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences"
 # Settings > General > iPhone Storage: disabled locally (2026-12-22) because spaceattributiond's full
 # fts_open walk of 120k+ nodes in /private/var starves ramfs's global rm_lock and causes 10s+ I/O stalls.
 # echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
-# cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
-# components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
-echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
 # (2026-12-01) software H.264/HEVC for VideoToolbox (FFmpeg, components/video/src/videodec.c) where video is decoded
 # (2026-12-21) + replayd: the H.264 encoder screen recordings are written with (vtparavirt.c, openh264)
-echo "/hakios/lib/libhakios-videodec.dylib mediaplaybackd videocodecd mediaparserd com.apple.WebKit.GPU com.apple.WebKit.WebContent Photos assetsd photoanalysisd mediaanalysisd replayd" >> $T/etc/inject.conf
+# (2026-12-26) + cameracaptured: Camera's videos, by the same encoder
+echo "/hakios/lib/libhakios-videodec.dylib mediaplaybackd videocodecd mediaparserd com.apple.WebKit.GPU com.apple.WebKit.WebContent Photos assetsd photoanalysisd mediaanalysisd replayd cameracaptured" >> $T/etc/inject.conf
+# cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
+# components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
+# After videodec: this one registers an encoder, and VideoToolbox then asks once, for good, whether videodec's bridge is there.
+echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
 # Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
 # (2026-12-01) our pages under the App Store's own tab bar (components/store/storepages.m)

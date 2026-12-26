@@ -158,6 +158,25 @@ tags yet, so the current work is one section.
   Leave the switches on that page alone: they are Apple's own and could start Apple's sign-up with your Apple ID.
 - Wi-Fi: some routers make the Wi-Fi chip announce a block-ack session right after the phone joins. The driver took that notice for
   an error and Wi-Fi went down. It is accepted now. Found and fixed by lakemonth.
+- Camera: videos are saved again. Camera asked for HEVC, which here is Apple's software encoder: its first picture came seconds
+  after the recording began, and the file was never finished. Videos are now H.264, by the encoder screen recording uses.
+  The file `/private/var/tmp/camera-hevc` turns this off.
+- Camera opens much faster
+- Camera videos play from start to end
+- Photos show the same area as the preview
+- OpenGL games run faster: the GPU puts each picture on the screen itself (Minecraft: about 48 to 60 frames a second on a Xiaomi
+  17 Pro Max). `gl_direct=0` turns this off.
+- Photos: the helper that converts pictures no longer crashes
+- Rear screen, new (by lakemonth, #34): moving lyrics over the song's cover, a charging page, a focus timer, light and dark as on the front,
+  brightness by the room's light, and a screenshot with a three-finger swipe down. Texts are English, or Chinese on a phone set to Chinese.
+  Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
+  /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
+- Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
+  nx789j-hakios-ios26).
+- Metal: PUBG Mobile, Call of Duty: Mobile and Genshin Impact draw again: depth and stencil in two textures, a pass that reads its own
+  depth, and shaders of older compilers.
+- The Dynamic Island and the status bar sit 2 points higher, closer to the camera (by lakemonth, #33). A height you set yourself now
+  applies to the status bar in apps too.
 
 ## 2026-12-24
 
