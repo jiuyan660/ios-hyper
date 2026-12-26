@@ -424,6 +424,7 @@ echo "  job com.ioshyper.faceunlockd"
 # bluetoothd is kept alive as Apple's job says (mkjobs.py takes it out): it ends with status 0 where there is no Bluetooth,
 # so that nothing is started over and over without the controller. com.ioshyper.btkick starts it once the controller is up.
 [ -f "$J/com.apple.BlueTool.plist" ] || cp "$IOS/rootfs/System/Library/LaunchDaemons/com.apple.BlueTool.plist" "$J/"
+[ -f "$J/com.apple.BTServer.avrcp.plist" ] || cp "$IOS/rootfs/System/Library/LaunchDaemons/com.apple.BTServer.avrcp.plist" "$J/"
 cp "$RN/../components/bluetooth/com.ioshyper.btkick.plist" "$J/com.ioshyper.btkick.plist"
 # (the native Metal probe, off without the boot arg metal8=: EXTRA_BIN=.../hakios-metal-gen8 puts its program in)
 [ -n "${EXTRA_BIN:-}" ] && cp "$RN/../components/metal/plugin/com.ioshyper.metal8.plist" "$J/com.ioshyper.metal8.plist"
@@ -934,6 +935,22 @@ with open(sys.argv[2], 'wb') as f:
 PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  ScreenTime: com.apple.ScreenTimeAgent registered via jbsetup job (with libhakios-screentime.dylib)"
+fi
+# AirPods / Bluetooth AVRCP remote control (play/pause/next/prev): mkjobs.py omits
+# com.apple.BTServer.avrcp.plist (filename doesn't match "bluetooth"), so bluetoothd fails
+# SendCommand with "Connection invalid". Register it via jbsetup job so it works in boot_b
+# without rebuilding system27.apfs (jbsetup skips safely if a future system image includes it).
+if [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.BTServer.avrcp.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.BTServer.avrcp.plist" "$T/LaunchDaemons/com.apple.BTServer.avrcp.plist" <<'AVRCPPY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+job['ThrottleInterval'] = 10
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+AVRCPPY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.BTServer.avrcp.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  Bluetooth AVRCP: com.apple.BTServer.avrcp registered via jbsetup job"
 fi
 # Runtime Settings > Apps fix & ScreenTime fallback (works without reflashing the read-only DSU system volume):
 # com.apple.managedappdistributiond hangs at startup and blocks InstalledApps.settings'

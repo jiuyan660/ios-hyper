@@ -38,6 +38,7 @@ static void install_retry(void);        /* the 429 retry for the catalog (below,
 #define ITEMS_KEY @"HakiosStoreItems2"      /* App Store defaults: bundle ID -> item ID ("" = not in the store) */
 
 #define STATUS_INSTALLED   0x4ULL
+#define STATUS_UPDATE      0x8ULL           /* -[ASDApp isUpdateAvailable] is this bit */
 #define STATUS_PLACEHOLDER 0x80ULL
 #define STATUS_STORE_APP   0x100ULL
 
@@ -290,6 +291,27 @@ app_record(NSString *bid)
 	    sel_registerName("initWithBundleIdentifier:allowPlaceholder:error:"), bid, NO, &e);
 }
 
+/* Apple's public record of the installed apps (look_for_updates), and whether it has a later version than INSTALLED for this iOS */
+static NSMutableDictionary<NSString *, NSDictionary *> *in_store;
+
+static BOOL
+is_newer(NSString *bid, NSString *installed)
+{
+	NSDictionary *app;
+
+	@synchronized (running) {
+		app = in_store[bid];
+	}
+	NSString *latest = app[@"version"], *needs = app[@"minimumOsVersion"];
+
+	if (![latest isKindOfClass:NSString.class] || ![installed isKindOfClass:NSString.class] || installed.length == 0) return NO;
+	if ([needs isKindOfClass:NSString.class] &&
+	    [needs compare:UIDevice.currentDevice.systemVersion options:NSNumericSearch] == NSOrderedDescending) {
+		return NO;
+	}
+	return [latest compare:installed options:NSNumericSearch] == NSOrderedDescending;
+}
+
 static id
 make_app(NSString *bid, NSString *item, NSString *name, unsigned long long status, NSProgress *progress)
 {
@@ -308,6 +330,11 @@ make_app(NSString *bid, NSString *item, NSString *name, unsigned long long statu
 		set_value(a, @"executablePath", [(NSURL *)value_of(rec, @"executableURL") path]);
 		set_value(a, @"bundleShortVersion", value_of(rec, @"shortVersionString"));
 		set_value(a, @"bundleVersion", value_of(rec, @"exactBundleVersion") ?: value_of(rec, @"bundleVersion"));
+		if (item.length && is_newer(bid, value_of(rec, @"shortVersionString"))) {
+			((void (*)(id, SEL, unsigned long long))objc_msgSend)(a, sel_registerName("setStatus:"), status | STATUS_UPDATE);
+			set_value(a, @"updateBuyParams", [NSString stringWithFormat:
+			    @"productType=C&price=0&salableAdamId=%@&pricingParameters=SWUPD&pg=default", item]);
+		}
 		if (name.length == 0) {
 			name = value_of(rec, @"localizedName");
 		}
@@ -994,6 +1021,46 @@ lookup_items(NSArray<NSString *> *bids, void (^done)(NSDictionary *found))
 	});
 }
 
+static void sync_installed(NSString *why);
+
+/* the store's versions of BIDS, at most every 30 minutes; THEN runs when one of them is newer than what is installed */
+static void
+look_for_updates(NSArray<NSString *> *bids, dispatch_block_t then)
+{
+	static uint64_t last;
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+
+	@synchronized (running) {
+		if (bids.count == 0 || (last != 0 && now - last < 1800 * NSEC_PER_SEC)) return;
+		last = now;
+	}
+	NSString *query = [@"bundleId=" stringByAppendingString: [[bids componentsJoinedByString:@","]
+	    stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+
+	lookup_apps(query, bids.count, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
+		NSMutableDictionary *found = [NSMutableDictionary dictionary];
+		int n = 0;
+
+		for (NSDictionary *one in results) {
+			if ([one[@"bundleId"] isKindOfClass:NSString.class]) found[one[@"bundleId"]] = one;
+		}
+		@synchronized (running) {
+			if (results == nil) last = 0;
+			else in_store = found;
+		}
+		for (NSString *bid in found) {
+			NSString *have = value_of(app_record(bid), @"shortVersionString");
+
+			if (is_newer(bid, have)) {
+				n++;
+				say_get(@"update: %@ %@ -> %@", bid, have, found[bid][@"version"]);
+			}
+		}
+		say_get(@"updates: %d of %lu apps, %lu found in the store", n, (unsigned long)bids.count, (unsigned long)found.count);
+		if (n > 0) then();
+	});
+}
+
 static void
 sync_installed(NSString *why)
 {
@@ -1052,6 +1119,9 @@ sync_installed(NSString *why)
 			}
 			state_say(@"installed store apps (%@): %d of %lu user apps", why, n, (unsigned long)user.count);
 			push_state(why);
+			look_for_updates(made.allKeys, ^{
+				sync_installed(@"updates");
+			});
 		};
 		if (unknown.count == 0) {
 			apply(items);

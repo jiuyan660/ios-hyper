@@ -31,6 +31,8 @@ extern int proc_listallpids(void *buffer, int buffersize);
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <objc/message.h>
 #include <errno.h>
+#include <mach/mach_time.h>
+#include <math.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -1189,6 +1191,16 @@ static BOOL have_model(void)
 	return items.count > 0;
 }
 
+/* the processor time PID has used so far, in seconds (how much of the wait before a download is work on the phone) */
+extern int proc_pid_rusage(int pid, int flavor, void *buffer);
+static double work_of(pid_t pid)
+{
+	struct { uint8_t uuid[16]; uint64_t user, system, rest[32]; } u = { 0 };
+	mach_timebase_info_data_t t = { 0 };
+	if (proc_pid_rusage(pid, 0, &u) != 0 || mach_timebase_info(&t) != 0 || t.denom == 0) return 0;
+	return (double)(u.user + u.system) * t.numer / t.denom / 1e9;
+}
+
 /* GET BUNDLEID SIZE: download, decrypt, install. SIZE (bytes, from the catalog) only scales the download's progress. */
 static int get_app(NSString *bid, long long size)
 {
@@ -1222,7 +1234,7 @@ static int get_app(NSString *bid, long long size)
 		printf("error %s\n", HTEXTC("无法启动下载工具 ipatool", "Could not start ipatool, the download tool"));
 		return 1;
 	}
-	int st = 0, last = -1;
+	int st = 0, last = -1, lead = 1;
 	for (;;) {
 		pid_t w = waitpid(pid, &st, WNOHANG);
 		if (w == pid || (w < 0 && errno != EINTR)) break;
@@ -1237,7 +1249,7 @@ static int get_app(NSString *bid, long long size)
 		double after = -began.timeIntervalSinceNow;
 		if (!first_said && got > 0) {
 			first_said = YES;
-			say("get: the store answered, first bytes after %.1f s", after);
+			say("get: the store answered, first bytes after %.1f s (%.1f s of it work)", after, work_of(pid));
 		}
 		if (parts_now) {
 			parts_seen = YES;
@@ -1247,7 +1259,9 @@ static int get_app(NSString *bid, long long size)
 			say("get: received and joined after %.1f s (%lld MB)", after, received >> 20);
 		}
 		/* (no size from the catalog: it still moves, slower and slower) */
-		int pct = size > 0 ? (int)MIN(74, 1 + got * 73 / size) : (int)(1 + 73 * got / (got + (400ll << 20)));
+		/* before the first bytes, up to 12 %, slower and slower: a ring that stands at 1 % for ten seconds looks stuck */
+		if (!first_said) lead = 1 + (int)(11 * (1 - exp(-after / 10)));
+		int pct = lead + (int)(size > 0 ? MIN(74 - lead, got * (74 - lead) / size) : (74 - lead) * got / (got + (400ll << 20)));
 		if (pct > last) {       /* (never back: joining the parts and writing the package remove files) */
 			printf("progress %d %s\n", pct, HTEXTC("正在下载", "Downloading"));
 			last = pct;

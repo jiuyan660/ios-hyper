@@ -459,6 +459,36 @@ redraw(svg_t doc)
 	CGPathRelease(none);
 }
 
+/* Set Up Family, the row above: its symbol is wider than the gear's (30 points, 24.5 in an iPhone's list), all else is the same size */
+#define FAMILY_ICON "person.2"
+
+static void
+shrink(svg_t doc, CGFloat s)
+{
+	NSMutableArray *nodes = [NSMutableArray array], *paths = [NSMutableArray array];
+	svg_t root = svg.root(doc);
+	CGRect was = CGRectNull;
+
+	if (root == NULL) return;
+	shapes_of(root, nodes, paths, 0);
+	for (id p in paths) was = CGRectUnion(was, CGPathGetPathBoundingBox((__bridge CGPathRef)p));
+	if (nodes.count == 0 || CGRectIsNull(was)) return;
+	CGAffineTransform t = CGAffineTransformMakeTranslation(CGRectGetMidX(was), CGRectGetMidY(was));
+
+	t = CGAffineTransformTranslate(CGAffineTransformScale(t, s, s), -CGRectGetMidX(was), -CGRectGetMidY(was));
+	for (NSUInteger i = 0; i < nodes.count; i++) {
+		CGPathRef small = CGPathCreateCopyByTransformingPath((__bridge CGPathRef)paths[i], &t);
+		svg_t p = svg.with_path(small);
+
+		if (p != NULL) {
+			svg.set_path([nodes[i] pointerValue], p);
+			svg.release_path(p);
+		}
+		CGPathRelease(small);
+	}
+	hakios_say(@"key: the family symbol made smaller, %lu outline(s)", (unsigned long)nodes.count);
+}
+
 static void
 install_icon(void)
 {
@@ -490,14 +520,16 @@ install_icon(void)
 		if (doc == NULL) return doc;
 		NSString *n = ((id (*)(id, SEL))objc_msgSend)(self, name);
 
-		if (![n isKindOfClass:NSString.class] || ![n hasPrefix:@ROW_ICON]) return doc;
-		if (![n isEqualToString:@ROW_ICON] && ![n isEqualToString:@ROW_ICON ".svg"]) return doc;
+		if (![n isKindOfClass:NSString.class]) return doc;
+		BOOL key = [n isEqualToString:@ROW_ICON] || [n isEqualToString:@ROW_ICON ".svg"];
+		if (!key && ![n isEqualToString:@FAMILY_ICON] && ![n isEqualToString:@FAMILY_ICON ".svg"]) return doc;
 		@synchronized (c) {
 			id d = (__bridge id)doc;
 
 			if (objc_getAssociatedObject(d, &done) == nil) {
 				objc_setAssociatedObject(d, &done, @YES, OBJC_ASSOCIATION_RETAIN);
-				redraw(doc);
+				if (key) redraw(doc);
+				else shrink(doc, 0.82);
 			}
 		}
 		return doc;
