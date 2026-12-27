@@ -1022,6 +1022,23 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 -
  	bsd_scale_setup(scale);
  }
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7386,6 +7386,13 @@ PROC_CROSSED_HIGH_WATERMARK__SEND_EXC_RESOURCE_AND_SUSPEND(int max_footprint_mb,
+ 		if (disable_exc_resource_during_audio && audio_active && task->task_jetsam_realtime_audio) {
+ 			printf("process %s[%d] crossed memory high watermark (%d MB); EXC_RESOURCE "
+ 			    "suppressed due to audio playback.\n", procname, pid, max_footprint_mb);
++		} else if (max_footprint_mb >= 1024) {
++			/*
++			 * Wave-68: suppress multi-GB EXC_RESOURCE corpse fork on no-swap iOS
++			 * so crossing soft HWM never doubles compressor pressure.
++			 */
++			printf("process %s[%d] crossed memory high watermark (%d MB); EXC_RESOURCE "
++			    "corpse fork suppressed (>=1024 MB)\n", procname, pid, max_footprint_mb);
+ 		} else {
+ 			task_enqueue_exception_with_corpse(task, EXC_RESOURCE,
+ 			    code, EXCEPTION_CODE_MAX, NULL, FALSE);
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c

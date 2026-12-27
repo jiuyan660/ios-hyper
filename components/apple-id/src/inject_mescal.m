@@ -26,6 +26,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -366,6 +367,66 @@ pat_image_added(const struct mach_header *header, __unused intptr_t slide)
 	}
 }
 
+/*
+ * THE TEST GROUPS ("TREATMENTS"), refused at once. For its usage reports the App Store asks which of Apple's
+ * A/B test groups this device is in: -[AMSTreatmentStore treatmentsForAreas:...] and the methods beside it ask
+ * amsengagementd and wait for it, 3 seconds at most. Here amsengagementd takes the question and never answers,
+ * and a page is not shown before its report's fields are known: 3 seconds a question, two in a row before the
+ * first page (measured on two openings: 8.4 s to the first page, 6 of them this).
+ *
+ * All of them get the service from -[AMSTreatmentStore _treatmentStoreService], a promise. It has failed
+ * already here: the callers do what they did after the 3 seconds, without the wait.
+ */
+static id
+new_treatment_service(id self, SEL cmd)
+{
+	static atomic_int told;
+	NSError *error = [NSError errorWithDomain:@"AMSErrorDomain" code:0 userInfo:@{
+		NSLocalizedDescriptionKey: @"The treatment store is not available on this device" }];
+
+	(void)self, (void)cmd;
+	if (atomic_fetch_add(&told, 1) < 2) {
+		say("hakios: mescal: %s: the test groups are asked for: refused at once\n", getprogname());
+	}
+	return ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("AMSPromise"),
+	    sel_registerName("promiseWithError:"), error);
+}
+
+static void
+hook_treatments(void)
+{
+	Class store = objc_getClass("AMSTreatmentStore"), promise = objc_getClass("AMSPromise");
+	Method method = store != Nil ? class_getInstanceMethod(store, sel_registerName("_treatmentStoreService")) : NULL;
+
+	if (method == NULL || promise == Nil ||
+	    class_getClassMethod(promise, sel_registerName("promiseWithError:")) == NULL) {
+		say("hakios: mescal: -[AMSTreatmentStore _treatmentStoreService] not found\n");
+		return;
+	}
+	method_setImplementation(method, (IMP)new_treatment_service);
+}
+
+/*
+ * sapd's handshake with Apple takes about 2 seconds. sapd tries it when it starts, before the Wi-Fi is up, so
+ * it was the first page of the App Store that waited for it. One signature nobody uses, asked for by appstored
+ * once the network is there, and the first page finds the signer ready. No more tries after 5 minutes.
+ */
+static void
+warm_sapd(int tries)
+{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (tries == 0 ? 3 : 10) * (int64_t)NSEC_PER_SEC),
+	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		uint8_t bytes[20] = { 0 };
+		CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+
+		if (sapd_sign([NSData dataWithBytes:bytes length:sizeof(bytes)]).length > 0) {
+			say("hakios: mescal: sapd is ready (try %d, %.1f s)\n", tries + 1, CFAbsoluteTimeGetCurrent() - start);
+		} else if (tries < 30) {
+			warm_sapd(tries + 1);
+		}
+	});
+}
+
 __attribute__((constructor))
 static void
 hakios_mescal_init(void)
@@ -479,6 +540,10 @@ hakios_mescal_init(void)
 		} else {
 			say("hakios: mescal: -[AMSMescalSession signData:bag:] not found\n");
 		}
+	}
+	hook_treatments();
+	if (name != NULL && strcmp(name, "appstored") == 0) {
+		warm_sapd(0);
 	}
 	_dyld_register_func_for_add_image(pat_image_added);    /* also called for every image already there */
 }

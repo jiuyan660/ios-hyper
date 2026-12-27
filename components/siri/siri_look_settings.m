@@ -1,5 +1,5 @@
 /*
- * libhakios-sirilook-settings: the Settings side of siri_look=1 (siri_look.m). The Siri row takes iOS 27's own "siri-intelligence"
+ * libhakios-sirilook-settings: the Settings side of siri_look.m. The Siri row takes iOS 27's own "siri-intelligence"
  * icon in place of the classic one, and the Siri page is told that the later Siri is available, so it shows its new form.
  * Nothing is written, and no other program sees these answers. The page's own switches are Apple's: they are not handled here.
  */
@@ -54,7 +54,7 @@ say(NSString *text)
 	}
 }
 
-/* boot-arg siri_look=1 */
+/* boot-arg siri_look=0 leaves it out */
 static BOOL
 asked_for(void)
 {
@@ -62,7 +62,7 @@ asked_for(void)
 	size_t size = sizeof(args) - 2;
 
 	args[0] = ' ';
-	return sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) == 0 && strstr(args, " siri_look=1") != NULL;
+	return sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) != 0 || strstr(args, " siri_look=0") == NULL;
 }
 
 static void

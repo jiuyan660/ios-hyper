@@ -180,7 +180,30 @@ tags yet, so the current work is one section.
 - App Store shows Update for installed apps
 - Family icon on the App Store account page matches the others
 - App Store download circle moves from the start
+- Wi-Fi: networks with an odd announcement are no longer left out of the list (a possible fix for 5 GHz at 160 MHz, #32)
+- Waking the phone with a tap or by raising it can no longer leave the side button stuck
+- A storage helper of iOS is no longer started again every 10 seconds
+- Battery usage in Settings, and battery health from the battery's own chip; the first usage can take about 20 minutes to show (by jiuyan660, #37)
+- Wi-Fi: 160 MHz channels, 5 GHz channels 36 to 64, 5 GHz first when both bands share one name, less polling when idle (by jiuyan660, #36)
 - AirPods and Bluetooth headsets control playback: play, pause, next and previous song (by lakemonth, #35)
+
+## 2026-12-27
+
+- iOS starts with all 8 cores by default. If it ever hangs, hold the side button for 15 seconds; build with `CORES=7` to leave one
+  core to the loader, which resets a hang by itself and keeps the live log over USB
+- Siri has iOS 27's Apple Intelligence look by default (`siri_look=0` turns it off)
+- The App Store opens its pages much faster: it no longer waits 3 seconds, twice before the first page, for Apple's test groups,
+  which nothing answers here, and its signer is made ready as soon as the Wi-Fi is up
+- An app that uses the GPU no longer ends at an HDR picture (Files did, when it was given the GPU): iOS turns such pictures into
+  normal ones on the CPU
+- Files: Recently Deleted opens straight on its list, without Apple's "Content Unavailable" message showing for a moment first
+- Files shows document icons on their page, with the zipper, the "?" and the file type, in Recently Deleted too
+- Every installed app can use OpenGL, not just a few games. OpenGL also takes the camera's picture formats now (not tested in a
+  camera app yet)
+- New GitHub icon in Settings
+- The card for AirPods opened beside the phone (without the pictures, unless Apple's files for them are on the phone)
+- Settings > General > iPhone Storage lists the installed apps and their sizes
+- Every program can use the GPU, not just a list of them, but three that work better without it
 
 ## 2026-12-24
 

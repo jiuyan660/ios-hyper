@@ -420,7 +420,8 @@ my_ph5(id self, SEL sel, id desc, BOOL mark, id fallback, id reference, long var
  * store is emptied; every icon is then drawn again, the graphic ones through the fix. (11-24: this boot's Settings got
  * its empty Wi-Fi, Battery ... icons in 0 ms, from the store.)
  */
-#define ICON_FIX 4      /* (3: the symbols drawn here at their container recipe's size, 11-24; 4: Music's 27.2 icon, 12-07) */
+#define ICON_FIX 5      /* (3: the symbols drawn here at their container recipe's size, 11-24; 4: Music's 27.2 icon, 12-07; 5: the
+                         * paper of a document's icon, 12-27) */
 #define ICON_STORE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
 /* (beside the store, where the agent writes: in its own Caches directory the stamp was never written, 11-24, and the
  * store was emptied at every start of the agent) */
@@ -543,6 +544,43 @@ music_icon_hooks(void)
 	    access(MUSIC_CAR_NEW, R_OK) == 0 ? "27.2 catalog present" : "NO 27.2 catalog");
 }
 
+/*
+ * (2026-12-27) The paper of a document's icon was missing everywhere: only its label, or a "?", showed. iOS 27 keeps the paper
+ * (IconFoundation's Assets.car: document/solarium_ios/page and page-fold) for wide-colour displays alone, and asks for it with the
+ * device's own colour range, which here is sRGB: "Failed to find a icon resources with named: document/solarium_ios/page". A picture
+ * that is not there for this display is asked for again as the wide-colour one (it is grey: nothing changes but that it is found).
+ */
+@protocol HKNamedImage
+- (CGImageRef)image;
+- (double)scale;
+@end
+static IMP orig_res_image;
+
+static id
+my_res_image(id self, SEL sel, NSString *name, double scale)
+{
+	id found = ((id (*)(id, SEL, NSString *, double))orig_res_image)(self, sel, name, scale);
+	SEL wide = sel_registerName("imageWithName:scaleFactor:displayGamut:layoutDirection:"), cat = sel_registerName("catalog");
+	static int said;
+
+	if (found != nil || ![self respondsToSelector:cat]) {
+		return found;
+	}
+	id catalog = ((id (*)(id, SEL))objc_msgSend)(self, cat);
+	if (![catalog respondsToSelector:wide]) {
+		return nil;
+	}
+	id<HKNamedImage> named = ((id (*)(id, SEL, NSString *, double, long, long))objc_msgSend)(catalog, wide, name, scale, 1, 0);
+	CGImageRef image = [(id)named respondsToSelector:@selector(image)] ? [named image] : NULL;
+	if (said++ < 8) {
+		say("%s: not there for this display; the wide-colour one %s", name.UTF8String ?: "?", image != NULL ? "taken" : "is not there either");
+	}
+	if (image == NULL) {
+		return nil;
+	}
+	return [(id<HKIFImageInit>)[objc_getClass("IFImage") alloc] initWithCGImage:image scale:[named scale]];
+}
+
 __attribute__((constructor)) static void
 hakios_iconagent_init(void)
 {
@@ -554,6 +592,9 @@ hakios_iconagent_init(void)
 		empty_icon_store_once();
 		music_icon_hooks();
 	}
+	BOOL paper = replace(objc_getClass("ISAssetCatalogResource"), sel_registerName("imageWithName:scale:"), (IMP)my_res_image,
+	    &orig_res_image, NO);
+	say("wide-colour pictures where there is no other: %s", paper ? "yes" : "NOT FOUND");
 	char got[200] = "";
 	for (int k = 0; k < STAGES; k++) {
 		if (replace(objc_getClass(stage_class[k]), sel_registerName("imageForSize:scale:"), stage_mine[k], &stage_orig[k], NO)) {

@@ -38,8 +38,9 @@ Taken from the NX789J port of chashaochang on GitHub (at `c864744252b1`), with o
 Public License 2.0 (`LICENSES/other/MPL-2.0`), that project's own licence, file by file:
 
 - `drivers/iokit/MiniM2Scaler.cpp`; the surfaces outside the kernel's own memory in `drivers/iokit/MiniIOSurface.cpp`
-- `components/store/appstore_corner_fix.c`, `components/power/battery_health.m`, `components/power/battery_health_core.h`; the
-  guards against a missing path and a missing CarPlay service in `components/settings/tweak_prefs.m`
+- `components/store/appstore_corner_fix.c`, `components/power/battery_health.m`, `components/power/battery_health_core.h`; the way to
+  have AirPods judged near without a U1 chip in `components/bluetooth/airpods_card.m`, and the idea of
+  `components/storage/storage_page.m`; the guards against a missing path and a missing CarPlay service in `components/settings/tweak_prefs.m`
 
 `components/metal/plugin/plugin/mtlb_llvm35_upgrade.c` and `.h` are of the nx789j-hakios-plus contributors, MIT
 (`LICENSES/other/nx789j-hakios-plus.MIT`). The rates kept by the Wi-Fi driver (`external/ath12k/build.sh`, piece 44) follow its

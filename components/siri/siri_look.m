@@ -1,6 +1,6 @@
 /*
  * libhakios-sirilook: iOS 27's own Apple Intelligence look (the light around the edge, the wave) with today's Siri behind it.
- * Off unless the boot line has siri_look=1. SpringBoard, Siri, SystemVoiceAssistant and Settings are then told that the "system
+ * On unless the boot line has siri_look=0. SpringBoard, Siri, SystemVoiceAssistant and Settings are then told that the "system
  * assistant experience" is there and on. It is the look only: no model comes with it and the answers stay the classic Siri's.
  * The later Siri ("Linwood"), which needs Apple's models, stays off, and the daemons that talk to Apple read the real values.
  */
@@ -44,7 +44,7 @@ say_once(NSString *key, NSString *what)
 	}
 }
 
-/* boot-arg siri_look=1 */
+/* boot-arg siri_look=0 leaves it out */
 static BOOL
 asked_for(void)
 {
@@ -52,7 +52,7 @@ asked_for(void)
 	size_t size = sizeof(args) - 2;
 
 	args[0] = ' ';
-	return sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) == 0 && strstr(args, " siri_look=1") != NULL;
+	return sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) != 0 || strstr(args, " siri_look=0") == NULL;
 }
 
 static NSString *

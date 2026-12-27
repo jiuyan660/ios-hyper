@@ -300,6 +300,7 @@ hakios_files_trash_url(void)
 void hakios_files_screen_appeared(id vc);
 void hakios_files_sweep(const char *why);
 void hakios_files_icons_start(void);
+void hakios_files_screen_start(void);
 
 static void (*orig_did_appear)(id, SEL, BOOL);
 static void
@@ -310,6 +311,7 @@ my_did_appear(id self, SEL _cmd, BOOL animated)
 
 	orig_did_appear(self, _cmd, animated);
 	@try {
+		hakios_files_screen_start();
 		hakios_files_screen_appeared(self);
 	} @catch (NSException *e) {
 		tsay("screen: our Recently Deleted threw %s", e.reason.UTF8String ?: "?");
@@ -350,6 +352,7 @@ trash_view_start(void)
 		orig_did_appear = (void (*)(id, SEL, BOOL))method_setImplementation(m, (IMP)my_did_appear);
 		tsay("probe: screens are logged (from launch)");
 	}
+	hakios_files_screen_start();
 	/* (12-03) Apple's lists' file icons: made whole (trash_screen.m) -- now, and again if its framework was not in yet */
 	hakios_files_icons_start();
 	for (int half = 3; half <= 6; half += 3) {

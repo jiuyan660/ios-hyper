@@ -16,8 +16,8 @@
 
 ## Files from your Mac
 
-This port has no Secure Enclave and no factory certificate, so signing in to an Apple ID and downloading from the App Store
-need credentials from **your own** Mac.
+This port has no Secure Enclave and no factory certificate, so opening protected App Store apps and iCloud's push
+messages need credentials from **your own** Mac. Signing in does not.
 
 > [!WARNING]
 > Never share `enrollment.snapshot` or `apns_identity.p12`. Credentials used by several people can get the account locked.

@@ -215,6 +215,48 @@ offered(unsigned wide)
 	CHECK(he != NULL && !!(he[9] & 4) == wide, "HE's 80 MHz offered");
 }
 
+/* one beacon heard during a scan on 5180 MHz: its elements are BODY; how many networks the scan then has */
+static unsigned
+hear(const char *what, const char *body, unsigned length)
+{
+	static union { uint32_t aligned; unsigned char b[1024]; } packet;
+	unsigned char *p = packet.b + 4, *frame = p + 72 + 4;
+	unsigned bytes = 36 + length, padded = (bytes + 3) & ~3u;
+#define PUT(at, value) do { uint32_t v_ = (value); memcpy(at, &v_, 4); } while (0)
+
+	now_testing = what;
+	memset(&wmi, 0, sizeof(wmi)); memset(&packet, 0, sizeof(packet));
+	htc.ops.now_us = t_now; wmi.htc = &htc; wmi.ops.log = t_log;
+	wmi.ready = wmi.scan_active = wmi.scan_sent = wmi.channel_count = 1;
+	wmi.radio = (PeachWmiRadio){ .valid = 1, .pdev = 1, .bands = 3 };
+	wmi.channels[0].frequency = 5180;
+	PUT(packet.b, 0x7001);
+	PUT(p, 44u << 16 | 68); PUT(p + 20, bytes); PUT(p + 48, (uint32_t)-50); PUT(p + 64, 1); PUT(p + 68, 5180);
+	PUT(p + 72, 17u << 16 | padded);
+	frame[0] = 0x80; memset(frame + 4, 0xff, 6); memcpy(frame + 10, ap, 6); memcpy(frame + 16, ap, 6);
+	frame[32] = 100; frame[34] = 0x11;
+	memcpy(frame + 36, body, length);
+	peach_wmi_receive(&wmi, packet.b, 4 + 72 + 4 + padded);
+	CHECK(!wmi.error, "no error of the whole radio");
+	return wmi.bss_count;
+}
+#define HEAR(what, body) hear(what, body, sizeof(body) - 1)
+/* a network whose beacon is odd after its name is still a network, with the elements understood until there */
+static void
+beacons(void)
+{
+	const PeachWmiBss *b = &wmi.bss[0];
+
+	CHECK(HEAR("a good beacon", "\0\4Test\5\4\0\3\0\0") == 1 && b->ie_bytes == 12 && b->dtim_period == 3, "kept whole");
+	CHECK(HEAR("a last element that does not fit", "\0\4Test\5\4\0\3\0\0\377\40\1\2") == 1 && b->ie_bytes == 12 &&
+	    b->ssid_bytes == 4 && b->dtim_period == 3, "kept, without that element");
+	CHECK(HEAR("one byte left over", "\0\4Test\5\4\0\3\0\0\0") == 1 && b->ie_bytes == 12, "kept, without that byte");
+	CHECK(HEAR("a second name", "\0\4Test\0\5Other\5\4\0\3\0\0") == 1 && b->ssid_bytes == 4 &&
+	    !memcmp(b->ssid, "Test", 4) && b->dtim_period == 3, "kept, by its first name");
+	CHECK(HEAR("no name", "\5\4\0\3\0\0") == 0, "left out");
+	CHECK(HEAR("a name that does not fit", "\0\40Test") == 0, "left out");
+}
+
 int
 main(void)
 {
@@ -225,8 +267,21 @@ main(void)
 	join("2.4 GHz", (struct air){ 0, 0, 0, 1, 1, 1 });
 	expect(2462, 21, 21, 0); offered(0);
 
+	/* this access point's channel is 160 MHz wide: 5490-5650, its first 80 MHz are 5490-5570 */
+	join("160 MHz with HE", wide);
+	expect(5570, 20, 20, 1); offered(1);
+	CHECK(word(assoc + 24) & 0x40000000, "160 MHz for the access point");
+	CHECK(asked(255, 35)[1] == 26 && (asked(255, 35)[9] & 8), "HE's 160 MHz offered, with its rates");
+
+	a = wide; a.answers_he = 0;
+	join("160 MHz, no HE in the answer", a);
+	expect(5570, 20, 15, 1);
+
+	peach_station_max_bw = 80;
 	join("80 MHz with HE", wide);
 	expect(5530, 18, 18, 1); offered(1);
+	CHECK(!(word(assoc + 24) & 0x40000000), "not 160 MHz for the access point");
+	CHECK(asked(255, 35)[1] == 22 && !(asked(255, 35)[9] & 8), "HE's 160 MHz not offered");
 	CHECK(station.association.vht_nss == 2 && station.association.he_nss == 2, "two streams");
 	CHECK(word(assoc + 56) == 0x0f8b79b2, "the access point's VHT capabilities");
 
@@ -265,6 +320,8 @@ main(void)
 	peach_station_wide_enable = 0;
 	join("nw_pk_80=0", wide);
 	expect(5500, 16, 16, 0); offered(0);
+
+	beacons();
 
 	printf(failures ? "%d failures\n" : "a join's width, HT, VHT and HE: ok\n", failures);
 	return failures != 0;

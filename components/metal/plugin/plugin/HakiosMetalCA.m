@@ -2,7 +2,7 @@
  * (hakios) This is vcvkk's plug-in (github.com/vcvkk/darwin-redwood, branch hakios-workspace, userland/src/HakiosMetal.m
  * at eb9fdf5), the one that serves CoreAnimation's window server, with what this tree adds for it: CoreAnimation's
  * shaders chosen by pipeline (hm_bitcode_for()), QuartzCore's pipeline library given a default.metallib, stand-ins for
- * functions the library lacks (hm_stand_ins), and the device shown to the window server alone (metal_all=1: all).
+ * functions the library lacks (hm_stand_ins), and the device kept from the few programs of HM_NOT.
  * Built instead of hakios-metal's plug-in with METAL_PLUGIN=ca (userland/userland/build.sh); the library it needs comes from
  * tools/ca-metallib.py.
  */
@@ -2289,7 +2289,7 @@ hm_m2v_missing(const char *class, const char *selector)
 /* (2026-12-25, #27) ScreenshotServicesService: a screenshot's preview and its Markup page. Without a device it aborted as soon as
  * the screenshot was taken (PencilKit's PKMetalResourceHandler: no function "paint_kernel", setComputeFunction: with nil). The
  * other one is Markup in Photos and Files. */
-/* (2026-12-26) IntelligentLight: draws the light around the screen while Siri listens (siri_look=1). */
+/* (2026-12-26) IntelligentLight: draws the light around the screen while Siri listens (components/siri/siri_look.m). */
 #define HM_SHOWN        "cameracaptured,com.apple.photos.ImageConversionService,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.MapKit.SnapshotService,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"\
         "ScreenshotServicesService,MarkupPrivateExtension,SpringBoard,Siri,SystemVoiceAssistant,IntelligentLight,Camera," HM_POSTERS
 
@@ -2351,9 +2351,15 @@ hm_owner_app(void)
 	       strstr(path, ".appex/") == NULL;
 }
 
-/* whether the process NAME is shown the device: the window server, HM_SHOWN, boot-arg metal_procs=NAME,NAME, the owner's
- * apps (metal_apps=0: not those), or every process with metal_all=1. metal_not=NAME,NAME takes any but the window server
- * out again. */
+/*
+ * (2026-12-27) Every process is shown the device but these, for the reasons above: iconservicesagent draws its icons whole on the
+ * processor, MercuryPosterExtension's command buffers ran into the GPU's time limit, mediaplaybackd has no use for it.
+ */
+#define HM_NOT          "iconservicesagent,MercuryPosterExtension,mediaplaybackd,Photos"
+
+/* whether the process NAME is shown the device: all but HM_NOT and boot-arg metal_not=NAME,NAME (never the window server);
+ * metal_procs=NAME,NAME shows it to one of HM_NOT. metal_all=0: as before 12-27, HM_SHOWN and the owner's apps alone
+ * (metal_apps=0: not those either). */
 static bool
 hm_shown(const char *name)
 {
@@ -2373,10 +2379,13 @@ hm_shown(const char *name)
 	if ((at = strstr(args, "metal_not=")) != NULL && hm_listed(at + 10, name)) {
 		return false;
 	}
-	if (strstr(args, "metal_all=1") != NULL || hm_listed(HM_SHOWN, name)) {
+	if ((at = strstr(args, "metal_procs=")) != NULL && hm_listed(at + 12, name)) {
 		return true;
 	}
-	if ((at = strstr(args, "metal_procs=")) != NULL && hm_listed(at + 12, name)) {
+	if (strstr(args, "metal_all=0") == NULL) {
+		return !hm_listed(HM_NOT, name);
+	}
+	if (hm_listed(HM_SHOWN, name)) {
 		return true;
 	}
 	return strstr(args, "metal_apps=0") == NULL && hm_owner_app();
@@ -2972,6 +2981,66 @@ hmd_install(void)
  * to all (01777) is closed again; a stage someone else left in it is not this user's or root's, and the loader
  * (compiler.cpp: stageCacheLoad) passes over it and compiles the stage again.
  */
+/*
+ * (2026-12-27, #8, #39) OpenGL ES for every installed app. The layer over Mesa (components/opengl) went only into the games that
+ * inject.conf names; in any other app EAGLContext had no renderer behind it: QQ's camera ("Failed to compile vertex shader", a
+ * black preview). An app that draws has this plug-in in it, so the layer is opened from here, and only when the app makes its first
+ * OpenGL context: one that makes none carries nothing. gl_apps=0: off.
+ */
+#define HM_GL_CORE      "/hakios/lib/libhakios-openglcore.dylib"
+static IMP hm_gl_before[3];
+static const char *const hm_gl_inits[3] = { "initWithAPI:", "initWithAPI:sharegroup:", "initWithAPI:properties:" };
+
+static id
+hm_gl_init(id self, SEL sel, unsigned long api, id extra)
+{
+	static dispatch_once_t once;
+	IMP now;
+
+	dispatch_once(&once, ^{
+		void *core = dlopen(HM_GL_CORE, RTLD_NOW | RTLD_GLOBAL);       /* (its constructor puts its own methods in) */
+
+		hm_print("OpenGL: the app's first context: %s\n", core != NULL ? "the layer is open" : dlerror());
+	});
+	now = class_getMethodImplementation(objc_getClass("EAGLContext"), sel);
+	for (int i = 0; now == (IMP)hm_gl_init && i < 3; i++) {
+		if (sel == sel_registerName(hm_gl_inits[i]) && hm_gl_before[i] != NULL) {
+			now = hm_gl_before[i];  /* the layer did not open: as before */
+		}
+	}
+	return now == (IMP)hm_gl_init ? nil : ((id (*)(id, SEL, unsigned long, id))now)(self, sel, api, extra);
+}
+
+static void
+hm_gl_wait(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static bool done;
+	Class cls = objc_getClass("EAGLContext");
+
+	pthread_mutex_lock(&lock);
+	if (!done && cls != Nil) {
+		done = true;
+		for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+			const char *image = _dyld_get_image_name(i);
+
+			if (image != NULL && strstr(image, "libhakios-openglcore") != NULL) {
+				cls = Nil;      /* a game inject.conf names: there already */
+				break;
+			}
+		}
+		for (int i = 0; cls != Nil && i < 3; i++) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(hm_gl_inits[i]));
+
+			if (m != NULL) {
+				hm_gl_before[i] = method_getImplementation(m);
+				class_replaceMethod(cls, method_getName(m), (IMP)hm_gl_init, method_getTypeEncoding(m));
+			}
+		}
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 static bool
 hm_own_cache_dir(const char *dir)
 {
@@ -2992,14 +3061,20 @@ hm_own_cache_dir(const char *dir)
 	/* (hakios) the window server is shown the device, and the processes of hm_shown(): every other system client of this
 	 * image's Metal (SpringBoard through SiriUICore, mediaserverd, ...) finds pipeline libraries made for Apple's GPUs
 	 * with no default.metallib beside them and aborts, while without a device it takes the road it takes today.
-	 * Boot-arg metal_all=1: all. */
+	 * (12-27) All but HM_NOT since the libraries are there for them; metal_all=0: as it was. */
 	{
 		const char *name = getprogname();
 
 		if (!hm_shown(name)) {
-			HM_ONCE("%s is not shown the device: the window server is%s%s (metal_all=1: every process; "
-			    "metal_procs=NAME,NAME: those too)\n", name ? name : "?", HM_SHOWN[0] ? ", and " : "", HM_SHOWN);
+			HM_ONCE("%s is not shown the device (metal_procs=%s: shown)\n", name ? name : "?", name ? name : "NAME");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
+		}
+		if (hm_owner_app() && !hm_boot_arg_set("gl_apps=0")) {
+			static dispatch_once_t gl;
+
+			dispatch_once(&gl, ^{
+				hm_gl_wait();   /* (not from an objc_addLoadImageFunc: that holds the runtime's lock, which objc_getClass takes) */
+			});
 		}
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan

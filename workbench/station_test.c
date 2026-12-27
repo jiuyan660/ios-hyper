@@ -103,15 +103,16 @@ static int
 radio_join(const struct hakios_sta_join *what)
 {
 	char line[64];
+	int error = join_error;         /* before the call is told: a test that waits for it changes the answer to the next one */
 
 	snprintf(line, sizeof(line), "join:%.*s ", what->ssid_length, (const char *)what->ssid);
 	call(line);
 	usleep(join_takes_ms * 1000);
 	joined_with = *what;
-	if (join_error == 0) {
+	if (error == 0) {
 		phase = HAKIOS_STA_JOINED;
 	}
-	return join_error;
+	return error;
 }
 
 static void

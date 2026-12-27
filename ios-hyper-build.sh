@@ -167,10 +167,10 @@ step_loader() {
 
 step_boot() {
 	[ -n "${SEED:-}" ] || step_identity > /dev/null
-	# CORES=8: the kernel has core 0 too and the storage to itself (c8=12; the loader reads ufs_native=1). Nothing resets
-	# a hang then (hold Power for 15 s), and there is no live log over USB: 7 cores, the loader on core 0, unless asked
+	# all 8 cores: the kernel has core 0 too and the storage to itself (c8=12; the loader reads ufs_native=1). Nothing resets
+	# a hang then (hold Power for 15 s), and there is no live log over USB: CORES=7 leaves core 0 to the loader, for that
 	local cores="bootcpu=1 cpus=7" storage=""
-	case "${CORES:-7}" in
+	case "${CORES:-8}" in
 	7) ;;
 	8) cores="cpus=8" storage=" ufs_native=1 c8=12 ufs_ah8=5000" ;;
 	*) die "CORES=${CORES}: 7 or 8" ;;

@@ -1928,7 +1928,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		 * (a buffer named again in the same submission is not pushed out again: one 256 MB buffer of the program's own named
 		 * 8192 times would be 2 TB pushed out of the cache, with the lock every program's GPU work waits for held all along)
 		 */
-		if (b == NULL || (bos[i].flags & GPU_SUBMIT_BO_TRACK) || b->flushed == fFlushes) {
+		if (b == NULL || b->flushed == fFlushes) {
 			continue;
 		}
 		b->flushed = fFlushes;

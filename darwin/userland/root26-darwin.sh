@@ -264,6 +264,8 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweakprefs.dylib Preferences
 /hakios/lib/libhakios-sirilook.dylib SpringBoard Preferences Siri SystemVoiceAssistant
 /hakios/lib/libhakios-sirilook-settings.dylib Preferences
+/hakios/lib/libhakios-storagepage.dylib Preferences
+/hakios/lib/libhakios-airpods.dylib sharingd HeadphoneProxService SharingViewService
 /hakios/lib/libhakios-passcode.dylib SpringBoard Preferences
 /hakios/lib/libhakios-faceid.dylib SpringBoard Preferences
 /hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences
@@ -399,7 +401,7 @@ rm -f "$ENT"
 # (popsicle, GPS) locationd too: mkjobs.py's 16.5 list denies it, and without its job mkimage26.py leaves its 40 MB
 # program out as well. On demand: locsim's first message (job com.ioshyper.locsim) starts it.
 # shellcheck disable=SC2086  # (JOBS is a list of labels)
-(cd "$US" && ALLOW="audio bluetooth locationd bird ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+(cd "$US" && ALLOW="audio bluetooth locationd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
 # the IPA installer's root daemon (components/installer/installerd.m): serves the Home Screen's "Install IPA"
 cat > "$J/com.ioshyper.installerd.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -701,7 +703,7 @@ echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-snapformat.dylib PosterBoard Preferences SpringBoard CollectionsPoster EmojiPosterExtension GradientPosterExtension MercuryPosterExtension PhotosPosterProvider AegirPoster ClockPosterExtension InfographPoster AmbientPhotoFramePosterProvider AvatarPosterExtension" >> $T/etc/inject.conf
 # (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:
 # components/wallpaper/inject_heicpng.c)
-echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider PhotosPicker com.apple.photos.ImageConversionService PhotosFileProvider" >> $T/etc/inject.conf
 [ "${POSTERHOST:-1}" = 0 ] || echo "/hakios/lib/libhakios-posterhost.dylib Preferences SpringBoard PosterBoard" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
@@ -715,6 +717,8 @@ echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences"
 # Settings > General > iPhone Storage: disabled locally (2026-12-22) because spaceattributiond's full
 # fts_open walk of 120k+ nodes in /private/var starves ramfs's global rm_lock and causes 10s+ I/O stalls.
 # echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
+# meanwhile the helper sleeps: without the page it exited at once and launchd started it again every 10 s (components/storage/space_idle.m)
+echo "/hakios/lib/libhakios-spaceidle.dylib spaceattributiond" >> $T/etc/inject.conf
 # (2026-12-01) software H.264/HEVC for VideoToolbox (FFmpeg, components/video/src/videodec.c) where video is decoded
 # (2026-12-21) + replayd: the H.264 encoder screen recordings are written with (vtparavirt.c, openh264)
 # (2026-12-26) + cameracaptured: Camera's videos, by the same encoder
@@ -989,9 +993,9 @@ PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.PerfPowerServices.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  Powerlog: com.apple.PerfPowerServices registered via jbsetup job (with libhakios-powerlog.dylib)"
 fi
-# bird (iCloud Drive daemon): userland/userland/mkjobs.py's legacy DENY list omitted it from jobs26 on non-darwin26
-# builds, causing Preferences / SpringBoard / Files lookups for com.apple.bird(.token) to fail with No such process.
-if [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.bird.plist" ]; then
+# bird (iCloud Drive daemon): temporarily disabled on ramfs because FileProvider root creation returns
+# ENOTSUP (45), causing bird to abort in a reconnect loop with sharingd and blocking ShareSheet.
+if false && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.bird.plist" ]; then
 	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.bird.plist" "$T/LaunchDaemons/com.apple.bird.plist" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], 'rb') as f:

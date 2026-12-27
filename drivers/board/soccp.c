@@ -28,6 +28,7 @@
 #include "board.h"
 #include "glink_queue.h"
 #include "log.h"
+#include "usbcdc/include/QcomXnuUsbDebug.h"
 
 HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 
@@ -105,7 +106,33 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 #define SOCCP_POLL_SECONDS      10
 #define SOCCP_DEFAULT_ICL_MA    3000    /* boot-arg soccp_icl=MA (0: read-only, default 3000 mA with VBUS sag guard) */
+#define SOCCP_PC_USB_ICL_MA     500     /* safe USB SDP/PC host limit so laptop USB hubs never trip OCP */
 #define SOCCP_DEFAULT_FCC_MA    4000    /* boot-arg soccp_fcc=MA (popsicle-hyperos.dtb mca_buckchg_jeita max 4000 mA for 13-48 C) */
+
+static volatile uint32_t soccp_pc_usb_active;
+
+static bool
+soccp_usb_host_connected(void)
+{
+	return qcom_usb_mux_active() != 0 || qcom_usb_data_ready() != 0 || qcom_usb_mtp_active() != 0;
+}
+
+static bool
+soccp_is_pc_usb_host(uint32_t chg_type, uint32_t pd_type)
+{
+	if (soccp_usb_host_connected()) {
+		return true;
+	}
+	/*
+	 * When PD is absent (pd_type == 0), MCA chg_type 0 (detecting/unknown),
+	 * 1 (SDP), and 2 (CDP) may be a computer USB host port / shared laptop hub.
+	 * Keep ICL at 500 mA until DCP (>= 3) or PD (pd_type != 0) is confirmed.
+	 */
+	if (pd_type == 0u && chg_type <= 2u) {
+		return true;
+	}
+	return false;
+}
 
 struct smem_table_entry {
 	uint32_t offset, size, flags;
@@ -980,6 +1007,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	static unsigned icl_writes;
 	static uint32_t last_fcc_ma;
 	static unsigned fcc_fails;
+	static bool last_pc_usb;
 	uint32_t online = 0, vbus = 0, ibus = 0, icl = 0, chg_type = 0, chg_sts = 0;
 	uint32_t pd_type = 0, pps_max = 0, pps_cur = 0, wls_icl = 0, wls_curr = 0;
 	uint32_t ovp_vth = 0, pack_vbat = 0, pack_ibat = 0;
@@ -1028,6 +1056,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	}
 
 	if (!plugged) {
+		__atomic_store_n(&soccp_pc_usb_active, 0u, __ATOMIC_RELEASE);
+		last_pc_usb = false;
 		if (cp_active) {
 			(void)hakios_cp_enable(false);
 			chg_hist_add("r=%u unplug cp_off", round);
@@ -1378,7 +1408,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		}
 	}
 
-	/* Unlock USB ICL (<=3000 mA) and JEITA-guarded buck FCC (<=4000 mA per mca_buckchg_jeita) */
+	/* Unlock USB ICL (<=3000 mA on wall chargers; <=500 mA on PC USB hosts/SDP) and JEITA-guarded buck FCC */
+	bool pc_usb = soccp_is_pc_usb_host(chg_type, pd_type);
+	__atomic_store_n(&soccp_pc_usb_active, pc_usb ? 1u : 0u, __ATOMIC_RELEASE);
 	{
 		uint32_t want_icl_ma = SOCCP_DEFAULT_ICL_MA;
 		uint32_t want_fcc_ma = SOCCP_DEFAULT_FCC_MA;
@@ -1392,6 +1424,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		if (want_icl_ma > 3000) {
 			want_icl_ma = 3000;
 		}
+		if (pc_usb && want_icl_ma > SOCCP_PC_USB_ICL_MA) {
+			want_icl_ma = SOCCP_PC_USB_ICL_MA;
+		}
 		if (want_fcc_ma > 4000) {
 			want_fcc_ma = 4000;
 		}
@@ -1399,8 +1434,11 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			want_fcc_ma = 3000;
 		}
 
+		bool pc_changed = (pc_usb != last_pc_usb);
 		bool need_icl = ok_icl && want_icl_ma > 0 &&
-		    (edge || round == 0 || (icl_ma < 2500 && icl_writes < 3));
+		    (pc_usb
+		        ? (edge || round == 0 || pc_changed || icl_ma > want_icl_ma + 50u)
+		        : (edge || round == 0 || pc_changed || (icl_ma < 2500 && icl_writes < 3)));
 		bool need_fcc = want_fcc_ma > 0 &&
 		    (edge || round == 0 || want_fcc_ma != last_fcc_ma);
 
@@ -1410,7 +1448,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			uint32_t fcc_rb = 0;
 			bool ok_frb = false;
 
-			if (need_icl) {
+			if (need_icl && !pc_usb) {
 				icl_writes++;
 			}
 			if (w_fcc) {
@@ -1420,13 +1458,15 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			} else if (need_fcc && ++fcc_fails >= 3) {
 				last_fcc_ma = want_fcc_ma;
 			}
-			say("soccp: fastchg: unlock icl=%d(->%u was %u) fcc=%d(->%u rb=%u[%d] v=%d t=%d)\n",
-			    w_icl, want_icl_ma, icl_ma, w_fcc, want_fcc_ma, fcc_rb, ok_frb, b_mv, b_tc);
+			say("soccp: fastchg: %s icl=%d(->%u was %u) fcc=%d(->%u rb=%u[%d] v=%d t=%d type=%u pd=%u)\n",
+			    pc_usb ? "pc-usb-limit" : "unlock",
+			    w_icl, want_icl_ma, icl_ma, w_fcc, want_fcc_ma, fcc_rb, ok_frb, b_mv, b_tc, chg_type, pd_type);
 		}
+		last_pc_usb = pc_usb;
 	}
 
 	/* Phase 2/3 gated HV PD/PPS handshake: requires sc8585 OVPGATE confirmed ON + safe JEITA window */
-	if (!hv_blocked && pd_type == 11 && vbus_mv >= 4000 && vbus_mv < 7500) {
+	if (!pc_usb && !hv_blocked && pd_type == 11 && vbus_mv >= 4000 && vbus_mv < 7500) {
 		uint32_t target_mv = fastchg_pps_mv ? fastchg_pps_mv : (fastchg_9v ? 9000u : 0u);
 		if (pps_max == 0) {
 			(void)mca_read_u32(MCA_PROP_PD_PPS_APDO_MAX, &pps_max);
@@ -1503,7 +1543,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				}
 			}
 		}
-	} else if (fastchg_qc && !qc_blocked && !edge && pd_type != 11 && vbus_mv >= 4000 && vbus_mv < 7500) {
+	} else if (!pc_usb && fastchg_qc && !qc_blocked && !edge && pd_type != 11 && vbus_mv >= 4000 && vbus_mv < 7500) {
 		/* Xiaomi USB-A 45W (MDY-10-EX) / QC / HVDCP 9V attempt via MCA_PROP_QC_VOLT (0x2013) */
 		int b_mv = 0, b_ma = 0, b_tc = 0;
 		bool gate_on = hakios_chg_ovpgate_on();
@@ -1777,11 +1817,14 @@ soccp_input_limit(uint32_t usb_icl, uint32_t usb_volt, bool ext_now)
 		refused = 0;
 		return;
 	}
+	bool pc_usb = soccp_usb_host_connected() ||
+	    (__atomic_load_n(&soccp_pc_usb_active, __ATOMIC_ACQUIRE) != 0u);
 	if (usb_volt > 0 && usb_volt < 4400000 && usb_icl >= 1500000 && !backed_off) {
 		backed_off = true;
 		say("soccp: battmgr: VBUS sagged to %u uV under %u uA; backing off to 500 mA\n", usb_volt, usb_icl);
 	}
-	want_ua = (backed_off ? (wanted_ma < 500 ? wanted_ma : 500) : wanted_ma) * 1000;
+	uint32_t eff_ma = (backed_off || pc_usb) ? (wanted_ma < SOCCP_PC_USB_ICL_MA ? wanted_ma : SOCCP_PC_USB_ICL_MA) : wanted_ma;
+	want_ua = eff_ma * 1000u;
 	if (usb_icl + 25000 >= want_ua && usb_icl <= want_ua + 25000) {
 		return;
 	}

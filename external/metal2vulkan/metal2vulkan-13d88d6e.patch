@@ -1,5 +1,5 @@
 diff --git a/crates/metal2vulkan-air/src/bitcode/codes.rs b/crates/metal2vulkan-air/src/bitcode/codes.rs
-index 5d84fa5c0..5b9e5e2a8 100644
+index 5d84fa5..5b9e5e2 100644
 --- a/crates/metal2vulkan-air/src/bitcode/codes.rs
 +++ b/crates/metal2vulkan-air/src/bitcode/codes.rs
 @@ -178,6 +178,13 @@ pub(crate) const FUNC_VSELECT: u32 = 29;
@@ -33,7 +33,7 @@ index 5d84fa5c0..5b9e5e2a8 100644
  /// Debug records (`DEBUG_RECORD_VALUE` … `DEBUG_RECORD_LABEL`, LLVM 19+): debug info, which the IR
  /// does not keep, like `DEBUG_LOC`.
 diff --git a/crates/metal2vulkan-air/src/bitcode/function.rs b/crates/metal2vulkan-air/src/bitcode/function.rs
-index c50846e06..c8d03d1cb 100644
+index c50846e..c8d03d1 100644
 --- a/crates/metal2vulkan-air/src/bitcode/function.rs
 +++ b/crates/metal2vulkan-air/src/bitcode/function.rs
 @@ -33,14 +33,14 @@
@@ -186,7 +186,7 @@ index c50846e06..c8d03d1cb 100644
  fn bc_ty(s: &Stream<'_>, cx: &FnCx<'_>, idx: u64) -> Result<TypeId, Error> {
      cx.bc_types
 diff --git a/crates/metal2vulkan-air/src/bitcode/function_tests.rs b/crates/metal2vulkan-air/src/bitcode/function_tests.rs
-index 3695a99db..9bb2ba935 100644
+index 3695a99..9bb2ba9 100644
 --- a/crates/metal2vulkan-air/src/bitcode/function_tests.rs
 +++ b/crates/metal2vulkan-air/src/bitcode/function_tests.rs
 @@ -1134,7 +1134,7 @@ fn typed_module(records: &[(u64, Vec<u64>)]) -> Vec<u8> {
@@ -265,7 +265,7 @@ index 3695a99db..9bb2ba935 100644
  /// [`prefix`]'s module with its metadata spelled as writers before LLVM 4.0 spell it: type 6
 diff --git a/crates/metal2vulkan-air/src/canon/inline_sampler.rs b/crates/metal2vulkan-air/src/canon/inline_sampler.rs
 new file mode 100644
-index 000000000..1edf1e79c
+index 0000000..1edf1e7
 --- /dev/null
 +++ b/crates/metal2vulkan-air/src/canon/inline_sampler.rs
 @@ -0,0 +1,285 @@
@@ -555,7 +555,7 @@ index 000000000..1edf1e79c
 +    }
 +}
 diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
-index 66f049cc9..a07d6d39f 100644
+index 66f049c..a07d6d3 100644
 --- a/crates/metal2vulkan-air/src/canon/mod.rs
 +++ b/crates/metal2vulkan-air/src/canon/mod.rs
 @@ -133,6 +133,7 @@ mod generic;
@@ -590,7 +590,7 @@ index 66f049cc9..a07d6d39f 100644
      // private function's or a library symbol's as far as the entry reaches it, as the stage's
      // own (Metal numbers none of a private function whose call a function constant removed).
 diff --git a/crates/metal2vulkan-runtime/Cargo.toml b/crates/metal2vulkan-runtime/Cargo.toml
-index 95e7e6496..5f823ce37 100644
+index 95e7e64..5f823ce 100644
 --- a/crates/metal2vulkan-runtime/Cargo.toml
 +++ b/crates/metal2vulkan-runtime/Cargo.toml
 @@ -18,6 +18,10 @@ autoexamples = false
@@ -606,7 +606,7 @@ index 95e7e6496..5f823ce37 100644
  ash = { workspace = true, features = ["std", "loaded"] }
 diff --git a/crates/metal2vulkan-runtime/src/adreno_compat.rs b/crates/metal2vulkan-runtime/src/adreno_compat.rs
 new file mode 100644
-index 000000000..2add748a5
+index 0000000..2add748
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/adreno_compat.rs
 @@ -0,0 +1,133 @@
@@ -744,7 +744,7 @@ index 000000000..2add748a5
 +    pub fn set_surface_seed(&self, _seed: u32) {}
 +}
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index 31b0dea70..35bf66e91 100644
+index 31b0dea..35bf66e 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -80,8 +80,14 @@ use crate::floor::{
@@ -1646,7 +1646,7 @@ index 31b0dea70..35bf66e91 100644
      // `nullDescriptor`, and each sampler is the device's.
      unsafe { device.update_descriptor_sets(&writes, &[]) };
 diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
-index 16a0372d8..dd312c8a0 100644
+index 16a0372..dd312c8 100644
 --- a/crates/metal2vulkan-runtime/src/blit.rs
 +++ b/crates/metal2vulkan-runtime/src/blit.rs
 @@ -26,7 +26,10 @@
@@ -1878,7 +1878,7 @@ index 16a0372d8..dd312c8a0 100644
              self.command_buffer.close_encoder(building);
          }
 diff --git a/crates/metal2vulkan-runtime/src/block.rs b/crates/metal2vulkan-runtime/src/block.rs
-index 10a94fe0a..dc6468219 100644
+index 10a94fe..dc64682 100644
 --- a/crates/metal2vulkan-runtime/src/block.rs
 +++ b/crates/metal2vulkan-runtime/src/block.rs
 @@ -59,6 +59,22 @@ impl Block {
@@ -1905,7 +1905,7 @@ index 10a94fe0a..dc6468219 100644
      pub(crate) fn is_of(&self, core: &Arc<Core>) -> bool {
          Weak::as_ptr(&self.claim.core) == Arc::as_ptr(core)
 diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
-index 78521859d..6e47d56ca 100644
+index 7852185..6e47d56 100644
 --- a/crates/metal2vulkan-runtime/src/buffer.rs
 +++ b/crates/metal2vulkan-runtime/src/buffer.rs
 @@ -259,6 +259,9 @@ impl Device {
@@ -2003,7 +2003,7 @@ index 78521859d..6e47d56ca 100644
      fn is_shared(&self) -> bool {
          let inner = self.object();
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index a4b510afd..405e3bd8c 100644
+index a4b510a..405e3bd 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -21,16 +21,21 @@
@@ -2591,7 +2591,7 @@ index a4b510afd..405e3bd8c 100644
 +    assert_eq!(c.look_in(IDLE_NANOS * 2), None);
 +}
 diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
-index 89564c133..34fdda2b2 100644
+index 89564c1..34fdda2 100644
 --- a/crates/metal2vulkan-runtime/src/coherence.rs
 +++ b/crates/metal2vulkan-runtime/src/coherence.rs
 @@ -12,14 +12,12 @@
@@ -2970,7 +2970,7 @@ index 89564c133..34fdda2b2 100644
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 57df5c8b4..4e5ddc2c5 100644
+index 57df5c8..4e5ddc2 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -25,6 +25,7 @@ use crate::ring::{Placed, Reserved, Writes};
@@ -3962,7 +3962,7 @@ index 57df5c8b4..4e5ddc2c5 100644
              if let Some(pair) = stamps {
                  core.stamps.give_back(pair);
 diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
-index 523c6509a..45a39195d 100644
+index 523c650..45a3919 100644
 --- a/crates/metal2vulkan-runtime/src/complete.rs
 +++ b/crates/metal2vulkan-runtime/src/complete.rs
 @@ -37,6 +37,10 @@ use crate::submit::{Ended, Finished, Upload};
@@ -4512,7 +4512,7 @@ index 523c6509a..45a39195d 100644
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
-index c39d8d907..a449d5871 100644
+index c39d8d9..a449d58 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
 +++ b/crates/metal2vulkan-runtime/src/counters.rs
 @@ -438,6 +438,8 @@ pub(crate) enum Metric {
@@ -4583,7 +4583,7 @@ index c39d8d907..a449d5871 100644
      /// stage and past the state's on this device, which the stage's Vulkan limits hold
      /// ([`Limit::MeshThreadgroupThreads`](crate::Limit::MeshThreadgroupThreads)): draws the guest
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 976aba260..32cbd80d9 100644
+index 976aba2..32cbd80 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -246,9 +246,13 @@ fn role(core: &Arc<Core>) -> Role {
@@ -4943,7 +4943,7 @@ index 976aba260..32cbd80d9 100644
  
      pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 39590acee..dbd790da7 100644
+index 39590ac..dbd790d 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -69,6 +69,30 @@ const ROWS: &[Row] = rows! {
@@ -4979,7 +4979,7 @@ index 39590acee..dbd790da7 100644
  /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
 diff --git a/crates/metal2vulkan-runtime/src/driver_guard.rs b/crates/metal2vulkan-runtime/src/driver_guard.rs
 new file mode 100644
-index 000000000..f06fc5738
+index 0000000..f06fc57
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/driver_guard.rs
 @@ -0,0 +1,177 @@
@@ -5161,7 +5161,7 @@ index 000000000..f06fc5738
 +    Ok(call())
 +}
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 4901d43f5..7c54c0e59 100644
+index 4901d43..7c54c0e 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
 @@ -1025,12 +1025,16 @@ impl ComputeCommandEncoder {
@@ -5314,7 +5314,7 @@ index 4901d43f5..7c54c0e59 100644
          Ok(())
      }
 diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
-index f39bc1254..77fffc100 100644
+index f39bc12..77fffc1 100644
 --- a/crates/metal2vulkan-runtime/src/error.rs
 +++ b/crates/metal2vulkan-runtime/src/error.rs
 @@ -118,6 +118,11 @@ pub enum Refusal {
@@ -5366,7 +5366,7 @@ index f39bc1254..77fffc100 100644
                  planes,
                  pitch_multiple,
 diff --git a/crates/metal2vulkan-runtime/src/error/basis.rs b/crates/metal2vulkan-runtime/src/error/basis.rs
-index 0a81ef797..d33654fdb 100644
+index 0a81ef7..d33654f 100644
 --- a/crates/metal2vulkan-runtime/src/error/basis.rs
 +++ b/crates/metal2vulkan-runtime/src/error/basis.rs
 @@ -9,6 +9,7 @@ impl Refusal {
@@ -5386,7 +5386,7 @@ index 0a81ef797..d33654fdb 100644
              Refusal::SurfaceModifiers { .. } => RefusalBasis::Ours,
              Refusal::ModifiedRange { .. } => RefusalBasis::Ours,
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
-index 5708ea880..efdc5e51f 100644
+index 5708ea8..efdc5e5 100644
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
 @@ -319,6 +319,50 @@ impl Device {
@@ -5441,7 +5441,7 @@ index 5708ea880..efdc5e51f 100644
      /// ([`Device::new_exported_block`]) are done, and the runtime's commands may now read them.
      /// The consumer calls it once the other API's work that wrote the block has completed (its
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
-index c3ae78d74..a10d1548c 100644
+index c3ae78d..a10d154 100644
 --- a/crates/metal2vulkan-runtime/src/fill.rs
 +++ b/crates/metal2vulkan-runtime/src/fill.rs
 @@ -18,6 +18,18 @@ pub(crate) const ZEROS: u64 = 64 << 10;
@@ -5482,7 +5482,7 @@ index c3ae78d74..a10d1548c 100644
      let copies: Vec<vk::BufferCopy> = plan
          .copies
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index f09edf449..52a002a47 100644
+index f09edf4..52a002a 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -24,12 +24,10 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
@@ -5930,7 +5930,7 @@ index f09edf449..52a002a47 100644
          (
              "maxComputeWorkGroupInvocations",
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 0c2e08db8..2e065bdbf 100644
+index 0c2e08d..2e065bd 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -25,11 +25,12 @@
@@ -6175,7 +6175,7 @@ index 0c2e08db8..2e065bdbf 100644
          Err(ImportFailed::Before(error)) => {
              // Nothing was imported, so the duplicate is still ours: closed, where it is still
 diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
-index fa2fdd321..194539a20 100644
+index fa2fdd3..194539a 100644
 --- a/crates/metal2vulkan-runtime/src/instance.rs
 +++ b/crates/metal2vulkan-runtime/src/instance.rs
 @@ -34,6 +34,9 @@ pub(crate) struct Shared {
@@ -6272,7 +6272,7 @@ index fa2fdd321..194539a20 100644
  
      /// [`check`](Self::check), for the device tests: the answer of the device as one that lists
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 16a419884..758f30b62 100644
+index 16a4198..758f30b 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -8,6 +8,7 @@
@@ -6315,7 +6315,7 @@ index 16a419884..758f30b62 100644
  pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
  pub use counters::{
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index e716ead46..080720714 100644
+index e716ead..0807207 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -532,6 +532,7 @@ pub(crate) struct Memory {
@@ -6501,7 +6501,7 @@ index e716ead46..080720714 100644
      unsafe { free(&core.device, memory.memory) };
      core.counters.fall(Gauge::Blocks);
 diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
-index 118c2cb80..3d3e835dc 100644
+index 118c2cb..3d3e835 100644
 --- a/crates/metal2vulkan-runtime/src/over.rs
 +++ b/crates/metal2vulkan-runtime/src/over.rs
 @@ -715,11 +715,9 @@ struct Kept {
@@ -6520,7 +6520,7 @@ index 118c2cb80..3d3e835dc 100644
  /// the next submission that leans on the leading copy for it, and a submission that only reads
  /// it copies nothing. The events: the texture's making; the other API's writes, which
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 9d824180c..3febd498d 100644
+index 9d82418..3febd49 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -6,12 +6,14 @@
@@ -7302,7 +7302,7 @@ index 9d824180c..3febd498d 100644
 +}
 diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
 new file mode 100644
-index 000000000..62b419300
+index 0000000..62b4193
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
 @@ -0,0 +1,324 @@
@@ -7631,7 +7631,7 @@ index 000000000..62b419300
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index c01a6607b..f1d1eb838 100644
+index c01a660..f1d1eb8 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -1846,10 +1846,24 @@ pub(crate) fn created_through_cache(
@@ -7746,7 +7746,7 @@ index c01a6607b..f1d1eb838 100644
          // makes such a texture.
          if interface.planes && core.planes_layout.is_none() {
 diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
-index 6e187673a..ed62a7b77 100644
+index 6e18767..ed62a7b 100644
 --- a/crates/metal2vulkan-runtime/src/reaper.rs
 +++ b/crates/metal2vulkan-runtime/src/reaper.rs
 @@ -45,6 +45,7 @@ struct State {
@@ -7790,7 +7790,7 @@ index 6e187673a..ed62a7b77 100644
                  free(&core, object);
                  reaper.done();
 diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
-index 531df738d..589764c7a 100644
+index 531df73..589764c 100644
 --- a/crates/metal2vulkan-runtime/src/record.rs
 +++ b/crates/metal2vulkan-runtime/src/record.rs
 @@ -23,6 +23,26 @@ pub(crate) const IDLE_MAX: usize = 64;
@@ -8014,7 +8014,7 @@ index 531df738d..589764c7a 100644
              false => idle.cold.push(recorder),
          }
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index c6a1e3b43..66e058bb6 100644
+index c6a1e3b..66e058b 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -127,8 +127,8 @@ use metal2vulkan::metal::{
@@ -8873,7 +8873,7 @@ index c6a1e3b43..66e058bb6 100644
      /// rule (the threads of the descriptor's required size, else its maximum, else the object
      /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 571b78c6d..66c068a88 100644
+index 571b78c..66c068a 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -10,19 +10,24 @@
@@ -10797,7 +10797,7 @@ index 571b78c6d..66c068a88 100644
                      false => (pass.colors.get(color as usize))
                          .and_then(Option::as_ref)
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 63a0e92c9..92256fcb1 100644
+index 63a0e92..92256fc 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -5,15 +5,20 @@
@@ -11271,7 +11271,7 @@ index 63a0e92c9..92256fcb1 100644
          }),
          clears: laid.iter().map(|l| l.clear).collect(),
 diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
-index bcf41c04c..da5f194f5 100644
+index bcf41c0..da5f194 100644
 --- a/crates/metal2vulkan-runtime/src/shadow.rs
 +++ b/crates/metal2vulkan-runtime/src/shadow.rs
 @@ -327,9 +327,24 @@ pub(crate) struct Held {
@@ -11341,7 +11341,7 @@ index bcf41c04c..da5f194f5 100644
      if areas.len() == HELD {
          areas.remove(0);
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 1823064e8..1b515a20c 100644
+index 1823064..1b515a2 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -1915,7 +1915,7 @@ impl Work {
@@ -11582,7 +11582,7 @@ index 1823064e8..1b515a20c 100644
  
  /// Withdraws the command buffers of the guest's from `parts`, the parts of a submission whose
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index eddecf7e2..5a69f1910 100644
+index eddecf7..5a69f19 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -6,12 +6,13 @@
@@ -12017,7 +12017,7 @@ index eddecf7e2..5a69f1910 100644
      /// Why the texture is not in place (the pair of [`Metrics`](crate::Metrics) its copies count
 diff --git a/crates/metal2vulkan-runtime/src/unseen.rs b/crates/metal2vulkan-runtime/src/unseen.rs
 new file mode 100644
-index 000000000..4eb907d35
+index 0000000..4eb907d
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/unseen.rs
 @@ -0,0 +1,197 @@
@@ -12219,7 +12219,7 @@ index 000000000..4eb907d35
 +    }
 +}
 diff --git a/crates/metal2vulkan/src/bind/argument_buffer.rs b/crates/metal2vulkan/src/bind/argument_buffer.rs
-index f38abd561..22acd6bfd 100644
+index f38abd5..22acd6b 100644
 --- a/crates/metal2vulkan/src/bind/argument_buffer.rs
 +++ b/crates/metal2vulkan/src/bind/argument_buffer.rs
 @@ -343,15 +343,13 @@ impl ArgumentBufferLayout {
@@ -12252,7 +12252,7 @@ index f38abd561..22acd6bfd 100644
      /// Byte offset in the argument buffer.
      pub offset: u64,
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
-index b86e9fbfa..342831c75 100644
+index b86e9fb..342831c 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
 +++ b/crates/metal2vulkan/src/cache/codec.rs
 @@ -839,7 +839,7 @@ codec_enum! {
@@ -12283,7 +12283,7 @@ index b86e9fbfa..342831c75 100644
      ExtendedRange {
          Bgr10 { srgb }, Bgra10 { srgb }, Planes { srgb }, R10X6, Rg10X12, R10X6Srgb, Rg10X12Srgb,
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0ae222b52..9e9fd34c1 100644
+index 0ae222b..9e9fd34 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -12314,7 +12314,7 @@ index 0ae222b52..9e9fd34c1 100644
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
 diff --git a/crates/metal2vulkan/src/device/enables.rs b/crates/metal2vulkan/src/device/enables.rs
-index bff7e6392..f42312ca2 100644
+index bff7e63..f42312c 100644
 --- a/crates/metal2vulkan/src/device/enables.rs
 +++ b/crates/metal2vulkan/src/device/enables.rs
 @@ -406,11 +406,8 @@ fn facts(ext: VkExtension) -> ExtensionFacts {
@@ -12347,7 +12347,7 @@ index bff7e6392..f42312ca2 100644
          }
          let exposing = x.extensions_at(api).iter().find(|e| usable.contains(e));
 diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
-index 494774099..094f06e7c 100644
+index 4947740..094f06e 100644
 --- a/crates/metal2vulkan/src/device/profile.rs
 +++ b/crates/metal2vulkan/src/device/profile.rs
 @@ -147,6 +147,7 @@ impl DeviceProfile {
@@ -12388,7 +12388,7 @@ index 494774099..094f06e7c 100644
              ),
          ]
 diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
-index f640cd7e2..eb4a55458 100644
+index f640cd7..eb4a554 100644
 --- a/crates/metal2vulkan/src/error/mod.rs
 +++ b/crates/metal2vulkan/src/error/mod.rs
 @@ -721,8 +721,8 @@ pub enum Feature {
@@ -12431,8 +12431,61 @@ index f640cd7e2..eb4a55458 100644
      /// The format of a storage texture on a profile that cannot access it without one: the
      /// slot's `StorageImageChoice`.
      StorageTextureFormat { slot: SlotRef },
+diff --git a/crates/metal2vulkan/src/library/function.rs b/crates/metal2vulkan/src/library/function.rs
+index 5272346..4c02c16 100644
+--- a/crates/metal2vulkan/src/library/function.rs
++++ b/crates/metal2vulkan/src/library/function.rs
+@@ -79,6 +79,8 @@ impl Eq for Held {}
+ struct Table {
+     content_hash: Hash256,
+     functions: Vec<FunctionEntry>,
++    /// Indices into `functions`, sorted by `name` for O(log N) lookup.
++    name_order: Box<[u32]>,
+     /// What a metallib says of dynamic libraries; a bare module says nothing.
+     dynamic: Dynamic,
+ }
+@@ -252,16 +254,18 @@ impl Library {
+     /// The function named `name` (`newFunctionWithName:`). No match is
+     /// `InvalidDescriptor(EntryNotFound)`; more than one is `InvalidDescriptor(AmbiguousEntry)`.
+     pub fn function(&self, name: &str) -> Result<Function, Error> {
+-        let mut found = (0u32..)
+-            .zip(&self.0.table.functions)
+-            .filter(|(_, f)| f.name == name);
+-        match (found.next(), found.next()) {
+-            (Some((index, _)), None) => self.function_of(index),
+-            (Some(_), Some(_)) => Err(Error::InvalidDescriptor(DescriptorError::AmbiguousEntry {
++        let funcs = &self.0.table.functions;
++        let order = &self.0.table.name_order;
++        let pos = order.partition_point(|&idx| funcs[idx as usize].name.as_str() < name);
++        if pos >= order.len() || funcs[order[pos] as usize].name.as_str() != name {
++            return Err(self.not_found(DiagName::new(name)));
++        }
++        if pos + 1 < order.len() && funcs[order[pos + 1] as usize].name.as_str() == name {
++            return Err(Error::InvalidDescriptor(DescriptorError::AmbiguousEntry {
+                 requested: DiagName::new(name),
+-            })),
+-            (None, _) => Err(self.not_found(DiagName::new(name))),
++            }));
+         }
++        self.function_of(order[pos])
+     }
+ 
+     /// The function at `index` in the table.
+@@ -367,9 +371,12 @@ impl Library {
+             done = run.end;
+         }
+         rest.extend_from_slice(bytes.get(done..).unwrap_or_default());
++        let mut name_order: Vec<u32> = (0u32..table.len() as u32).collect();
++        name_order.sort_by(|&a, &b| table[a as usize].name.cmp(&table[b as usize].name));
+         let table = Arc::new(Table {
+             content_hash,
+             functions: table,
++            name_order: name_order.into_boxed_slice(),
+             dynamic,
+         });
+         Ok(Library(Arc::new_cyclic(|library| LibraryInner {
 diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
-index 5b1b1dcc3..d9de646f8 100644
+index 5b1b1dc..d9de646 100644
 --- a/crates/metal2vulkan/src/lower/access/local.rs
 +++ b/crates/metal2vulkan/src/lower/access/local.rs
 @@ -30,7 +30,7 @@
@@ -12680,7 +12733,7 @@ index 5b1b1dcc3..d9de646f8 100644
          },
          private: match p.private {
 diff --git a/crates/metal2vulkan/src/lower/access/phis.rs b/crates/metal2vulkan/src/lower/access/phis.rs
-index 0955eccec..53ff8af2d 100644
+index 0955ecc..53ff8af 100644
 --- a/crates/metal2vulkan/src/lower/access/phis.rs
 +++ b/crates/metal2vulkan/src/lower/access/phis.rs
 @@ -3,8 +3,8 @@
@@ -12774,7 +12827,7 @@ index 0955eccec..53ff8af2d 100644
                  fat: fat.unwrap_or(Fat::Plain),
                  not_wide,
 diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
-index e9622ce82..c978c7c13 100644
+index e9622ce..c978c7c 100644
 --- a/crates/metal2vulkan/src/lower/access/pointer.rs
 +++ b/crates/metal2vulkan/src/lower/access/pointer.rs
 @@ -661,8 +661,8 @@ pub fn null_operand(
@@ -12803,7 +12856,7 @@ index e9622ce82..c978c7c13 100644
      // (`memory::plan::ArenaLayout::null_word`); the families whose offsets have no null refuse
      // a phi with a constant incoming value (`access::local::lowered_pointer`).
 diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
-index 3f163a43c..c347de25f 100644
+index 3f163a4..c347de2 100644
 --- a/crates/metal2vulkan/src/lower/emit.rs
 +++ b/crates/metal2vulkan/src/lower/emit.rs
 @@ -34,7 +34,7 @@
@@ -12990,7 +13043,7 @@ index 3f163a43c..c347de25f 100644
                  // What the invocation draws before any hook reads an index.
                  .and_then(|()| stage_io::emit_draw_entry(&mut em.cx, &mut fb))
 diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
-index ba04e32e4..7ff3284cf 100644
+index ba04e32..7ff3284 100644
 --- a/crates/metal2vulkan/src/lower/fragment/color.rs
 +++ b/crates/metal2vulkan/src/lower/fragment/color.rs
 @@ -116,6 +116,10 @@ pub struct ColorInput {
@@ -13139,7 +13192,7 @@ index ba04e32e4..7ff3284cf 100644
      fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
  }
 diff --git a/crates/metal2vulkan/src/lower/fragment/fetch.rs b/crates/metal2vulkan/src/lower/fragment/fetch.rs
-index 1b52f777a..fbf34bf41 100644
+index 1b52f77..fbf34bf 100644
 --- a/crates/metal2vulkan/src/lower/fragment/fetch.rs
 +++ b/crates/metal2vulkan/src/lower/fragment/fetch.rs
 @@ -81,7 +81,7 @@ pub(crate) fn half_float_format(pf: crate::metal::PixelFormat) -> bool {
@@ -13152,7 +13205,7 @@ index 1b52f777a..fbf34bf41 100644
          return Ok(());
      }
 diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
-index cbc96ecbe..b484d22cb 100644
+index cbc96ec..b484d22 100644
 --- a/crates/metal2vulkan/src/lower/fragment/mod.rs
 +++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
 @@ -58,7 +58,6 @@ use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
@@ -13176,7 +13229,7 @@ index cbc96ecbe..b484d22cb 100644
      // The requirement is the feature alone: a Vulkan 1.3 device has it in core, and below 1.3
      // the description lists it only with its extension.
 diff --git a/crates/metal2vulkan/src/lower/sampler/chroma.rs b/crates/metal2vulkan/src/lower/sampler/chroma.rs
-index 6fabc3ec2..355428af5 100644
+index 6fabc3e..355428a 100644
 --- a/crates/metal2vulkan/src/lower/sampler/chroma.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/chroma.rs
 @@ -236,7 +236,7 @@ pub(super) fn offsets<'a>(
@@ -13189,7 +13242,7 @@ index 6fabc3ec2..355428af5 100644
              Some((super::emit::metal_offset(cx, fb, *v, lanes)?, lanes)),
          ),
 diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
-index c4245425e..8b697539c 100644
+index c424542..8b69753 100644
 --- a/crates/metal2vulkan/src/lower/sampler/emit.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
 @@ -1,7 +1,10 @@
@@ -13465,7 +13518,7 @@ index c4245425e..8b697539c 100644
              texel = fb.binary(BinOp::IAdd, texel, v)?;
          }
 diff --git a/crates/metal2vulkan/src/lower/sampler/extended.rs b/crates/metal2vulkan/src/lower/sampler/extended.rs
-index f5d5c160a..46fe47df7 100644
+index f5d5c16..46fe47d 100644
 --- a/crates/metal2vulkan/src/lower/sampler/extended.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/extended.rs
 @@ -489,11 +489,38 @@ pub(super) struct At<'a> {
@@ -13510,7 +13563,7 @@ index f5d5c160a..46fe47df7 100644
      let layer = match e.layer {
          Some(l) => Some(cx.operand(fb, l)?),
 diff --git a/crates/metal2vulkan/src/lower/sampler/mod.rs b/crates/metal2vulkan/src/lower/sampler/mod.rs
-index c52761578..dedcfac22 100644
+index c527615..dedcfac 100644
 --- a/crates/metal2vulkan/src/lower/sampler/mod.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
 @@ -89,14 +89,18 @@
@@ -13560,7 +13613,7 @@ index c52761578..dedcfac22 100644
              _ => 0,
          };
 diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
-index a1b77dac5..14c81c3d5 100644
+index a1b77da..14c81c3 100644
 --- a/crates/metal2vulkan/src/lower/sampler/select.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/select.rs
 @@ -738,7 +738,8 @@ fn offset(
@@ -13704,7 +13757,7 @@ index a1b77dac5..14c81c3d5 100644
                  false => PixelPosition::Scaled,
              }
 diff --git a/crates/metal2vulkan/src/lower/sampler/shared.rs b/crates/metal2vulkan/src/lower/sampler/shared.rs
-index 133e683de..8a5fc3d67 100644
+index 133e683..8a5fc3d 100644
 --- a/crates/metal2vulkan/src/lower/sampler/shared.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/shared.rs
 @@ -24,7 +24,8 @@
@@ -13785,7 +13838,7 @@ index 133e683de..8a5fc3d67 100644
          let level = fb.module().const_value(zero)?;
          let size = fb.query(ImageQuery::SizeLod(level), img)?;
 diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
-index 3fb4ccde0..05f126406 100644
+index 3fb4ccd..05f1264 100644
 --- a/crates/metal2vulkan/src/lower/select.rs
 +++ b/crates/metal2vulkan/src/lower/select.rs
 @@ -86,6 +86,56 @@ pub enum SelectorForm {
@@ -13892,7 +13945,7 @@ index 3fb4ccde0..05f126406 100644
      /// family gives it, and a representation of another width is refused rather than reinterpreted.
      #[test]
 diff --git a/crates/metal2vulkan/src/lower/simd/mod.rs b/crates/metal2vulkan/src/lower/simd/mod.rs
-index e9eb95a90..fbd0083f1 100644
+index e9eb95a..fbd0083 100644
 --- a/crates/metal2vulkan/src/lower/simd/mod.rs
 +++ b/crates/metal2vulkan/src/lower/simd/mod.rs
 @@ -416,6 +416,14 @@ pub struct SimdPlan {
@@ -13911,7 +13964,7 @@ index e9eb95a90..fbd0083f1 100644
  /// each of quad scope, and no simdgroup-scope operation, multiply-add, barrier or fence. Such a
  /// function needs no 32-lane group: its quads are four aligned subgroup lanes at any subgroup
 diff --git a/crates/metal2vulkan/src/lower/stage_io/color_write.rs b/crates/metal2vulkan/src/lower/stage_io/color_write.rs
-index 977221dab..daa818ac6 100644
+index 977221d..daa818a 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/color_write.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/color_write.rs
 @@ -39,6 +39,7 @@ use crate::lower::arith::{FloatFmt, Form};
@@ -14025,7 +14078,7 @@ index 977221dab..daa818ac6 100644
          return Ok(x);
      };
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index ab147a631..2d629494e 100644
+index ab147a6..2d62949 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 @@ -8,7 +8,7 @@
@@ -14323,7 +14376,7 @@ index ab147a631..2d629494e 100644
 +    })
 +}
 diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
-index 926828431..f2de40dfa 100644
+index 9268284..f2de40d 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
 @@ -423,10 +423,14 @@ pub struct StageIoPlan {
@@ -14355,7 +14408,7 @@ index 926828431..f2de40dfa 100644
          },
          None => part,
 diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
-index b8a21dda2..ec6575088 100644
+index b8a21dd..ec65750 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
 @@ -2318,7 +2318,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
@@ -14368,7 +14421,7 @@ index b8a21dda2..ec6575088 100644
              }
              _ => None,
 diff --git a/crates/metal2vulkan/src/lower/texture/atomic.rs b/crates/metal2vulkan/src/lower/texture/atomic.rs
-index ca966a4b3..7c3784f7e 100644
+index ca966a4..7c3784f 100644
 --- a/crates/metal2vulkan/src/lower/texture/atomic.rs
 +++ b/crates/metal2vulkan/src/lower/texture/atomic.rs
 @@ -209,7 +209,38 @@ fn rmw(op: AirOp, signed: bool) -> Option<AtomicOp> {
@@ -14412,7 +14465,7 @@ index ca966a4b3..7c3784f7e 100644
      fb: &mut FunctionBuilder<'_>,
      a: &TexAtomic,
 diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
-index d0d781a6e..66fa5f9ce 100644
+index d0d781a..66fa5f9 100644
 --- a/crates/metal2vulkan/src/lower/texture/emit.rs
 +++ b/crates/metal2vulkan/src/lower/texture/emit.rs
 @@ -387,7 +387,7 @@ fn image(
@@ -14733,7 +14786,7 @@ index d0d781a6e..66fa5f9ce 100644
                      }
                  },
 diff --git a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
-index 7055658ca..aee6a7e95 100644
+index 7055658..aee6a7e 100644
 --- a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
 +++ b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
 @@ -10,12 +10,13 @@
@@ -15247,7 +15300,7 @@ index 7055658ca..aee6a7e95 100644
      }
  }
 diff --git a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
-index 3dfe49722..95f7b2cb3 100644
+index 3dfe497..95f7b2c 100644
 --- a/crates/metal2vulkan/src/lower/texture/mod.rs
 +++ b/crates/metal2vulkan/src/lower/texture/mod.rs
 @@ -214,8 +214,9 @@ mod words;
@@ -15302,7 +15355,7 @@ index 3dfe49722..95f7b2cb3 100644
  }
  
 diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
-index aa9aa542a..9b23747c3 100644
+index aa9aa54..9b23747 100644
 --- a/crates/metal2vulkan/src/lower/texture/planes.rs
 +++ b/crates/metal2vulkan/src/lower/texture/planes.rs
 @@ -500,6 +500,28 @@ pub(crate) fn held(
@@ -15335,7 +15388,7 @@ index aa9aa542a..9b23747c3 100644
          test,
          full,
 diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
-index 77344439a..32acb9ef2 100644
+index 7734443..32acb9e 100644
 --- a/crates/metal2vulkan/src/lower/texture/slot.rs
 +++ b/crates/metal2vulkan/src/lower/texture/slot.rs
 @@ -1205,6 +1205,7 @@ pub(crate) fn depth_comparison(cx: &mut SelectCx<'_>) {
@@ -15347,7 +15400,7 @@ index 77344439a..32acb9ef2 100644
      let mut push = Vec::new();
      let mut decls = Vec::new();
 diff --git a/crates/metal2vulkan/src/lower/texture/words.rs b/crates/metal2vulkan/src/lower/texture/words.rs
-index cb0d97985..eb4a69bd7 100644
+index cb0d979..eb4a69b 100644
 --- a/crates/metal2vulkan/src/lower/texture/words.rs
 +++ b/crates/metal2vulkan/src/lower/texture/words.rs
 @@ -472,12 +472,48 @@ fn element_word(
@@ -15402,7 +15455,7 @@ index cb0d97985..eb4a69bd7 100644
      let gate = gate(cx, fb)?;
      let held = fb.binary(BinOp::LogicalAnd, gate, test)?;
 diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
-index a6b780a62..9407c9f82 100644
+index a6b780a..9407c9f 100644
 --- a/crates/metal2vulkan/src/metal/format/mod.rs
 +++ b/crates/metal2vulkan/src/metal/format/mod.rs
 @@ -204,6 +204,14 @@ pub enum FormatEmulation {
@@ -15526,7 +15579,7 @@ index a6b780a62..9407c9f82 100644
          return Err(Unsupported::not_implemented(Feature::Format).into());
      }
 diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
-index 239003395..0eace898d 100644
+index 2390033..0eace89 100644
 --- a/crates/metal2vulkan/src/pipeline/artifact.rs
 +++ b/crates/metal2vulkan/src/pipeline/artifact.rs
 @@ -229,7 +229,8 @@ pub struct ModuleStats {
@@ -15549,7 +15602,7 @@ index 239003395..0eace898d 100644
      /// to `[0, 1]`, where Metal clamps the mask to the values of codes 0 and 1022,
      /// `[-0.7529, 1.2510]`, so a result lies up to 384 codes from Metal's.
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
-index 76adea755..7df8faaa6 100644
+index 76adea7..7df8faa 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes.rs
 +++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
 @@ -123,6 +123,30 @@ fn metal_rules(
@@ -15706,7 +15759,7 @@ index 76adea755..7df8faaa6 100644
              }
              if !metal::format::rotated_channels(c.pixel_format) {
 diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
-index 7cdee7f74..cb4e90ae5 100644
+index 7cdee7f..cb4e90a 100644
 --- a/crates/metal2vulkan/src/pipeline/compile.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile.rs
 @@ -2492,7 +2492,7 @@ pub(crate) fn fragment_inputs(
@@ -15736,7 +15789,7 @@ index 7cdee7f74..cb4e90ae5 100644
      // and requires.
      if plan.families.sampler.device_sampling {
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index d89c7856b..9706297fb 100644
+index d89c785..9706297 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
 @@ -40,7 +40,7 @@
@@ -16036,7 +16089,7 @@ index d89c7856b..9706297fb 100644
      };
      if state.reads_second_output() && !p.fields().fragment.dual_src_blend {
 diff --git a/crates/metal2vulkan/src/pipeline/facts.rs b/crates/metal2vulkan/src/pipeline/facts.rs
-index 702f976c0..34484aea6 100644
+index 702f976..34484ae 100644
 --- a/crates/metal2vulkan/src/pipeline/facts.rs
 +++ b/crates/metal2vulkan/src/pipeline/facts.rs
 @@ -327,7 +327,8 @@ pub enum RuntimeFact {
@@ -16050,7 +16103,7 @@ index 702f976c0..34484aea6 100644
      /// range past `[0, 1]` maps clip space as Metal maps it: `[[position]].z` reads
      /// `znear + z * (zfar - znear)`, and the depth stored and tested is that clamped to `[0, 1]`.
 diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
-index 396e8e681..9c4bafa2a 100644
+index 396e8e6..9c4bafa 100644
 --- a/crates/metal2vulkan/src/pipeline/link.rs
 +++ b/crates/metal2vulkan/src/pipeline/link.rs
 @@ -20,8 +20,8 @@
@@ -16228,7 +16281,7 @@ index 396e8e681..9c4bafa2a 100644
      })
  }
 diff --git a/crates/metal2vulkan/src/pipeline/link/contract.rs b/crates/metal2vulkan/src/pipeline/link/contract.rs
-index 95fbbdc06..3f4c15800 100644
+index 95fbbdc..3f4c158 100644
 --- a/crates/metal2vulkan/src/pipeline/link/contract.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/contract.rs
 @@ -165,7 +165,10 @@ fn descriptor(
@@ -16244,7 +16297,7 @@ index 95fbbdc06..3f4c15800 100644
          Type::Array {
              elem,
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 2f63b8fc7..d0d5e65b0 100644
+index 2f63b8f..d0d5e65 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
 @@ -228,6 +228,7 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
@@ -16371,7 +16424,7 @@ index 2f63b8fc7..d0d5e65b0 100644
          }
      }
 diff --git a/crates/metal2vulkan/src/pipeline/link/vertex.rs b/crates/metal2vulkan/src/pipeline/link/vertex.rs
-index 4637a308b..21be4b124 100644
+index 4637a30..21be4b1 100644
 --- a/crates/metal2vulkan/src/pipeline/link/vertex.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/vertex.rs
 @@ -26,16 +26,19 @@
@@ -16431,7 +16484,7 @@ index 4637a308b..21be4b124 100644
              a,
              Resolved {
 diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
-index 70dd52159..b1c58cab3 100644
+index 70dd521..b1c58ca 100644
 --- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
 +++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
 @@ -685,7 +685,9 @@ pub struct LoweringInputs {
@@ -16492,7 +16545,7 @@ index 70dd52159..b1c58cab3 100644
      /// `ABGR4Unorm`, `BGR5A1Unorm`): the value rounded to a half first (to nearest even, a
      /// finite value from 65520 up to infinity), then as [`ChannelWrite::Unorm`]'s: clamped to
 diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
-index 987b414ab..d81f19417 100644
+index 987b414..d81f194 100644
 --- a/crates/metal2vulkan/src/pipeline/mod.rs
 +++ b/crates/metal2vulkan/src/pipeline/mod.rs
 @@ -132,7 +132,10 @@ pub use layout::{
@@ -16508,7 +16561,7 @@ index 987b414ab..d81f19417 100644
  pub use lower_inputs::{
      AliasView, AmplificationDraws, ChannelWrite, ExtendedRangeColor, ExtendedUnormBlend,
 diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
-index 7dd4f06cd..7251e7aad 100644
+index 7dd4f06..7251e7a 100644
 --- a/crates/metal2vulkan/src/pipeline/sym.rs
 +++ b/crates/metal2vulkan/src/pipeline/sym.rs
 @@ -145,6 +145,9 @@ pub enum HandleClass {
@@ -16536,7 +16589,7 @@ index 7dd4f06cd..7251e7aad 100644
      }
  }
 diff --git a/crates/metal2vulkan/src/pipeline/testing.rs b/crates/metal2vulkan/src/pipeline/testing.rs
-index a81c7a027..2bc6c96fa 100644
+index a81c7a0..2bc6c96 100644
 --- a/crates/metal2vulkan/src/pipeline/testing.rs
 +++ b/crates/metal2vulkan/src/pipeline/testing.rs
 @@ -129,6 +129,18 @@ pub fn profile_without(
@@ -16568,7 +16621,7 @@ index a81c7a027..2bc6c96fa 100644
          crate::pipeline::color_writes::word_colors(&r.color_attachments, r.alpha_to_coverage, p);
      inputs.rotated_colors = crate::pipeline::color_writes::rotated_colors(&r.color_attachments, p);
 diff --git a/crates/metal2vulkan/src/spirv/builder/module.rs b/crates/metal2vulkan/src/spirv/builder/module.rs
-index 7177bebfa..3c0c47ba0 100644
+index 7177beb..3c0c47b 100644
 --- a/crates/metal2vulkan/src/spirv/builder/module.rs
 +++ b/crates/metal2vulkan/src/spirv/builder/module.rs
 @@ -985,8 +985,9 @@ impl ModuleBuilder {
@@ -16584,7 +16637,7 @@ index 7177bebfa..3c0c47ba0 100644
      /// sample that calls it, which made a fragment of a few hundred emulated samples take tens of
      /// seconds to create on an RTX 3090; one that inlines every function (Mesa's) ignores it. Its
 diff --git a/crates/metal2vulkan/src/spirv/interp/sched.rs b/crates/metal2vulkan/src/spirv/interp/sched.rs
-index 376286d98..9625e6552 100644
+index 376286d..9625e65 100644
 --- a/crates/metal2vulkan/src/spirv/interp/sched.rs
 +++ b/crates/metal2vulkan/src/spirv/interp/sched.rs
 @@ -20,7 +20,9 @@ use std::cmp::Ordering;
@@ -16678,7 +16731,7 @@ index 376286d98..9625e6552 100644
          invocations: stats.into_iter().map(|(_, s)| s).collect(),
      };
 diff --git a/crates/metal2vulkan/src/spirv/ir/module.rs b/crates/metal2vulkan/src/spirv/ir/module.rs
-index 8b537c31a..bbf7a132d 100644
+index 8b537c3..bbf7a13 100644
 --- a/crates/metal2vulkan/src/spirv/ir/module.rs
 +++ b/crates/metal2vulkan/src/spirv/ir/module.rs
 @@ -1230,9 +1230,9 @@ pub struct Function {
@@ -16695,7 +16748,7 @@ index 8b537c31a..bbf7a132d 100644
  }
  
 diff --git a/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs b/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
-index d1218e5aa..81047d2fd 100644
+index d1218e5..81047d2 100644
 --- a/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
 +++ b/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
 @@ -55,7 +55,8 @@
@@ -16847,7 +16900,7 @@ index d1218e5aa..81047d2fd 100644
  /// value no instruction defines), charged to `meter`.
  fn placed_results(m: &TypedModule, meter: &mut Meter) -> Result<Vec<u32>, Error> {
 diff --git a/crates/metal2vulkan/src/structurize/emit.rs b/crates/metal2vulkan/src/structurize/emit.rs
-index b0b01ab15..8f4c3e1e0 100644
+index b0b01ab..8f4c3e1 100644
 --- a/crates/metal2vulkan/src/structurize/emit.rs
 +++ b/crates/metal2vulkan/src/structurize/emit.rs
 @@ -70,6 +70,11 @@ pub trait CodeEmitter {
@@ -16906,7 +16959,7 @@ index b0b01ab15..8f4c3e1e0 100644
                  .map_err(|_| BuildError::Control(ControlRule::CaseLiterals))?;
              Ok((lits, arm(*a, lc)))
 diff --git a/crates/metal2vulkan/src/structurize/emit/predicate.rs b/crates/metal2vulkan/src/structurize/emit/predicate.rs
-index 632c5430b..69c34dc5d 100644
+index 632c543..69c34dc 100644
 --- a/crates/metal2vulkan/src/structurize/emit/predicate.rs
 +++ b/crates/metal2vulkan/src/structurize/emit/predicate.rs
 @@ -482,11 +482,16 @@ fn stmt<E: CodeEmitter>(

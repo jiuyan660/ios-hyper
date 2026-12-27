@@ -249,6 +249,94 @@ paper_icon(UIImage *mark)
 	}];
 }
 
+/* (our list) the system's icon of a folder or a whole document, as it is, in the same box */
+static UIImage *
+system_icon(UIImage *icon)
+{
+	UIGraphicsImageRenderer *r = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(44, 56)] autorelease];
+
+	return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+		CGFloat k = MIN(44 / MAX(icon.size.width, 1), 56 / MAX(icon.size.height, 1));
+		CGSize s = CGSizeMake(icon.size.width * k, icon.size.height * k);
+		[icon drawInRect:CGRectMake((44 - s.width) / 2, (56 - s.height) / 2, s.width, s.height)];
+	}];
+}
+
+/* where the page of a drawn icon (44 x 56 points) is, and whether nothing is on it: no zipper, no "?", no label, no picture */
+static BOOL
+blank_page(UIImage *icon, CGRect *where)
+{
+	const int w = 88, h = 112;
+	uint8_t *px = calloc((size_t)(w * h * 4), 1);
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	CGContextRef c = px != NULL ? CGBitmapContextCreate(px, w, h, 8, w * 4, cs, kCGImageAlphaPremultipliedLast) : NULL;
+	int x0 = w, x1 = -1, y0 = h, y1 = -1, ink = 0;
+
+	CGColorSpaceRelease(cs);
+	if (c != NULL && icon.CGImage != NULL) {
+		CGContextDrawImage(c, CGRectMake(0, 0, w, h), icon.CGImage);
+		for (int y = 0; y < h; y++) {
+			for (int x = 0; x < w; x++) {
+				if (px[(y * w + x) * 4 + 3] > 200) {
+					x0 = MIN(x0, x), x1 = MAX(x1, x), y0 = MIN(y0, y), y1 = MAX(y1, y);
+				}
+			}
+		}
+		/* (the middle of it: not the edges, nor the folded corner at the upper right) */
+		for (int y = y0 + (y1 - y0) * 3 / 10; y < y1 - (y1 - y0) / 20; y++) {
+			for (int x = x0 + (x1 - x0) / 6; x < x1 - (x1 - x0) / 6; x++) {
+				uint8_t *p = px + (y * w + x) * 4;
+				ink += MIN(p[0], MIN(p[1], p[2])) < 215;
+			}
+		}
+	}
+	if (c != NULL) {
+		CGContextRelease(c);
+	}
+	free(px);
+	if (x1 - x0 < 20 || y1 - y0 < 20) {
+		return NO;
+	}
+	*where = CGRectMake(x0 / 2.0, y0 / 2.0, (x1 + 1 - x0) / 2.0, (y1 + 1 - y0) / 2.0);
+	return ink < 4;
+}
+
+static void
+draw_mark(NSString *text, CGRect page, CGFloat capitals, CGFloat middle, UIFontWeight weight)
+{
+	UIFont *font = [UIFont systemFontOfSize:page.size.height * capitals / 0.705 weight:weight];
+	NSDictionary *a = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: [UIColor colorWithWhite:189.0 / 255 alpha:1] };
+	CGSize s = [text sizeWithAttributes:a];
+
+	[text drawAtPoint:CGPointMake(CGRectGetMidX(page) - s.width / 2,
+	    page.origin.y + page.size.height * middle - font.capHeight / 2 - (font.ascender - font.capHeight)) withAttributes:a];
+}
+
+/*
+ * (12-27 owner: "no IPA text on IPA file icons in recently deleted") For some kinds (.ipa) the system answers here with an empty page,
+ * where Apple's own lists have a "?" and the kind's label. Those are drawn on it, measured on the same file in Downloads: the "?" in
+ * the middle, 31 % of the page's height, the label at 87.5 %, its capitals 7.8 %. A second copy ("name.ipa 2") is of the same kind.
+ */
+static UIImage *
+marked_icon(UIImage *icon, NSString *ext)
+{
+	CGRect page;
+	NSRange space = [ext rangeOfString:@" "];
+	NSString *label = label_of(space.location != NSNotFound ? [ext substringToIndex:space.location] : ext);
+
+	if (!blank_page(icon, &page)) {
+		return icon;
+	}
+	UIGraphicsImageRenderer *r = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(44, 56)] autorelease];
+	return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+		[icon drawInRect:CGRectMake(0, 0, 44, 56)];
+		draw_mark(@"?", page, 0.31, 0.50, UIFontWeightLight);
+		if (label != nil) {
+			draw_mark(label, page, 0.078, 0.875, UIFontWeightRegular);
+		}
+	}];
+}
+
 /*
  * (12-03 owner: "in On My iPhone / Downloads the files have no icons either") Apple's lists: every icon Files makes for a
  * file comes to -[DOCNodeThumbnail thumbnailOperationDidLoadThumbnail:representativeIcon:] (DocumentManagerUICore); one
@@ -390,6 +478,7 @@ ask_quicklook_icon(HakiosTrashItem *item, UITableView *table)
 	static int said;
 	NSString *path = item.url.path;
 	Class gen = objc_getClass("QLThumbnailGenerator");
+	BOOL folder = item.folder;
 
 	if (ql_icons == nil) {
 		ql_icons = [[NSMutableDictionary alloc] init];
@@ -410,17 +499,18 @@ ask_quicklook_icon(HakiosTrashItem *item, UITableView *table)
 		dispatch_async(dispatch_get_main_queue(), ^{
 			BOOL page = YES, mark = NO;
 			if (img != nil) {
-				look_at(img, &page, &mark);    /* (only an app's coloured mark is worth keeping) */
+				look_at(img, &page, &mark);
 			}
 			if (said++ < 12) {
 				hakios_files_tsay("screen: QuickLook icon of %s: %s, mark %s", path.lastPathComponent.UTF8String,
 				    img ? [NSString stringWithFormat:@"%.0fx%.0f", img.size.width, img.size.height].UTF8String :
 				    [NSString stringWithFormat:@"none (%@ %ld)", error.domain, (long)error.code].UTF8String,
-				    mark ? "yes" : "no (ours stays)");
+				    mark ? "yes" : "no");
 			}
-			if (mark) {
-				/* (all138: the icon's page is transparent on this port) the page drawn under its mark */
-				ql_icons[path] = paper_icon(img);
+			if (img != nil && (folder || page || mark)) {
+				/* a folder, or a document with its page (there since 12-27, iconagent.m: the zipper and the "?" as in
+				 * Apple's own lists): the system's icon as it is; one without a page: Apple's page under its mark */
+				ql_icons[path] = folder ? system_icon(img) : page ? marked_icon(system_icon(img), path.pathExtension) : paper_icon(img);
 				[table reloadData];
 			}
 			[table release];
@@ -1443,6 +1533,131 @@ embed_for_a_while(UIViewController *error_vc, int left)
 	});
 }
 
+/* the Recently Deleted screen this "Content Unavailable" is over, or nil: it is some other place's */
+static UIViewController *
+recently_deleted_under(UIViewController *vc)
+{
+	UIViewController *rd = recently_deleted_above(vc.parentViewController);
+	UIViewController *cur = current;
+
+	/* (its parent chain, or else its views inside the screen ours is on) */
+	if (rd == nil && cur != nil && cur.view.window != nil && [vc.view isDescendantOfView:cur.view]) {
+		rd = cur;
+	}
+	/* (all132: the browser container shows it as a SIBLING layer over Recently Deleted: under the same container) */
+	if (rd == nil && cur != nil && cur.view.window != nil && vc.view.window == cur.view.window) {
+		for (UIViewController *a = cur.parentViewController; a != nil && rd == nil; a = a.parentViewController) {
+			for (UIViewController *p = vc.parentViewController; p != nil; p = p.parentViewController) {
+				if (p == a) {
+					rd = cur;
+					break;
+				}
+			}
+		}
+	}
+	return rd;
+}
+
+/*
+ * (2026-12-27, owner: Apple's message flashes when Recently Deleted opens) viewDidAppear: comes after the layer has faded in, with
+ * the message on it. So ours goes in as the layer is about to appear, before its first picture; and what UIKit adds to the layer
+ * later is hidden in the same layout pass that would show it, not up to half a second after.
+ */
+static void (*orig_error_will)(id, SEL, BOOL);
+static void (*orig_error_is)(id, SEL, BOOL);
+static void (*orig_error_layout)(id, SEL);
+static void (*orig_error_configure)(id, SEL, id);
+static void (*orig_items_is)(id, SEL, BOOL);
+
+static void
+error_early(UIViewController *vc, const char *when)
+{
+	if (objc_getAssociatedObject(vc, overlay_key) == nil && recently_deleted_under(vc) != nil) {
+		hakios_files_tsay("screen: Content Unavailable %s: ours in it before it is seen", when);
+		embed(vc);
+	}
+}
+
+static void
+my_error_will(UIViewController *self, SEL sel, BOOL animated)
+{
+	orig_error_will(self, sel, animated);
+	error_early(self, "is about to appear");
+}
+
+static void
+my_error_is(UIViewController *self, SEL sel, BOOL animated)
+{
+	orig_error_is(self, sel, animated);
+	error_early(self, "is appearing");
+}
+
+static void
+my_error_layout(UIViewController *self, SEL sel)
+{
+	HakiosTrashController *ours;
+
+	orig_error_layout(self, sel);
+	if ((ours = objc_getAssociatedObject(self, overlay_key)) != nil) {
+		for (UIView *v in self.view.subviews) {
+			if (v != ours.view && !v.hidden) {
+				v.hidden = YES;
+			}
+		}
+	}
+}
+
+static void
+my_error_configure(UIViewController *self, SEL sel, id configuration)
+{
+	orig_error_configure(self, sel, objc_getAssociatedObject(self, overlay_key) != nil ? nil : configuration);
+}
+
+/* Recently Deleted itself: ours on it before its first picture (attach again at viewDidAppear:, as before) */
+static void
+my_items_is(UIViewController *self, SEL sel, BOOL animated)
+{
+	orig_items_is(self, sel, animated);
+	if (is_recently_deleted(self) && objc_getAssociatedObject(self, overlay_key) == nil) {
+		attach(self);
+	}
+}
+
+/* SEL of CLASS alone, inherited or its own, answered by MINE */
+static void
+hook_class(Class class, SEL sel, IMP mine, void *original)
+{
+	Method m = class != Nil ? class_getInstanceMethod(class, sel) : NULL;
+
+	if (m == NULL) {
+		hakios_files_tsay("screen: %s has no %s", class != Nil ? class_getName(class) : "(no such class)", sel_getName(sel));
+		return;
+	}
+	*(IMP *)original = method_getImplementation(m);
+	class_replaceMethod(class, sel, mine, method_getTypeEncoding(m));
+}
+
+void hakios_files_screen_start(void);
+void
+hakios_files_screen_start(void)
+{
+	Class error = objc_getClass("DocumentManagerExecutables.DOCErrorViewController");
+	Class items = objc_getClass("DocumentManagerExecutables.DOCItemCollectionViewController");
+
+	static BOOL done;
+
+	/* (asked again at every screen that appears: their framework may not be in yet at launch) */
+	if (done || error == Nil || items == Nil) {
+		return;
+	}
+	done = YES;
+	hook_class(error, @selector(viewWillAppear:), (IMP)my_error_will, &orig_error_will);
+	hook_class(error, sel_registerName("viewIsAppearing:"), (IMP)my_error_is, &orig_error_is);
+	hook_class(error, @selector(viewDidLayoutSubviews), (IMP)my_error_layout, &orig_error_layout);
+	hook_class(error, sel_registerName("setContentUnavailableConfiguration:"), (IMP)my_error_configure, &orig_error_configure);
+	hook_class(items, sel_registerName("viewIsAppearing:"), (IMP)my_items_is, &orig_items_is);
+}
+
 /* called for every view controller that appears in Files (trash_view.m's viewDidAppear: hook) */
 void hakios_files_screen_appeared(UIViewController *vc);
 void
@@ -1454,24 +1669,8 @@ hakios_files_screen_appeared(UIViewController *vc)
 	}
 	/* Apple's "Content Unavailable" over our screen: ours goes into it */
 	if (strcmp(class_getName([vc class]), "DocumentManagerExecutables.DOCErrorViewController") == 0) {
-		UIViewController *rd = recently_deleted_above(vc.parentViewController);
-		UIViewController *cur = current;
+		UIViewController *rd = recently_deleted_under(vc);
 
-		/* (its parent chain, or else its views inside the screen ours is on) */
-		if (rd == nil && cur != nil && cur.view.window != nil && [vc.view isDescendantOfView:cur.view]) {
-			rd = cur;
-		}
-		/* (all132: the browser container shows it as a SIBLING layer over Recently Deleted: under the same container) */
-		if (rd == nil && cur != nil && cur.view.window != nil && vc.view.window == cur.view.window) {
-			for (UIViewController *a = cur.parentViewController; a != nil && rd == nil; a = a.parentViewController) {
-				for (UIViewController *p = vc.parentViewController; p != nil; p = p.parentViewController) {
-					if (p == a) {
-						rd = cur;
-						break;
-					}
-				}
-			}
-		}
 		hakios_files_tsay("screen: Content Unavailable shown (%s)", rd ? "over Recently Deleted: ours in it" : "elsewhere: left");
 		if (rd != nil) {
 			embed_for_a_while(vc, 6);

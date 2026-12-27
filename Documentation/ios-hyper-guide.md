@@ -31,7 +31,7 @@ iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once bef
     fixes. The phone steps (copying, installing, fastboot) only need `adb` and `fastboot`, which work on a Mac too.
 - **Apple's iOS 27.0 for the iPhone 11** (build 24A437): the file `iPhone12,1_27.0_24A437_Restore.ipsw` (about 10 GB),
   from Apple's servers (sites such as ipsw.me list Apple's own download links). It must be exactly this one.
-- **Optional, for App Store downloads:** a Mac with Apple silicon, signed in to the App Store with your Apple ID.
+- **Optional, for protected App Store apps:** an Apple-silicon Mac, once, to make your decryption key. Signing in needs no Mac.
 
 ## The easy way on Windows
 
@@ -199,12 +199,10 @@ button while the cable is in shows this dark screen first; press **Power** once 
 
 ## 8. Using iOS
 
-- **App Store: not yet for everyone.** Everything for it is built in, but it needs two personal things made with a Mac's help: (1) an Apple ID already signed in
-  (signing in on the phone itself does not work yet; how the developer's phone got its account is not yet written up),
-  and (2) a key file to unlock downloaded apps. For (2), on your own Apple-silicon Mac: build unfairplay there as its README says
-  (https://github.com/DrWhax/unfairplay), run `sudo ./unfairplay export-enrollment --output enrollment.snapshot`, copy the
-  file to your build computer and build again with `ENROLLMENT_SNAPSHOT=/path/to/enrollment.snapshot` in
-  `ios-hyper.conf` (`STEP=system ./ios-hyper-build.sh`) and put the new system on the phone as in section 9. The file is personal: never share it, nor an image built with it.
+- **App Store:** sign in on the phone, on the App Store's account page; the first download asks once more. Protected apps also need
+  your own decryption key, `enrollment.snapshot`, made once on an Apple-silicon Mac and added on the same page under **Decryption
+  Key**. Both are described in [the Apple ID guide](appleid-setup-guide.md); please read its warning before signing in. The key is
+  personal: never share it, nor an image built with it.
 - **App Store region:** the build uses the United States store. Another country: `STORE_COUNTRY=<number>` in
   `ios-hyper.conf` (Apple's storefront number of your Apple ID's country).
 - **Your own wallpaper:** `WALLPAPER_IMAGE=/path/to/picture.png` in `ios-hyper.conf`; or one of Apple's colour stripes:

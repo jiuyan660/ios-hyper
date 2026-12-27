@@ -50,7 +50,9 @@ week before these were 20 frames a second everywhere and 31–36 ms for the home
 | The bundle | `darwin/userland/metal.sh` | the plug-in over the driver and Mesa, arm64e, pacstrip, ldid → `$OBJ/HakiosMetal` |
 | The images | `darwin/userland/root26-darwin.sh`, `darwin/tools/mkimage26.py --metal` | the bundle in the small image (`/hakios/lib/HakiosMetal.bundle`); in the system image the link `/System/Library/Extensions/HakiosMetal.bundle` to it, and the system's `.metallib` files |
 
-Only the window server is shown the device (the plug-in's default). `metal_all=1` shows it to every process.
+Every process is shown the device but `iconservicesagent`, `MercuryPosterExtension` and `mediaplaybackd` (`HM_NOT` in the plug-in says
+why). `metal_not=NAME,NAME` takes more out, `metal_procs=NAME,NAME` puts one in, and `metal_all=0` goes back to the list of programs
+(`HM_SHOWN`) and installed apps.
 
 ## Building and booting
 
@@ -160,7 +162,7 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
 - **Compiled stages across boots.** `/private/var` starts empty at every boot of iOS 27 here. The stages a run
   compiled are taken off the phone over SSH (`darwin/tools/metal-cache-pull.sh`) into the next small image, where
   the plug-in reads them after its own cache (`/hakios/share/hakios-metal-cache`).
-- **Other processes.** Only the window server is shown the device (`metal_procs=NAME,NAME` shows it to others).
+- **Icons.** `iconservicesagent` is not shown the device.
   iconservicesagent draws iOS 26's icons with RenderBox, SwiftUI's renderer, and downsamples them with CoreImage.
   With `metal_procs=iconservicesagent` every pipeline it asks for now compiles: its custom effects link the visible
   functions they call (`custom_fn`, through the pipeline's linked functions), and CoreImage's stitched kernels

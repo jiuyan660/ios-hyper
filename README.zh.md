@@ -68,8 +68,9 @@ echo "PHONE_PULL=$HOME/ios-hyper-phone"              >> ios-hyper.conf
 | 视频 | 通过软件解码（FFmpeg）播放 H.264 和 HEVC 视频 |
 | 文件 | “文件” App，支持持久存储（“我的 iPhone”）和“最近删除” |
 | App | 已解密的 IPA 可直接安装：在主屏幕编辑模式（图标抖动时）中有安装选项 |
-| App Store | Apple 官方的 App Store、账户页面和登录，可用你的 Apple 账户下载和安装 App。下载时需要再登录一次（仅一次）；受保护的 App 需要解密密钥（见[指南](Documentation/appleid-setup-guide.md)） |
-| iCloud | 通过本地 USB 桥接，借助机主的 Mac 连接 Apple 账户，在“设置”中进行原生 iCloud 登录 |
+| Siri | 用语音提问，Siri 会语音回答；采用 iOS 27 的新外观：屏幕边缘的光效和“设置”中的新 Siri 页面 |
+| App Store | Apple 官方的 App Store，直接在手机上使用：在 Apple 自己的页面登录，用你的 Apple 账户获取、安装和更新 App。已拥有的 App 会显示云朵按钮。首次下载时需要再登录一次；受保护的 App 使用你自己的解密密钥打开（见[指南](Documentation/appleid-setup-guide.md)） |
+| iCloud | 直接在手机上，通过 Apple 自己的登录页面登录你的 Apple 账户。同步（备忘录、照片）尚不可用 |
 
 ## 游戏
 
@@ -86,9 +87,10 @@ Metal 经由 metal2vulkan，OpenGL ES 经由 zink。以下四款游戏都能以�
 
 ## 尚未支持
 
-- Siri 和 Apple 智能。
+- Apple 智能。Siri 已有其外观（`siri_look=0` 可关闭），但没有背后的功能。
+- iCloud 同步。
 - 计步器、NFC 读卡器。
-- 隔空投送、CarPlay
+- CarPlay
 - 触控 ID
 - 双卡
 

@@ -39,8 +39,90 @@ static bool usbmux_started;
 static bool usbmux_opened;
 static volatile uint32_t usbmux_io_seq;
 static volatile uint32_t usbmux_worker_kick;
+static volatile uint32_t usbmux_manual_recover_req;
 static uint8_t usbmux_rx_bounce[16384];
 static uint8_t usbmux_tx_bounce[16384];
+
+/* ---- Wave-68 USB self-healing & 4 s enumeration stall watchdog (integer-only) ---- */
+#define HAKIOS_USB_W68_STALL_TIMEOUT_MS    4000u
+#define HAKIOS_USB_W68_RECOVER_COOLDOWN_MS 4000u
+#define HAKIOS_USB_W68_MAX_RECOVER_PLUG    2u
+#define HAKIOS_USB_W68_MAX_IOFAIL_STREAK   8u
+#define HAKIOS_USB_W68_DISCONNECT_HOLD_MS  120u
+
+struct hakios_usb_stall_wd {
+	uint32_t last_bus_resets;
+	uint32_t last_ep0_activity;
+	uint32_t stall_ms;
+	uint32_t cooldown_ms;
+	uint32_t recover_this_plug;
+	uint32_t iofail_streak;
+	bool     saw_bus_activity;
+	bool     initialized;
+};
+
+static uint32_t
+hakios_usb_wd_step(struct hakios_usb_stall_wd *wd, uint32_t phase, bool configured,
+    uint32_t bus_resets, uint32_t ep0_activity, bool manual_req, uint32_t elapsed_ms)
+{
+	if (!wd->initialized) {
+		wd->last_bus_resets = bus_resets;
+		wd->last_ep0_activity = ep0_activity;
+		wd->initialized = true;
+	}
+	if (wd->cooldown_ms > 0u) {
+		wd->cooldown_ms = (elapsed_ms >= wd->cooldown_ms) ? 0u : (wd->cooldown_ms - elapsed_ms);
+	}
+	if (manual_req) {
+		wd->stall_ms = 0u;
+		wd->cooldown_ms = HAKIOS_USB_W68_RECOVER_COOLDOWN_MS;
+		wd->saw_bus_activity = false;
+		wd->last_bus_resets = bus_resets;
+		wd->last_ep0_activity = ep0_activity;
+		return QCOM_USB_RECOVER_REASON_MANUAL;
+	}
+	if (phase == QCOM_USB_DEBUG_IO_FAILED) {
+		if (wd->cooldown_ms == 0u && wd->iofail_streak < HAKIOS_USB_W68_MAX_IOFAIL_STREAK) {
+			wd->iofail_streak++;
+			wd->stall_ms = 0u;
+			wd->cooldown_ms = HAKIOS_USB_W68_RECOVER_COOLDOWN_MS;
+			wd->saw_bus_activity = false;
+			return QCOM_USB_RECOVER_REASON_IOFAIL;
+		}
+		return QCOM_USB_RECOVER_REASON_NONE;
+	}
+	if (phase != QCOM_USB_DEBUG_ACTIVE) {
+		return QCOM_USB_RECOVER_REASON_NONE;
+	}
+	if (configured) {
+		wd->stall_ms = 0u;
+		wd->recover_this_plug = 0u;
+		wd->iofail_streak = 0u;
+		wd->saw_bus_activity = false;
+		wd->last_bus_resets = bus_resets;
+		wd->last_ep0_activity = ep0_activity;
+		return QCOM_USB_RECOVER_REASON_NONE;
+	}
+	if (bus_resets != wd->last_bus_resets || ep0_activity != wd->last_ep0_activity) {
+		wd->last_bus_resets = bus_resets;
+		wd->last_ep0_activity = ep0_activity;
+		wd->saw_bus_activity = true;
+		wd->stall_ms = 0u;
+		return QCOM_USB_RECOVER_REASON_NONE;
+	}
+	if (wd->saw_bus_activity && wd->recover_this_plug < HAKIOS_USB_W68_MAX_RECOVER_PLUG) {
+		uint32_t next_ms = wd->stall_ms + elapsed_ms;
+		wd->stall_ms = (next_ms < wd->stall_ms) ? HAKIOS_USB_W68_STALL_TIMEOUT_MS : next_ms;
+		if (wd->stall_ms >= HAKIOS_USB_W68_STALL_TIMEOUT_MS && wd->cooldown_ms == 0u) {
+			wd->recover_this_plug++;
+			wd->stall_ms = 0u;
+			wd->cooldown_ms = HAKIOS_USB_W68_RECOVER_COOLDOWN_MS;
+			wd->saw_bus_activity = false;
+			return QCOM_USB_RECOVER_REASON_STALL;
+		}
+	}
+	return QCOM_USB_RECOVER_REASON_NONE;
+}
 
 static void
 usbmux_on_io(void)
@@ -59,9 +141,19 @@ usbmux_wake_worker(void)
 static void
 usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 {
+	struct hakios_usb_stall_wd wd;
+	uint64_t last_ns = 0;
 	int last_active = -1;
 
+	bzero(&wd, sizeof(wd));
+	absolutetime_to_nanoseconds(mach_absolute_time(), &last_ns);
+
 	for (;;) {
+		struct qcom_usb_debug_status ds;
+		struct qcom_usb_recover_stats rs;
+		uint64_t now_ns = 0;
+		uint32_t elapsed_ms = 0;
+		bool manual_req = __atomic_exchange_n(&usbmux_manual_recover_req, 0u, __ATOMIC_ACQ_REL) != 0u;
 		int active = qcom_usb_mux_active();
 		int busy = active || qcom_usb_mux_rx_pending() > 0 || qcom_usb_mux_tx_pending() > 0 ||
 		    qcom_usb_debug_poll_active();
@@ -72,6 +164,34 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 			last_active = active;
 			RedwoodUSBMuxNotifyHost(active != 0);
 		}
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		if (now_ns > last_ns) {
+			uint64_t diff_ms = (now_ns - last_ns) / 1000000ULL;
+			elapsed_ms = diff_ms > 60000ULL ? 60000u : (uint32_t)diff_ms;
+		}
+		last_ns = now_ns;
+
+		qcom_usb_debug_get_status(&ds);
+		qcom_usb_debug_get_recover_stats(&rs);
+		uint32_t reason = hakios_usb_wd_step(&wd, ds.phase, rs.configured != 0u,
+		    rs.bus_resets, rs.ep0_activity, manual_req, elapsed_ms);
+		if (reason != QCOM_USB_RECOVER_REASON_NONE) {
+			qcom_usb_debug_note_recover_reason(reason);
+			printf("usb: Wave-68 self-heal triggered (reason=%u phase=%u resets=%u ep0=%u)\n",
+			    reason, ds.phase, rs.bus_resets, rs.ep0_activity);
+			if (qcom_usb_debug_recover_begin() == 1) {
+				lck_mtx_lock(&usbmux_worker_lock);
+				struct timespec hold = { .tv_sec = 0, .tv_nsec = HAKIOS_USB_W68_DISCONNECT_HOLD_MS * 1000 * 1000 };
+				(void)msleep((void *)&usbmux_manual_recover_req, &usbmux_worker_lock, PZERO, "hkusb_hold", &hold);
+				lck_mtx_unlock(&usbmux_worker_lock);
+				int ok = qcom_usb_debug_recover_finish();
+				printf("usb: Wave-68 self-heal finish ok=%d\n", ok);
+				absolutetime_to_nanoseconds(mach_absolute_time(), &last_ns);
+				continue;
+			}
+		}
+
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) != 0u) {
 			continue;
 		}
@@ -351,6 +471,30 @@ sysctl_usb_enable(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_usb_enable, "I", "Bring up SM8850 USB at runtime (1=debug, 2=Apple 0x05AC:0x12A8)");
+
+static int
+sysctl_usb_recover(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	struct qcom_usb_recover_stats rs;
+	qcom_usb_debug_get_recover_stats(&rs);
+	int val = (int)rs.recoveries;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (!usbmux_started) {
+		return ENXIO;
+	}
+	if (val != 0) {
+		__atomic_store_n(&usbmux_manual_recover_req, 1u, __ATOMIC_RELEASE);
+		usbmux_wake_worker();
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_recover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_usb_recover, "I", "Wave-68 DWC3 USB two-phase soft-disconnect recovery (write 1 to trigger)");
 
 void
 hakios_usbmux_init(void)

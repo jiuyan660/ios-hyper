@@ -217,6 +217,24 @@ my_glGetError(void *context)
 	return glGetError();
 }
 
+/* (2026-12-27, #8) a shader Mesa refuses: why, in the log (an app says no more than "Failed to compile vertex shader") */
+static void
+my_glCompileShader(void *context, GLuint shader)
+{
+	static _Atomic unsigned said;
+	GLint done = 1;
+
+	enter(context);
+	glCompileShader(shader);
+	glGetShaderiv(shader, 0x8b81 /* GL_COMPILE_STATUS */, &done);
+	if (!done && atomic_fetch_add(&said, 1) < 12) {
+		char why[400] = "";
+
+		glGetShaderInfoLog(shader, sizeof(why) - 1, NULL, why);
+		say("shader %u refused: %s\n", shader, why);
+	}
+}
+
 /*
  * (12-09, System Check es2/es3.occlusion: "48 for the visible triangle, want 1") GL_ANY_SAMPLES_PASSED(_CONSERVATIVE) is a
  * yes/no query; through zink its result came back as the number of samples that passed. Each query's target is noted at
@@ -1966,6 +1984,15 @@ surface_kind(GLenum format, GLenum type, size_t *bytes)
 		*bytes = 8;
 		return true;
 	}
+	/* (2026-12-27) the planes of a camera's or a video's picture (420v / 420f): brightness, and the two colours */
+	if (type == GL_UNSIGNED_BYTE && (format == 0x1903 /* RED */ || format == 0x1909 /* LUMINANCE */ || format == 0x1906 /* ALPHA */)) {
+		*bytes = 1;
+		return true;
+	}
+	if (type == GL_UNSIGNED_BYTE && (format == 0x8227 /* RG */ || format == 0x190a /* LUMINANCE_ALPHA */)) {
+		*bytes = 2;
+		return true;
+	}
 	return false;
 }
 
@@ -2057,6 +2084,10 @@ my_texImageIOSurface_invert(id self, SEL selector, IOSurfaceRef surface, unsigne
 	}
 	if (bytes == 4) {
 		glTexImage2D((GLenum)target, 0, GL_RGBA, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	} else if (bytes < 4) {
+		GLint inside = e->api < 3 ? (GLint)format : format == 0x1903 ? 0x8229 /* R8 */ : format == 0x8227 ? 0x822b /* RG8 */ : (GLint)format;
+
+		glTexImage2D((GLenum)target, 0, inside, (GLsizei)width, (GLsizei)height, 0, (GLenum)format, GL_UNSIGNED_BYTE, pixels);
 	} else {
 		glTexImage2D((GLenum)target, 0, e->api >= 3 ? 0x881a /* GL_RGBA16F */ : GL_RGBA, (GLsizei)width, (GLsizei)height, 0,
 		    GL_RGBA, e->api >= 3 ? 0x140b : 0x8d61, pixels);
@@ -2156,6 +2187,13 @@ surfaces_back(struct eagl *e)
 
 					for (GLsizei x = 0; x < t->width * 4; x++) {
 						h[x] = float_to_half(f[x]);
+					}
+				} else if (bytes < 4) {
+					for (GLsizei x = 0; x < t->width; x++) {
+						to[bytes * (size_t)x] = from[4 * x + (t->format == 0x1906 ? 3 : 0)];
+						if (bytes == 2) {
+							to[2 * x + 1] = from[4 * x + (t->format == 0x190a ? 3 : 1)];
+						}
 					}
 				} else if (t->format == 0x80e1) {
 					for (GLsizei x = 0; x < t->width; x++) {

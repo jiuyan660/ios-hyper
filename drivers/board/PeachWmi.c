@@ -42,7 +42,7 @@ static void tlv(unsigned char *p, unsigned tag, unsigned bytes) { p32(p, tag << 
 static int bad(PeachWmi *w) { return w->error = PeachCeProtocol; }
 unsigned peach_wmi_chain_mask; /* (HakiOS) 0: the firmware's chains; else only these (nw_pk_chains) */
 unsigned peach_wmi_scan_active = 0; /* (HakiOS) 0: safe passive scan (default); 1: passive + ALLOW_HT/VHT/HE */
-unsigned peach_wmi_txpower_sar = 30; /* (HakiOS) 0: omit; >0: WMI_PDEV_PARAM_TXPOWER_LIMIT2G/5G SAR cap (dBm) */
+unsigned peach_wmi_txpower_sar = 0; /* (HakiOS) 0: omit, the firmware keeps its own limits; >0: WMI_PDEV_PARAM_TXPOWER_LIMIT2G/5G SAR cap (dBm) */
 unsigned peach_wmi_idle_ps = 0; /* (HakiOS) 0: disable WMI_PDEV_PARAM_IDLE_PS_CONFIG; 1: enable IMPS */
 unsigned peach_wmi_dpd = 1; /* (HakiOS) 1: default; 0: WMI_PDEV_PARAM_DPD_ENABLE 0 */
 static PeachWmiPeer *peer_find(PeachWmi *w, const unsigned char mac[6])
@@ -397,16 +397,29 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     w->heard[five][3]++;
     const unsigned char *ssid = NULL;
     unsigned ssid_bytes = 0, dtim_period = 0, ds_channel = 0;
-    for (size_t pos = 36; pos < bytes;) {
-        if (bytes - pos < 2 || frame[pos + 1] > bytes - pos - 2) return;
+    /* What follows an element that does not fit is left out, and a second name is passed over: the network itself is kept.
+     * (Such beacons were dropped whole and without a word: #32, a router that was only missing with 160 MHz on.) */
+    size_t good = 36;
+    unsigned odd = 0;
+    for (size_t pos = 36; pos < bytes; good = pos) {
+        if (bytes - pos < 2 || frame[pos + 1] > bytes - pos - 2) { odd |= 1; break; }
         unsigned size = frame[pos + 1];
         if (!frame[pos]) {
-            if (ssid || size > 32) return;
-            ssid = frame + pos + 2; ssid_bytes = size;
+            if (ssid) odd |= 2;
+            else if (size > 32) { odd |= 4; break; }
+            else { ssid = frame + pos + 2; ssid_bytes = size; }
         }
         if (frame[pos] == 3 && size == 1) ds_channel = frame[pos + 2];
         if (frame[pos] == 5 && size >= 4) dtim_period = frame[pos + 3];
         pos += 2 + size;
+    }
+    if (odd || !ssid) {
+        static unsigned told;
+        if (told < 24) {
+            told++;
+            report(w, "WMI odd beacon MHz/why (1 cut, 2 second name, 4 long name, 8 no name)", frequency, odd | (ssid ? 0 : 8));
+            report(w, "WMI odd beacon bytes/understood", bytes, (uint32_t)good);
+        }
     }
     if (!ssid) return;
     /* Reject 2.4 GHz off-channel bleed-through beacons whose DS Parameter Set IE
@@ -446,8 +459,8 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     }
     b->beacon_interval = u16(frame + 32); b->capability = u16(frame + 34);
     if (dtim_period) b->dtim_period = dtim_period;
-    b->ies_truncated = bytes - 36 > sizeof(b->ies);
-    b->ie_bytes = b->ies_truncated ? sizeof(b->ies) : bytes - 36;
+    b->ies_truncated = good - 36 > sizeof(b->ies);
+    b->ie_bytes = b->ies_truncated ? sizeof(b->ies) : (unsigned)(good - 36);
     memcpy(b->ies, frame + 36, b->ie_bytes);
     w->heard[five][4]++;
 }

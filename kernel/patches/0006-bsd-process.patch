@@ -1185,6 +1185,55 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  
  /*
   * Jetsam Page Shortage Thresholds (PSTs):
+@@ -4814,6 +4814,20 @@ memstat_do_priority_kill(jetsam_state_t state,
+ 			state->bg_approached = true;
+ 			memorystatus_broadcast_jetsam_pressure(kVMPressureBackgroundJetsam);
+ 		}
++		/*
++		 * Wave-67/68 anti-cascade guard: wait briefly (max 750 ms, early-exit as soon as
++		 * system health recovers) after killing a foreground app (Band 100..139) so async
++		 * exit page/compressor teardown finishes before Jetsam marches into core daemons.
++		 */
++		if (priority >= JETSAM_PRIORITY_FOREGROUND && priority < 140) {
++			for (int settle = 0; settle < 30; settle++) {
++				struct memorystatus_system_health_s settle_health;
++				if (memstat_check_system_health(&settle_health)) {
++					break;
++				}
++				delay_for_interval(25, NSEC_PER_MSEC);
++			}
++		}
+ 	}
+ 	os_reason_free(jetsam_reason);
+ 
+@@ -5448,22 +5462,13 @@ memorystatus_kill_specific_process(pid_t victim_pid, uint32_t cause, os_reason_t
+ void
+ proc_memstat_skip(proc_t p, boolean_t set)
+ {
+-#if DEVELOPMENT || DEBUG
+-	if (p) {
+-		proc_list_lock();
+-		if (set == TRUE) {
+-			p->p_memstat_state |= P_MEMSTAT_SKIP;
+-		} else {
+-			p->p_memstat_state &= ~P_MEMSTAT_SKIP;
+-		}
+-		proc_list_unlock();
+-	}
+-#else
+-#pragma unused(p, set)
+ 	/*
+-	 * do nothing
++	 * Wave-68: match RELEASE iOS kernel (no-op). On a DEVELOPMENT kernel with
++	 * no swap, granting P_MEMSTAT_SKIP during EXC_RESOURCE lets memorystatus skip
++	 * a multi-GB runaway app and kill core daemons (SpringBoard/backboardd).
+ 	 */
+-#endif /* DEVELOPMENT || DEBUG */
++	(void)p;
++	(void)set;
+ 	return;
+ }
+ 
 diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
 --- a/bsd/kern/kern_memorystatus_internal.h
 +++ b/bsd/kern/kern_memorystatus_internal.h

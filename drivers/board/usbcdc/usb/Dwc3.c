@@ -132,6 +132,7 @@ struct dwc3 {
     uint8_t mtp_if_string[16], mtp_ms_os_string[USB_MTP_MS_OS_STR_BYTES];
     /* Keep Port 1 telemetry & fault-backoff counters at tail so COM6/EP0/NCM/MTP offsets stay invariant. */
     uint8_t data_rx_err_streak, data_tx_err_streak;
+    uint32_t bus_resets, ep0_activity, com6_errors;
     uint64_t data_rx_bytes, data_tx_bytes, data_tx_chunks, data_tx_zlp;
     uint64_t data_tx_errors, data_rx_errors, data_rx_overflow;
     /* Apple USB Mode (0x05AC:0x12A8) USBMux state */
@@ -593,20 +594,72 @@ static void data_rx_push(struct dwc3 *d, const uint8_t *bytes, size_t count)
     d->data_rx_used += (uint32_t)n;
     d->data_rx_overflow += count - n;
 }
-static int wait_mask_limit(struct dwc3 *d, uint32_t reg, uint32_t mask, uint32_t want,
-                           unsigned polls)
+static int wait_mask_limit_us(struct dwc3 *d, uint32_t reg, uint32_t mask, uint32_t want,
+                              unsigned polls, uint32_t step_us)
 {
     unsigned i;
     for (i = 0; i < polls; i++) {
         if ((rd(d, reg) & mask) == want) return 0;
-        d->io.delay_us(d->io.cookie, 1);
+        d->io.delay_us(d->io.cookie, step_us);
     }
     trace(d, DWC3_TRACE_TIMEOUT, reg, rd(d, reg));
     return -3;
 }
+static int wait_mask_limit(struct dwc3 *d, uint32_t reg, uint32_t mask, uint32_t want,
+                           unsigned polls)
+{
+    return wait_mask_limit_us(d, reg, mask, want, polls, 1u);
+}
 static int wait_mask(struct dwc3 *d, uint32_t reg, uint32_t mask, uint32_t want)
 {
     return wait_mask_limit(d, reg, mask, want, COMMAND_POLLS);
+}
+static void dwc3_dctl_write_safe(struct dwc3 *d, uint32_t val)
+{
+    wr(d, DWC3_DCTL, val & ~(0xfu << 5));
+}
+static void dwc3_drain_events(struct dwc3 *d, unsigned interrupts)
+{
+    unsigned i;
+    if (interrupts == 0u || interrupts > 32u) interrupts = 1u;
+    for (i = 0u; i < interrupts; i++) {
+        uint32_t raw = rd(d, DWC3_GEVNTCOUNT(i));
+        uint32_t cnt;
+        if (raw == UINT32_MAX) return;
+        cnt = raw & DWC3_GEVNTCOUNT_MASK;
+        if (cnt != 0u) {
+            wr(d, DWC3_GEVNTCOUNT(i), cnt);
+        }
+    }
+}
+static int dwc3_halt_drain(struct dwc3 *d, unsigned interrupts, unsigned max_ms)
+{
+    unsigned i, polls;
+    if (interrupts == 0u || interrupts > 32u) interrupts = 1u;
+    wr(d, DWC3_GUSB2PHYCFG(0),
+       rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
+    wr(d, DWC3_GUSB3PIPECTL(0),
+       rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
+    for (i = 0u; i < interrupts; i++) {
+        uint32_t siz = rd(d, DWC3_GEVNTSIZ(i));
+        if (siz != UINT32_MAX) {
+            wr(d, DWC3_GEVNTSIZ(i), siz | (1u << 31));
+        }
+    }
+    dwc3_drain_events(d, interrupts);
+    dwc3_dctl_write_safe(d, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
+    polls = max_ms * 10u;
+    if (polls == 0u) polls = 100u;
+    for (i = 0u; i < polls; i++) {
+        dwc3_drain_events(d, interrupts);
+        if ((rd(d, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT) == DWC3_DSTS_DEVCTRLHLT) {
+            dwc3_drain_events(d, interrupts);
+            return 0;
+        }
+        d->io.delay_us(d->io.cookie, 100u);
+    }
+    trace(d, DWC3_TRACE_TIMEOUT, DWC3_DSTS, rd(d, DWC3_DSTS));
+    return -3;
 }
 static int ep_command(struct dwc3 *d, unsigned ep, uint32_t cmd,
                       uint32_t p0, uint32_t p1, uint32_t p2)
@@ -1083,6 +1136,7 @@ static int setup_request(struct dwc3 *d)
     uint16_t ncm_d_if = (uint16_t)ncm_data_if(d);
     size_t n = 0;
     int ok = 0;
+    d->ep0_activity++;
     int is_ncm_req = d->ncm_enabled &&
                      ((s[0] == 0x21u || s[0] == 0xa1u || s[0] == 0x01u || s[0] == 0x81u) &&
                       (index == ncm_c_if || index == ncm_d_if));
@@ -1570,6 +1624,10 @@ static int device_event(struct dwc3 *d, unsigned event)
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN ||
         event == DWC3_DEVT_ERRTICERR || event == DWC3_DEVT_EVNTOVERFLOW) {
         uint8_t was_configured = d->configured;
+        if (event == DWC3_DEVT_USBRST) {
+            d->bus_resets++;
+            d->ep0_activity++;
+        }
         d->configured = d->dtr = d->data_dtr = d->zlp_pending = d->data_zlp_pending = 0;
         d->super_speed = 0u;
         d->in_length = 0;
@@ -2039,16 +2097,17 @@ int dwc3_init_flags(void *context, size_t context_bytes,
         trace(d, DWC3_TRACE_ID, DWC3_GHWPARAMS1, params);
         return -2;
     }
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
-    if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
-    wr(d, DWC3_GUSB2PHYCFG(0),
-       rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
-    wr(d, DWC3_GUSB3PIPECTL(0),
-       rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
+    wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
+    if (dwc3_halt_drain(d, interrupts, 100u) != 0) {
+        if (!(init_flags & DWC3_INIT_FLAG_FORCE_RECOVER)) {
+            return -3;
+        }
+        (void)ep_command(d, 0, DWC3_DEPCMD_SETSTALL, 0, 0, 0);
+        (void)dwc3_halt_drain(d, interrupts, 20u);
+    }
     d->io.delay_us(d->io.cookie, 1000);
-    wr(d, DWC3_DCTL, (rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | (0xfu << 5))) |
-                     DWC3_DCTL_CSFTRST);
-    if (wait_mask_limit(d, DWC3_DCTL, DWC3_DCTL_CSFTRST, 0, 200000u)) return -3;
+    dwc3_dctl_write_safe(d, (rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP) | DWC3_DCTL_CSFTRST);
+    if (wait_mask_limit_us(d, DWC3_DCTL, DWC3_DCTL_CSFTRST, 0, 2000u, 100u)) return -3;
     wr(d, DWC3_GUSB2PHYCFG(0),
        rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
     if (d->usb31)
@@ -2356,7 +2415,7 @@ void dwc3_get_init_diag(const struct dwc3 *d, struct dwc3_init_diag *out)
 int dwc3_start(struct dwc3 *d)
 {
     if (!d || !d->initialized || d->failed) return -1;
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_RUN_STOP);
+    dwc3_dctl_write_safe(d, rd(d, DWC3_DCTL) | DWC3_DCTL_RUN_STOP);
     d->running = 1; return 0;
 }
 int dwc3_poll(struct dwc3 *d, unsigned budget)
@@ -2831,6 +2890,7 @@ uint32_t dwc3_event_pending_bytes(struct dwc3 *d)
 int dwc3_stop(struct dwc3 *d)
 {
     unsigned ep;
+    int end_err = 0;
     if (!d || !d->initialized) return -1;
     d->dtr = d->data_dtr = d->configured = 0;
     rx_reset(d);
@@ -2838,26 +2898,34 @@ int dwc3_stop(struct dwc3 *d)
     ncm_state_reset(d);
     mtp_state_reset(d);
     mux_state_reset(d);
-    wr(d, DWC3_GEVNTSIZ(0), EVENT_BYTES | (1u << 31));
-    for (ep = 0; ep < EP_COUNT; ep++) {
-        if (ep_unused(d, ep)) continue;
-        if (ep < 2 && d->control_state != CTRL_IN_ACTIVE && d->control_state != CTRL_OUT_ACTIVE)
-            continue;
-        if (end_transfer(d, ep)) {
-            if (ep >= EP_NCM_NOTIFY || d->apple_mode) {
-                d->active[ep] = 0;
-                continue;
-            }
-            return -4;
-        }
-    }
+    wr(d, DWC3_GUSB2PHYCFG(0),
+       rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
     wr(d, DWC3_GUSB3PIPECTL(0),
        rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
+    wr(d, DWC3_GEVNTSIZ(0), EVENT_BYTES | (1u << 31));
+    dwc3_drain_events(d, 1u);
+    for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) {
+        if (ep_unused(d, ep)) continue;
+        if (end_transfer(d, ep)) {
+            d->active[ep] = 0;
+            if (ep < EP_NCM_NOTIFY && !d->apple_mode && end_err == 0) {
+                end_err = -4;
+            }
+        }
+    }
+    for (ep = 0u; ep < 2u; ep++) {
+        if (!d->active[ep]) continue;
+        if (end_transfer(d, ep)) {
+            (void)ep_command(d, 0, DWC3_DEPCMD_SETSTALL, 0, 0, 0);
+            d->active[ep] = 0;
+        }
+    }
+    d->control_state = CTRL_SETUP;
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
-    if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
+    if (dwc3_halt_drain(d, 1u, 100u) != 0) return -3;
     d->super_speed = 0u;
-    d->running = 0; return 0;
+    d->running = 0;
+    return end_err;
 }
 
 int dwc3_superspeed_capable(const struct dwc3 *d)
@@ -2876,6 +2944,26 @@ uint32_t dwc3_link_speed_mbps(const struct dwc3 *d)
     if (d->super_speed >= 2u) return 10000u;
     if (d->super_speed == 1u) return 5000u;
     return d->full_speed ? 12u : 480u;
+}
+
+int dwc3_configured(const struct dwc3 *d)
+{
+    return d && d->initialized && d->running && !d->failed && d->configured != 0u;
+}
+
+uint32_t dwc3_bus_resets(const struct dwc3 *d)
+{
+    return (d && d->initialized) ? d->bus_resets : 0u;
+}
+
+uint32_t dwc3_ep0_activity(const struct dwc3 *d)
+{
+    return (d && d->initialized) ? d->ep0_activity : 0u;
+}
+
+uint32_t dwc3_com6_errors(const struct dwc3 *d)
+{
+    return (d && d->initialized) ? d->com6_errors : 0u;
 }
 
 int dwc3_set_superspeed_mode(struct dwc3 *d, int enable)

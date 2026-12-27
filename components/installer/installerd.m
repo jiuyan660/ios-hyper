@@ -39,6 +39,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -60,6 +61,7 @@ int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 #define SELF "/hakios/bin/installerd"
 #define LIST @"/var/mobile/Library/Preferences/com.ioshyper.installer.plist"
 #define APPS @"/var/containers/Bundle/Application"
+#define INSTALL_LOCK_PATH @"/private/var/hakios/.install.lock"
 
 static void say(const char *fmt, ...)
 {
@@ -305,7 +307,7 @@ static long zip_extract(NSString *path, NSString *dest)
 		__block const char *errWhy = NULL;
 		__block atomic_ullong sinceCommit = 0;
 		__block atomic_long doneFiles = 0;
-		dispatch_semaphore_t sem = dispatch_semaphore_create(4);
+		dispatch_semaphore_t sem = dispatch_semaphore_create(8);
 		dispatch_group_t grp = dispatch_group_create();
 		dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 		for (size_t i = 0; i < jobCnt; i++) {
@@ -841,12 +843,37 @@ static int install_unpacked_ex(NSString *tmp, NSString *bidHint, int unpackErr, 
 	return 0;
 }
 
+static int acquire_flock(NSString *path)
+{
+	NSString *parent = [path stringByDeletingLastPathComponent];
+	if (parent.length > 0) {
+		[[NSFileManager defaultManager] createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil];
+	}
+	int fd = open(path.fileSystemRepresentation, O_CREAT | O_RDWR, 0600);
+	if (fd < 0) return -1;
+	while (flock(fd, LOCK_EX) != 0) {
+		if (errno != EINTR) {
+			close(fd);
+			return -1;
+		}
+	}
+	return fd;
+}
+
+static void release_flock(int fd)
+{
+	if (fd >= 0) {
+		flock(fd, LOCK_UN);
+		close(fd);
+	}
+}
+
 static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
 {
 	return install_unpacked_ex(tmp, bidHint, unpackErr, YES, NO);
 }
 
-static int install(NSString *ipa)
+static int install_nolock(NSString *ipa)
 {
 	NSFileManager *fm = [NSFileManager defaultManager];
 	if (![fm isReadableFileAtPath:ipa]) {
@@ -868,6 +895,14 @@ static int install(NSString *ipa)
 	long r = zip_extract(ipa, tmp);
 	fprintf(stderr, "installerd: unpacked: %ld file(s)\n", r);
 	return install_unpacked(tmp, bid, r < 0 ? -1 : 0);
+}
+
+static int install(NSString *ipa)
+{
+	int lk = acquire_flock(INSTALL_LOCK_PATH);
+	int rc = install_nolock(ipa);
+	release_flock(lk);
+	return rc;
 }
 
 /* ---- the App Store pipeline (2026-12-01): GET = ipatool download -> unfairplay decrypt -> install() ----
@@ -1353,17 +1388,13 @@ static double work_of(pid_t pid)
 }
 
 /* GET BUNDLEID SIZE: download, decrypt/register, install. SIZE (bytes, from the catalog) only scales the download's progress. */
-static int get_app(NSString *bid, long long size)
+static int get_app_locked(NSString *bid, long long size)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
 	NSString *ipatool = tool(@"ipatool"), *ufp = tool(@"unfairplay"), *fpdec = tool(@"redwood_fpdec");
 	BOOL kernelFpAvail = (fpdec != nil && access(FP_DEV_PATH, F_OK) == 0);
 	if (ipatool == nil || (ufp == nil && !kernelFpAvail)) {
 		printf("error %s is not on this phone\n", ipatool == nil ? "ipatool" : "unfairplay/redwood_fpdec");
-		return 1;
-	}
-	if (!good_bundle_id(bid)) {
-		printf("error Bad bundle identifier\n");
 		return 1;
 	}
 	NSString *dir = [STORE_TMP stringByAppendingPathComponent:bid];
@@ -1432,6 +1463,9 @@ static int get_app(NSString *bid, long long size)
 	say("downloaded %s (%lld bytes), kernel_fp=%d", enc.lastPathComponent.UTF8String,
 	    [[fm attributesOfItemAtPath:enc error:nil] fileSize], kernelFpAvail ? 1 : 0);
 
+	/* Serialize Phase 2 (FairPlay enrollment, zip extraction, kernel-register, LaunchServices) across concurrent downloads. */
+	int installLockFd = acquire_flock(INSTALL_LOCK_PATH);
+
 	/* 2. Zero-VM kernel FairPlay path (preserves stock cryptid=1 + official Apple CMS signature) */
 	NSString *enrollErr = nil;
 	if (kernelFpAvail) {
@@ -1449,6 +1483,7 @@ static int get_app(NSString *bid, long long size)
 				g_prog_span = 20;
 				int ir = install_unpacked_ex(unpackDir, bid, 0, NO, YES);
 				say("install %s (kernel-fp): rc=%d", bid.UTF8String, ir);
+				release_flock(installLockFd);
 				[fm removeItemAtPath:dir error:nil];
 				return ir;
 			}
@@ -1459,6 +1494,7 @@ static int get_app(NSString *bid, long long size)
 
 	/* 3. Legacy fallback: unfairplay offline decryption model (Mac enrollment.snapshot) */
 	if (ufp == nil) {
+		release_flock(installLockFd);
 		printf("error %s\n", enrollErr != nil ? enrollErr.UTF8String :
 		    HTEXTC("FairPlay 授权与离线工具均不可用", "Neither FairPlay kernel cred nor unfairplay available"));
 		[fm removeItemAtPath:dir error:nil];
@@ -1466,6 +1502,7 @@ static int get_app(NSString *bid, long long size)
 	}
 	if (!have_model()) {
 		if ([[fm attributesOfItemAtPath:ENROLLMENT error:nil] fileSize] == 0) {
+			release_flock(installLockFd);
 			printf("error %s\n", enrollErr != nil ? enrollErr.UTF8String :
 			    HTEXTC("尚无解密模型：未找到凭据或 enrollment.snapshot",
 			    "Cannot decrypt apps yet: auto-enroll unavailable and no enrollment.snapshot found"));
@@ -1481,6 +1518,7 @@ static int get_app(NSString *bid, long long size)
 		say("unfairplay setup: rc=%d %s", sr, reason_of(so).UTF8String);
 		if (sr != 0 || !have_model()) {
 			[fm removeItemAtPath:MODEL_DIR error:nil];
+			release_flock(installLockFd);
 			printf("error %s%s\n", HTEXTC("解密环境初始化失败：", "Could not set up decryption: "), reason_of(so).UTF8String);
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
@@ -1502,6 +1540,7 @@ static int get_app(NSString *bid, long long size)
 		g_prog_span = 6;
 		int ir = install_unpacked(unpackDir, bid, 0);
 		say("install %s (direct): rc=%d", bid.UTF8String, ir);
+		release_flock(installLockFd);
 		[fm removeItemAtPath:dir error:nil];
 		return ir;
 	}
@@ -1513,6 +1552,7 @@ static int get_app(NSString *bid, long long size)
 			@"--force" ], dlog, dir, 75, 93, HTEXTC("正在解密", "Decrypting"), nil, &dout);
 		say("unfairplay decrypt(fallback): rc=%d %s", dr, reason_of(dout).UTF8String);
 		if (dr != 0 || ![fm fileExistsAtPath:dec]) {
+			release_flock(installLockFd);
 			printf("error %s%s\n", HTEXTC("应用解密失败：", "Could not decrypt the app: "), reason_of(dout).UTF8String);
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
@@ -1520,14 +1560,28 @@ static int get_app(NSString *bid, long long size)
 		[fm removeItemAtPath:enc error:nil];
 		g_prog_base = 94;
 		g_prog_span = 6;
-		int ir = install(dec);
+		int ir = install_nolock(dec);
 		say("install %s: rc=%d", bid.UTF8String, ir);
+		release_flock(installLockFd);
 		[fm removeItemAtPath:dir error:nil];
 		return ir;
 	}
+	release_flock(installLockFd);
 	printf("error %s%s\n", HTEXTC("应用解密失败：", "Could not decrypt the app: "), reason_of(dout).UTF8String);
 	[fm removeItemAtPath:dir error:nil];
 	return 1;
+}
+
+static int get_app(NSString *bid, long long size)
+{
+	if (!good_bundle_id(bid)) {
+		printf("error Bad bundle identifier\n");
+		return 1;
+	}
+	int bidLockFd = acquire_flock([STORE_TMP stringByAppendingFormat:@"/.lock.%@", bid]);
+	int rc = get_app_locked(bid, size);
+	release_flock(bidLockFd);
+	return rc;
 }
 
 /* ---- the daemon ---- */
@@ -1565,64 +1619,8 @@ static int kick_appstored(void)
 	return k;
 }
 
-static void serve_one(int s)
+static void run_worker(int s, char *const argv[], NSData *secret)
 {
-	char line[2048];
-	ssize_t n = 0;
-	while (n < (ssize_t)sizeof line - 1) {
-		ssize_t r = read(s, line + n, 1);
-		if (r <= 0 || line[n] == '\n') break;
-		n++;
-	}
-	line[n] = 0;
-	/*
-	 * INSTALL /path.ipa        install a local IPA
-	 * GET BUNDLEID SIZE        App Store: download (ipatool) + decrypt (unfairplay) + install
-	 * ACCOUNT                  App Store: who the tools are signed in as
-	 * LOGIN BASE64             App Store: sign in; BASE64 of "EMAIL\nPASSWORD\n[CODE]" -- handed to the worker on its
-	 *                          standard input, never put in a command line or the log
-	 */
-	char *argv[6] = { "installerd", NULL, NULL, NULL, NULL, NULL };
-	char bid[256] = "", size[32] = "0";
-	NSData *secret = nil;
-	if (strncmp(line, "INSTALL ", 8) == 0) {
-		argv[1] = "install";
-		argv[2] = line + 8;
-		say("install %s", line + 8);
-	} else if (strncmp(line, "GET ", 4) == 0 && sscanf(line + 4, "%255s %31s", bid, size) >= 1) {
-		argv[1] = "get";
-		argv[2] = bid;
-		argv[3] = size;
-		say("get %s (%s bytes)", bid, size);
-	} else if (strcmp(line, "KICKSTORE") == 0) {
-		int k = kick_appstored();
-		say("KICKSTORE: appstored ended (%d)", k);
-		dprintf(s, "done %d\n", k);
-		return;
-	} else if (strcmp(line, "KEYSTATUS") == 0 || strcmp(line, "KEYRESET") == 0 || strncmp(line, "KEYSET ", 7) == 0) {
-		key_request(s, line);
-		return;
-	} else if (strcmp(line, "ACCOUNT") == 0) {
-		argv[1] = "account";
-	} else if (strcmp(line, "LOGOUT") == 0) {
-		argv[1] = "logout";
-		say("sign-out and cache clear requested");
-	} else if (strcmp(line, "CLEARMODEL") == 0) {
-		argv[1] = "clearmodel";
-		say("clear decryption model requested");
-	} else if (strncmp(line, "LOGIN ", 6) == 0) {
-		argv[1] = "login";
-		secret = [[NSData alloc] initWithBase64EncodedString:@(line + 6) options:NSDataBase64DecodingIgnoreUnknownCharacters];
-		memset(line, 0, sizeof line);
-		if (secret == nil) {
-			dprintf(s, "error Bad sign-in request\n");
-			return;
-		}
-		say("sign-in requested");
-	} else {
-		dprintf(s, "error Unknown request\n");
-		return;
-	}
 	int in[2] = { -1, -1 };
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
@@ -1644,11 +1642,90 @@ static void serve_one(int s)
 	if (in[1] >= 0) {
 		write_all(in[1], (const uint8_t *)secret.bytes, secret.length);
 		close(in[1]);
-		secret = nil;
 	}
 	int st = 0;
 	waitpid(pid, &st, 0);
 	say("%s finished: %d", argv[1], WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+}
+
+static void serve_one(int s, dispatch_queue_t workQ)
+{
+	char line[2048];
+	ssize_t n = 0;
+	while (n < (ssize_t)sizeof line - 1) {
+		ssize_t r = read(s, line + n, 1);
+		if (r <= 0 || line[n] == '\n') break;
+		n++;
+	}
+	line[n] = 0;
+	if (n == 0) return;
+	/*
+	 * INSTALL /path.ipa        install a local IPA
+	 * GET BUNDLEID SIZE        App Store: download (ipatool) + decrypt (unfairplay) + install
+	 * ACCOUNT                  App Store: who the tools are signed in as
+	 * LOGIN BASE64             App Store: sign in; BASE64 of "EMAIL\nPASSWORD\n[CODE]" -- handed to the worker on its
+	 *                          standard input, never put in a command line or the log
+	 */
+	char *argv[6] = { "installerd", NULL, NULL, NULL, NULL, NULL };
+	char bid[256] = "", size[32] = "0";
+	NSData *secret = nil;
+	BOOL serialize = YES;
+	BOOL limitGet = NO;
+	if (strncmp(line, "INSTALL ", 8) == 0) {
+		argv[1] = "install";
+		argv[2] = line + 8;
+		say("install %s", line + 8);
+	} else if (strncmp(line, "GET ", 4) == 0 && sscanf(line + 4, "%255s %31s", bid, size) >= 1) {
+		argv[1] = "get";
+		argv[2] = bid;
+		argv[3] = size;
+		/* Downloads run concurrently (bounded by dlSem); Phase 2 installs serialize via .install.lock. */
+		serialize = NO;
+		limitGet = YES;
+		say("get %s (%s bytes)", bid, size);
+	} else if (strcmp(line, "KICKSTORE") == 0) {
+		int k = kick_appstored();
+		say("KICKSTORE: appstored ended (%d)", k);
+		dprintf(s, "done %d\n", k);
+		return;
+	} else if (strcmp(line, "KEYSTATUS") == 0 || strcmp(line, "KEYRESET") == 0 || strncmp(line, "KEYSET ", 7) == 0) {
+		key_request(s, line);
+		return;
+	} else if (strcmp(line, "ACCOUNT") == 0) {
+		argv[1] = "account";
+		serialize = NO;
+	} else if (strcmp(line, "LOGOUT") == 0) {
+		argv[1] = "logout";
+		say("sign-out and cache clear requested");
+	} else if (strcmp(line, "CLEARMODEL") == 0) {
+		argv[1] = "clearmodel";
+		say("clear decryption model requested");
+	} else if (strncmp(line, "LOGIN ", 6) == 0) {
+		argv[1] = "login";
+		secret = [[NSData alloc] initWithBase64EncodedString:@(line + 6) options:NSDataBase64DecodingIgnoreUnknownCharacters];
+		memset(line, 0, sizeof line);
+		if (secret == nil) {
+			dprintf(s, "error Bad sign-in request\n");
+			return;
+		}
+		say("sign-in requested");
+	} else {
+		dprintf(s, "error Unknown request\n");
+		return;
+	}
+	if (serialize && workQ != nil) {
+		char *const *ap = argv;
+		dispatch_sync(workQ, ^{ run_worker(s, ap, secret); });
+	} else if (limitGet) {
+		static dispatch_semaphore_t dlSem;
+		static dispatch_once_t once;
+		dispatch_once(&once, ^{ dlSem = dispatch_semaphore_create(2); });
+		dispatch_semaphore_wait(dlSem, DISPATCH_TIME_FOREVER);
+		run_worker(s, argv, secret);
+		dispatch_semaphore_signal(dlSem);
+	} else {
+		run_worker(s, argv, secret);
+	}
 }
 
 /*
@@ -2519,11 +2596,13 @@ static int serve(void)
 	memset(&a, 0, sizeof a);
 	a.sun_family = AF_UNIX;
 	strlcpy(a.sun_path, SOCKET_PATH, sizeof a.sun_path);
-	if (ls < 0 || bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 4) != 0) {
+	if (ls < 0 || bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 16) != 0) {
 		say("socket %s: %s", SOCKET_PATH, strerror(errno));
 		return 1;
 	}
 	chmod(SOCKET_PATH, 0666);       /* SpringBoard runs as mobile; who may ask is checked per request */
+	dispatch_queue_t connQ = dispatch_queue_create("com.ioshyper.installerd.conn", DISPATCH_QUEUE_CONCURRENT);
+	dispatch_queue_t workQ = dispatch_queue_create("com.ioshyper.installerd.work", DISPATCH_QUEUE_SERIAL);
 	say("ready (%s)", SOCKET_PATH);
 	for (;;) {
 		int s = accept(ls, NULL, NULL);
@@ -2532,10 +2611,12 @@ static int serve(void)
 			sleep(1);
 			continue;
 		}
-		if (from_springboard(s)) {
-			@autoreleasepool { serve_one(s); }
-		}
-		close(s);
+		dispatch_async(connQ, ^{
+			@autoreleasepool {
+				if (from_springboard(s)) serve_one(s, workQ);
+			}
+			close(s);
+		});
 	}
 }
 
