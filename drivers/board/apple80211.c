@@ -396,10 +396,18 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	 * ~2 minutes after boot = CoreWiFi took the 2.28e9 ticks, 118 s, for 2.28 s of nanoseconds).
 	 */
 	if (error == 0 && request->req_data != USER_ADDR_NULL && request->req_len >= SCAN_RESULT_27_TIMESTAMP + 8) {
-		uint64_t heard, age = (uint64_t)bss->age_ms * NSEC_PER_MSEC;
+		uint64_t now_ns = 0, heard, age = (uint64_t)bss->age_ms * NSEC_PER_MSEC;
+		static uint64_t last_scan_log_ns, last_cur_log_ns;
+		uint64_t *last_log_ns = request->req_type == 103 ? &last_cur_log_ns : &last_scan_log_ns;
 
-		absolutetime_to_nanoseconds(mach_continuous_time(), &heard);
-		heard = heard > age ? heard - age : 0;
+		absolutetime_to_nanoseconds(mach_continuous_time(), &now_ns);
+		heard = now_ns > age ? now_ns - age : 0;
+		if (now_ns - *last_log_ns >= 10000000000ull) {
+			*last_log_ns = now_ns;
+			printf("apple80211: %s(req=%d) age_ms=%u heard_ns=%llu now_ns=%llu\n",
+			    request->req_type == 103 ? "current_network" : "scan_result",
+			    request->req_type, bss->age_ms, (unsigned long long)heard, (unsigned long long)now_ns);
+		}
 		error = copyout(&heard, request->req_data + SCAN_RESULT_27_TIMESTAMP, sizeof(heard));
 	}
 	return error;

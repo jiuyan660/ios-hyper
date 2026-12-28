@@ -363,6 +363,43 @@ MiniIOSurfaceClearKept(void)
 	IOLockUnlock(gSurfaceKeptLock);
 }
 
+extern "C" uint64_t
+MiniIOSurfaceDrainKept(bool try_lock)
+{
+	IOBufferMemoryDescriptor * evicted[SURFACE_KEPT];
+	uint32_t evCount = 0;
+	uint64_t freedBytes = 0;
+
+	if (gSurfaceKeptLock == NULL) {
+		return 0;
+	}
+	if (try_lock) {
+		if (!IOLockTryLock(gSurfaceKeptLock)) {
+			return 0;
+		}
+	} else {
+		IOLockLock(gSurfaceKeptLock);
+	}
+	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+		IOBufferMemoryDescriptor * memory = gSurfaceKept[i].memory;
+
+		if (memory == NULL || gSurfaceKept[i].busy) {
+			continue;
+		}
+		freedBytes += (uint64_t) memory->getCapacity();
+		evicted[evCount++] = memory;
+		gSurfaceKept[i].memory = NULL;
+		gSurfaceKept[i].pageable = false;
+		gSurfaceKept[i].clear = false;
+		gSurfaceKept[i].since = 0;
+	}
+	IOLockUnlock(gSurfaceKeptLock);
+	for (uint32_t e = 0; e < evCount; e++) {
+		evicted[e]->release();
+	}
+	return freedBytes;
+}
+
 static void
 surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
 {
@@ -1263,6 +1300,7 @@ class IOSurfaceSendRight;
 typedef IOSurfaceSendRight MiniSharedEvent;
 
 #define MINI_EVENT_WAITS        512
+#define MINI_EVENT_LISTENERS    128
 struct mini_event_wait {
 	MiniSharedEvent *       event;          /* held while waiting */
 	void *                  client;         /* the user client that asked (forgotten as it closes) */
@@ -1395,7 +1433,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 		 * once the call succeeded: kept here, and given back when the listener is replaced, removed or forgotten.
 		 */
 		mach_port_t             port;
-	}                               fListeners[16];
+	}                               fListeners[MINI_EVENT_LISTENERS];
 	OSArray *                       fEventMaps;     /* the event pages mapped into the task */
 
 	struct minisurf_client_ref * findRef(uint32_t sid, bool detached);
@@ -2725,9 +2763,9 @@ IOSurfaceRootUserClient::methodEventNotify(IOExternalMethodArguments * args)
 	listener = args->scalarInput[1];
 	target = args->scalarInput[4];
 	IOLockLock(gEventLock);
-	for (l = 0; l < 16 && fListeners[l].key != listener; l++) {
+	for (l = 0; l < MINI_EVENT_LISTENERS && fListeners[l].key != listener; l++) {
 	}
-	if (l == 16 || listener == 0) {
+	if (l == MINI_EVENT_LISTENERS || listener == 0) {
 		ret = kIOReturnNotFound;
 	} else {
 		/* (a right of the wait's own: see mini_event_wait. NULL for a port of the kernel's, the dead name for one that is
@@ -2785,7 +2823,7 @@ IOSurfaceRootUserClient::methodEventAddListener(IOExternalMethodArguments * args
 	uint64_t key;
 	IOReturn ret = kIOReturnNoResources;
 	mach_port_t replaced = MACH_PORT_NULL;
-	unsigned l, place = 16;
+	unsigned l, place = MINI_EVENT_LISTENERS;
 
 	if (args->asyncWakePort == MACH_PORT_NULL || args->asyncReference == NULL || args->asyncReferenceCount == 0) {
 		return kIOReturnBadArgument;
@@ -2796,16 +2834,16 @@ IOSurfaceRootUserClient::methodEventAddListener(IOExternalMethodArguments * args
 	}
 	IOLockLock(gEventLock);
 	/* (its own place again if it has one, so that a key is never in two places; else the first free one) */
-	for (l = 0; l < 16 && fListeners[l].key != key; l++) {
-		if (fListeners[l].key == 0 && place == 16) {
+	for (l = 0; l < MINI_EVENT_LISTENERS && fListeners[l].key != key; l++) {
+		if (fListeners[l].key == 0 && place == MINI_EVENT_LISTENERS) {
 			place = l;
 		}
 	}
-	if (l < 16) {
+	if (l < MINI_EVENT_LISTENERS) {
 		place = l;
 		replaced = fListeners[l].port;
 	}
-	if (place < 16) {
+	if (place < MINI_EVENT_LISTENERS) {
 		fListeners[place].key = key;
 		bzero(fListeners[place].ref, sizeof(fListeners[place].ref));
 		memcpy(fListeners[place].ref, args->asyncReference,
@@ -2832,17 +2870,20 @@ IOSurfaceRootUserClient::methodEventRemoveListener(IOExternalMethodArguments * a
 	if (args->scalarInput[0] == 0) {
 		return kIOReturnSuccess;                /* (0 is no listener's: methodEventAddListener) */
 	}
-	IOLockLock(gEventLock);
-	for (unsigned l = 0; l < 16; l++) {
-		if (fListeners[l].key == args->scalarInput[0]) {
-			ports[count++] = fListeners[l].port;
-			bzero(&fListeners[l], sizeof(fListeners[l]));
+	do {
+		count = 0;
+		IOLockLock(gEventLock);
+		for (unsigned l = 0; l < MINI_EVENT_LISTENERS && count < 16; l++) {
+			if (fListeners[l].key == args->scalarInput[0]) {
+				ports[count++] = fListeners[l].port;
+				bzero(&fListeners[l], sizeof(fListeners[l]));
+			}
 		}
-	}
-	IOLockUnlock(gEventLock);
-	for (unsigned i = 0; i < count; i++) {
-		releaseNotificationPort(ports[i]);      /* (the waits still for it have rights of their own) */
-	}
+		IOLockUnlock(gEventLock);
+		for (unsigned i = 0; i < count; i++) {
+			releaseNotificationPort(ports[i]);      /* (the waits still for it have rights of their own) */
+		}
+	} while (count == 16);
 	return kIOReturnSuccess;
 }
 
@@ -2868,12 +2909,12 @@ IOSurfaceRootUserClient::forgetEventWaits(void)
 				bzero(&gEventWaits[i], sizeof(gEventWaits[i]));
 			}
 		}
-		for (unsigned l = 0; l < 16; l++) {
+		for (unsigned l = 0; l < MINI_EVENT_LISTENERS && listeners < 16; l++) {
 			if (fListeners[l].key != 0) {
 				listenerPorts[listeners++] = fListeners[l].port;
+				bzero(&fListeners[l], sizeof(fListeners[l]));
 			}
 		}
-		bzero(fListeners, sizeof(fListeners));
 		IOLockUnlock(gEventLock);
 		for (unsigned i = 0; i < count; i++) {
 			releaseNotificationPort(dropPorts[i]);
@@ -2882,7 +2923,7 @@ IOSurfaceRootUserClient::forgetEventWaits(void)
 		for (unsigned i = 0; i < listeners; i++) {
 			releaseNotificationPort(listenerPorts[i]);
 		}
-	} while (count == 16);
+	} while (count == 16 || listeners == 16);
 }
 
 IOReturn

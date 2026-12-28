@@ -22,8 +22,8 @@ W=$EXT/redwood
 mkdir -p "$W" "$OBJ"
 AR=$LLVM/llvm-ar
 
-NX_REV=ca565f868acbebb7eaca69a93fb201f3ff9e36de        # nx789j-hakios-ios26 (Phase C zero-VM APNs + NAC + fp_enroll)
-AA_REV=98c862f7bebc8283a9b87f1578e703f0765dc81d        # apple-auth v0.1.3
+NX_REV=64426ec1a394995c97f447dc77f98b1e6725e902        # nx789j-hakios-ios26 (Phase C zero-VM APNs + NAC + fp_enroll)
+AA_REV=e8d4002c6eb51944d5aa05b0f45d035205939e0b        # apple-auth v0.1.6
 MB_VER=3.6.2
 MB_SHA=8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
 
@@ -91,7 +91,7 @@ cat > "$AA/include/apple_auth/export.h" <<'EOF'
 #endif
 #endif
 EOF
-AA_SRCS="adi/core adi/key_derivation adi/file_key/mutation adi/state adi/otp adi/mac adi/android adi/parameters adi/provisioning adi/provisioning/mixer adi/provisioning/seed api/c_api crypto/crypto crypto/session_crypto crypto/srp sap/session sap/certificate store/core"
+AA_SRCS="adi/core adi/key_derivation adi/file_key/mutation adi/state adi/otp adi/mac adi/android adi/ios adi/parameters adi/provisioning adi/provisioning/mixer adi/provisioning/seed api/c_api crypto/crypto crypto/session_crypto crypto/srp sap/session sap/certificate store/core"
 AAOBJ=$W/apple-auth-obj; rm -rf "$AAOBJ"; mkdir -p "$AAOBJ"
 for s in $AA_SRCS; do
 	$CXX -fvisibility=hidden -fvisibility-inlines-hidden -DAPPLE_AUTH_STATIC_DEFINE \

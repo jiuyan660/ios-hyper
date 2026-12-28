@@ -1,5 +1,5 @@
 diff --git a/userland/inject_store26.m b/userland/inject_store26.m
-index edd328c..f005a1b 100644
+index 3bb50b8..a0de064 100644
 --- a/userland/inject_store26.m
 +++ b/userland/inject_store26.m
 @@ -379,7 +379,14 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
@@ -17,7 +17,18 @@ index edd328c..f005a1b 100644
  		    strcmp(base, "IDS") == 0 ||
  		    strcmp(base, "AuthKit") == 0;
  	}
-@@ -2865,8 +2872,6 @@ rw_cloudd_normalize_persona_str(
+@@ -2265,7 +2272,9 @@ rw_proc_wants_baa_hooks(const char *proc)
+ 	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
+ 	       strcmp(proc, "cdpd") == 0 ||
+ 	       strcmp(proc, "icloudmailagent") == 0 ||
+-	       strcmp(proc, "mstreamd") == 0;
++	       strcmp(proc, "mstreamd") == 0 ||
++	       strcmp(proc, "icloudwebd") == 0 ||
++	       strcmp(proc, "icloudsubscriptionoptimizerd") == 0;
+ }
+ 
+ static inline __attribute__((unused)) bool
+@@ -2876,8 +2885,6 @@ rw_cloudd_normalize_persona_str(
  static inline __attribute__((unused)) bool
  rw_cloudd_host_should_disable_http3(const char *host)
  {
@@ -26,7 +37,7 @@ index edd328c..f005a1b 100644
  	if (host == NULL || host[0] == '\0') {
  		return false;
  	}
-@@ -2878,11 +2883,8 @@ rw_cloudd_host_should_disable_http3(const char *host)
+@@ -2889,11 +2896,8 @@ rw_cloudd_host_should_disable_http3(const char *host)
  	if (len > 0u && host[len - 1u] == '.') {
  		len--;
  	}
@@ -40,7 +51,7 @@ index edd328c..f005a1b 100644
  		return false;
  	}
  	for (size_t i = 0u; i < len; i++) {
-@@ -2898,16 +2900,21 @@ rw_cloudd_host_should_disable_http3(const char *host)
+@@ -2909,16 +2913,21 @@ rw_cloudd_host_should_disable_http3(const char *host)
  			return false;
  		}
  	}
@@ -70,20 +81,7 @@ index edd328c..f005a1b 100644
  }
  
  /*
-@@ -3242,7 +3249,11 @@ rw_proc_wants_icloud_identity_align(const char *proc)
- 	       strcmp(proc, "ind") == 0 ||
- 	       strcmp(proc, "familycircled") == 0 ||
- 	       strcmp(proc, "cloudd") == 0 ||
--	       strcmp(proc, "com.apple.sbd") == 0;
-+	       strcmp(proc, "com.apple.sbd") == 0 ||
-+	       strcmp(proc, "bird") == 0 ||
-+	       strcmp(proc, "cloudphotod") == 0 ||
-+	       strcmp(proc, "icloudwebd") == 0 ||
-+	       strcmp(proc, "icloudsubscriptionoptimizerd") == 0;
- }
- 
- /*
-@@ -3305,117 +3316,109 @@ rw_url_is_icloud_host(const char *url)
+@@ -3345,12 +3354,23 @@ rw_url_is_icloud_host(const char *url)
  			return false;
  		}
  	}
@@ -109,6 +107,11 @@ index edd328c..f005a1b 100644
 -	const size_t suflen = sizeof(k_suf) - 1u;
 -	return hlen > suflen && strcmp(host + (hlen - suflen), k_suf) == 0;
 +	return false;
+ }
+ 
+ /*
+@@ -3429,109 +3449,90 @@ rw_url_is_icloud_host_for_proc(const char *proc, const char *url)
+ 	return rw_url_is_icloud_host(url);
  }
  
 -static inline __attribute__((unused)) bool
@@ -174,15 +177,15 @@ index edd328c..f005a1b 100644
 -		return false;
 +	if (!host_ok) {
 +		return NULL;
- 	}
--	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
++	}
 +	const char *rest = p + hlen;
 +	if (rest[0] == ':') {
 +		if (strncmp(rest, ":443", 4u) != 0) {
 +			return NULL;
 +		}
 +		rest += 4;
-+	}
+ 	}
+-	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
 +	return rest[0] == '/' ? rest : NULL;
  }
  
@@ -276,7 +279,7 @@ index edd328c..f005a1b 100644
  }
  
  static inline __attribute__((unused)) bool
-@@ -3432,15 +3435,11 @@ rw_aa_login_safe_endpoint(const char *url)
+@@ -3548,15 +3549,11 @@ rw_aa_login_safe_endpoint(const char *url)
  	if (url == NULL || url[0] == '\0') {
  		return "none";
  	}
@@ -296,7 +299,7 @@ index edd328c..f005a1b 100644
  	if (strncmp(path, "setup/signin/v2/login", 21u) == 0 &&
  	    (path[21] == '\0' || path[21] == '?' || path[21] == '/')) {
  		return "signin_v2_login";
-@@ -3695,6 +3694,96 @@ rw_acd_should_allow_remove_override(const char *acct_type, const char *err_domai
+@@ -3856,6 +3853,96 @@ rw_acd_should_allow_remove_override(const char *acct_type, const char *err_domai
  	       err_code == 17L;
  }
  
@@ -393,7 +396,7 @@ index edd328c..f005a1b 100644
  static inline __attribute__((unused)) bool
  rw_fp_should_auto_enroll(
      bool is_appstored,
-@@ -5909,24 +5998,48 @@ hook_ams_url_encode_req(id self, SEL _cmd, id req, id params)
+@@ -6070,24 +6157,48 @@ hook_ams_url_encode_req(id self, SEL _cmd, id req, id params)
  	return res;
  }
  
@@ -413,8 +416,7 @@ index edd328c..f005a1b 100644
  	    ((BOOL (*)(id, SEL))objc_msgSend)(account, localSel)) {
 -		return;
 +		return true;
- 	}
--	if (orig_add_cookies4 != NULL) {
++	}
 +	return false;
 +}
 +
@@ -424,7 +426,8 @@ index edd328c..f005a1b 100644
 +{
 +	if (!rw_should_skip_ams_cookies(account) && orig_add_cookies3 != NULL) {
 +		orig_add_cookies3(self, _cmd, account, client, bag);
-+	}
+ 	}
+-	if (orig_add_cookies4 != NULL) {
 +}
 +
 +static void (*orig_add_cookies4)(id, SEL, id, id, id, BOOL);
@@ -448,7 +451,7 @@ index edd328c..f005a1b 100644
  static BOOL
  hook_no_remote_signing(id self, SEL _cmd)
  {
-@@ -6472,7 +6585,9 @@ install_store_hooks(void)
+@@ -6633,7 +6744,9 @@ install_store_hooks(void)
  		cnt += rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false, (IMP)hook_fp_devtype, (IMP *)&orig_fp_devtype) ? 1 : 0;
  		cnt += rw_hook_method("ACAccountStore", "_ams_localiTunesAccountForAccountMediaType:updateStorefront:", false, (IMP)hook_acct_for_media, (IMP *)&orig_acct_for_media) ? 1 : 0;
  		cnt += rw_hook_method("ACAccountStore", "_updateStorefrontInLocalAccount:", false, (IMP)hook_update_sf, (IMP *)&orig_update_sf) ? 1 : 0;
@@ -458,17 +461,7 @@ index edd328c..f005a1b 100644
  		cnt += rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
  		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
  		if (g_is_appstored) {
-@@ -9011,7 +9126,8 @@ static void
- rw_gsa_diag_append(const char *hook_name, const char *url_cstr, const char *op_cstr,
-     int has_cpd, int aligned)
- {
--	if (!(g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_sbd)) {
-+	if (!(g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_sbd ||
-+	      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "bird") == 0 || strcmp(g_proc, "icloudwebd") == 0)) {
- 		return;
- 	}
- 	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
-@@ -10158,6 +10274,451 @@ hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autorele
+@@ -10437,6 +10550,451 @@ hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autorele
  	return ok;
  }
  
@@ -920,7 +913,7 @@ index edd328c..f005a1b 100644
  /*
   * Phase B: Prevent Settings "Signing in..." 180s hang on IDSSignInController
   * when iMessage/FaceTime APNs registration is unavailable during zero-VM login.
-@@ -11013,8 +11574,19 @@ install_anisette_hooks(void)
+@@ -11407,8 +11965,19 @@ install_anisette_hooks(void)
  	static bool done_aa_ff = false;
  	static bool done_aaui_ff = false;
  	static bool done_aaui_so_ui = false;
@@ -937,10 +930,10 @@ index edd328c..f005a1b 100644
 +	static bool done_aaui_signin_del_save = false;
 +	static bool done_aaui_so_del_ext = false;
 +	static bool done_aaui_conv_del_ext = false;
+ 	static bool done_acd_renew_diag = false;
+ 	static bool done_aa_fu_diag = false;
  
- 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
- 		done_akd_aps = true;
-@@ -11176,6 +11748,70 @@ install_anisette_hooks(void)
+@@ -11595,6 +12164,70 @@ install_anisette_hooks(void)
  				rw_record_boot_hooks(RW_GRP_AA, 1);
  			}
  		}
@@ -1011,7 +1004,7 @@ index edd328c..f005a1b 100644
  		if (g_is_preferences && !done_ids_signin && objc_getClass("IDSSignInController") != Nil) {
  			done_ids_signin = true;
  			int icnt = 0;
-@@ -11197,6 +11833,33 @@ install_anisette_hooks(void)
+@@ -11623,6 +12256,33 @@ install_anisette_hooks(void)
  			rw_record_boot_hooks(RW_GRP_AA, 1);
  		}
  	}
@@ -1045,16 +1038,7 @@ index edd328c..f005a1b 100644
  	if (rw_proc_wants_icloud_identity_align(g_proc) && !g_is_cloudd) {
  		if (!done_aa_base_req && objc_getClass("AARequest") != Nil) {
  			done_aa_base_req = true;
-@@ -11406,7 +12069,7 @@ install_anisette_hooks(void)
- 			}
- 		}
- 	}
--	if (!done_ams_ani && !g_is_preferences && !g_is_sbd && objc_getClass("AMSAnisette") != Nil) {
-+	if (!done_ams_ani && !g_is_preferences && !g_is_sbd && !g_is_icloud_kc_only && objc_getClass("AMSAnisette") != Nil) {
- 		int cnt = 0;
- 		/* Do NOT short-circuit +headersForRequest:account:type:bag: so stock AMS merges both V1 MD & V1.5 AMD */
- 		cnt += rw_hook_method("AMSAnisette", "_headersForRequest:account:type:",
-@@ -15057,15 +15720,29 @@ rw_cloudd_maybe_normalize_persona_ns(id maybe_str, NSUInteger *type_out, const c
+@@ -15508,15 +16168,29 @@ rw_cloudd_maybe_normalize_persona_ns(id maybe_str, NSUInteger *type_out, const c
  	return [NSString stringWithUTF8String:norm_buf];
  }
  
@@ -1089,7 +1073,7 @@ index edd328c..f005a1b 100644
  }
  
  /* Hook 2: -[CKPersona initWithIdentifier:type:] (23G90 CloudKit 0x188ad56d8, ARC init ABI) */
-@@ -15331,6 +16008,8 @@ install_cloudd_compat_hooks(void)
+@@ -15784,6 +16458,8 @@ install_cloudd_compat_hooks(void)
  	if (objc_getClass("CKPersona") != Nil) {
  		cnt += rw_hook_method("CKPersona", "personaWithIdentifier:error:", true,
  		    (IMP)hook_ckp_with_id_err, (IMP *)&orig_ckp_with_id_err) ? 1 : 0;
@@ -1098,12 +1082,3 @@ index edd328c..f005a1b 100644
  		cnt += rw_hook_method("CKPersona", "initWithIdentifier:type:", false,
  		    (IMP)hook_ckp_init_id_type, (IMP *)&orig_ckp_init_id_type) ? 1 : 0;
  	}
-@@ -16084,7 +16763,7 @@ redwood_store26_init(void)
- 			install_cloudd_compat_hooks();
- 			rw_cloudd_register_add_image_if_needed();
- 		}
--		if (g_is_sbd) {
-+		if (g_is_sbd || strcmp(g_proc, "bird") == 0 || strcmp(g_proc, "cloudphotod") == 0) {
- 			install_anisette_hooks();
- 		}
- 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {

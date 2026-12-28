@@ -41,6 +41,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+#include <mach/vm_statistics.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include <sys/systm.h>
 #include <sys/proc.h>                   /* (12-08) proc_signal: a program that hangs the core twice is ended */
@@ -660,6 +661,12 @@ struct gpu_kept {
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+static TUNABLE(uint32_t, gGPULedger, "gpu_ledger", 1);  /* Wave-67: account GPU private BOs to task graphics ledger */
+static uint64_t gGPULedgerOk, gGPULedgerErr, gGPUJetsamCalls, gGPUJetsamBytes;
+
+#define GPU_MAX_CLIENTS 64
+class HakiosGPUUserClient;
+static HakiosGPUUserClient * gGPUClients[GPU_MAX_CLIENTS];
 
 /*
  * (hakios 2026-12-08) BUFFERS MADE AHEAD ("spares"). A buffer made afresh costs the program that asks for it its pages
@@ -701,7 +708,7 @@ extern "C" void thread_deallocate(thread_t thread);
 
 /* Memory for a buffer of the GPU's: wired, zeroed, out of the cache (see gemNew); NULL: none. Without the lock. */
 static IOBufferMemoryDescriptor *
-gpuMakeMemory(uint64_t size)
+gpuMakeMemory(uint64_t size, task_t ownerTask)
 {
 	/*
 	 * The memory is no task's (pageable, wired here by prepare(), mapped only into the client that asks for it), not
@@ -709,9 +716,19 @@ gpuMakeMemory(uint64_t size)
 	 * every allocation of the system's, IOSurfaces' too, failed with KERN_NO_SPACE. The zeroes are pushed out of the cache
 	 * through a passing kernel mapping.
 	 */
-	IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut |
-	    kIOMemoryPageable | (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+	const bool account = (gGPULedger != 0 && ownerTask != NULL && ownerTask != kernel_task);
+	IOOptionBits opts = kIODirectionInOut | kIOMemoryPageable |
+	    (account ? kIOMemoryPurgeable : 0u) | (gGPUCached ? 0 : kIOMapWriteCombineCache);
+	IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, opts, (vm_size_t) size, PAGE_SIZE);
 
+	if (memory != NULL && account) {
+		IOReturn lr = memory->setOwnership(ownerTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
+		if (lr == kIOReturnSuccess) {
+			__atomic_fetch_add(&gGPULedgerOk, 1ull, __ATOMIC_RELAXED);
+		} else {
+			__atomic_fetch_add(&gGPULedgerErr, 1ull, __ATOMIC_RELAXED);
+		}
+	}
 	if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
 		memory->release();
 		memory = NULL;
@@ -834,7 +851,7 @@ spareThread(void * parameter __unused, wait_result_t result __unused)
 		gSpareBytes += size;
 		IOLockUnlock(gGPULock);
 
-		IOBufferMemoryDescriptor * memory = gpuMakeMemory(size);
+		IOBufferMemoryDescriptor * memory = gpuMakeMemory(size, NULL);
 		uint64_t address = 0;
 		bool mapped = memory != NULL;
 
@@ -934,6 +951,7 @@ class HakiosGPUUserClient : public IOUserClient
 	IOReturn show(const struct hakios_show * request);
 
 public:
+	uint64_t drainKeptOwned(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -970,7 +988,18 @@ HakiosGPUUserClient::start(IOService * provider)
 		proc_name(proc_selfpid(), name, sizeof(name));
 		fYields = strcmp(name, "backboardd") != 0;
 	}
-	return fBuffers != NULL;
+	if (fBuffers == NULL) {
+		return false;
+	}
+	IOLockLock(gGPULock);
+	for (uint32_t i = 0; i < GPU_MAX_CLIENTS; i++) {
+		if (gGPUClients[i] == NULL) {
+			gGPUClients[i] = this;
+			break;
+		}
+	}
+	IOLockUnlock(gGPULock);
+	return true;
 }
 
 /*
@@ -1107,6 +1136,11 @@ HakiosGPUUserClient::clientClose(void)
 {
 	if (fBuffers != NULL) {
 		IOLockLock(gGPULock);
+		for (uint32_t i = 0; i < GPU_MAX_CLIENTS; i++) {
+			if (gGPUClients[i] == this) {
+				gGPUClients[i] = NULL;
+			}
+		}
 		/*
 		 * Closed before anything is given back, not after: the waits here and in freeBuffer() let go of the lock, and a call
 		 * on its way that took it then put its buffer into a place already passed, which nobody gave back -- wired pages,
@@ -1145,6 +1179,11 @@ HakiosGPUUserClient::free(void)
 		 */
 		if (gGPULock != NULL) {
 			IOLockLock(gGPULock);
+			for (uint32_t i = 0; i < GPU_MAX_CLIENTS; i++) {
+				if (gGPUClients[i] == this) {
+					gGPUClients[i] = NULL;
+				}
+			}
 			fClosed = true;
 			giveBack();
 			IOLockUnlock(gGPULock);
@@ -1264,12 +1303,35 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
 		if (hakios_gpu_unmap(k->address, k->size)) {
 			hakios_gpu_address_free(k->address, k->size);
 		} else {
+			if (gGPULedger != 0) {
+				IOBufferMemoryDescriptor * bmd = OSDynamicCast(IOBufferMemoryDescriptor, k->memory);
+				if (bmd != NULL) {
+					(void) bmd->setOwnership(kernel_task, kIOMemoryLedgerTagGraphics,
+					    VM_LEDGER_FLAG_FROM_KERNEL | VM_LEDGER_FLAG_NO_FOOTPRINT);
+				}
+			}
 			k->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
 		}
 	}
 	k->memory->release();
 	k->memory = NULL;
 	fKeptBytes -= k->size;
+}
+
+/* With gGPULock held: release every kept buffer on this client for Jetsam reclaim (Wave-67). */
+uint64_t
+HakiosGPUUserClient::drainKeptOwned(void)
+{
+	if (fClosed || fKeptBytes == 0) {
+		return 0;
+	}
+	uint64_t before = fKeptBytes;
+	for (uint32_t i = 0; i < GPU_KEPT; i++) {
+		if (fKept[i].memory != NULL) {
+			dropKept(&fKept[i]);
+		}
+	}
+	return before > fKeptBytes ? before - fKeptBytes : 0;
 }
 
 /* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
@@ -1415,7 +1477,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	 * every allocation of the system's, IOSurfaces' too, failed with KERN_NO_SPACE. The zeroes are pushed out of the cache
 	 * through a passing kernel mapping.
 	 */
-	memory = gpuMakeMemory(size);
+	memory = gpuMakeMemory(size, fTask);
 	if (memory == NULL) {
 		/* Why: the same size from the kernel's shared data range directly, for its error */
 		static uint32_t asked;
@@ -2405,4 +2467,35 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		memcpy(args->structureOutput, &r, args->structureOutputSize);
 	}
 	return ret;
+}
+
+/*
+ * Wave-67 non-blocking Jetsam reclaim hook invoked from memstat_purge_caches().
+ * Uses IOLockTryLock everywhere so Jetsam can never deadlock against GPU work.
+ */
+extern "C" uint64_t
+redwood_gpu_jetsam_reclaim(void)
+{
+	uint64_t freed = 0;
+
+	if (gGPULock != NULL && IOLockTryLock(gGPULock)) {
+		for (uint32_t i = 0; i < GPU_MAX_CLIENTS; i++) {
+			if (gGPUClients[i] != NULL) {
+				freed += gGPUClients[i]->drainKeptOwned();
+			}
+		}
+		for (uint32_t i = 0; i < GPU_SPARES; i++) {
+			if (gSpares[i].memory != NULL && !gSpares[i].making) {
+				freed += gSpares[i].size;
+				spareDrop(&gSpares[i]);
+			}
+		}
+		IOLockUnlock(gGPULock);
+	}
+	freed += MiniIOSurfaceDrainKept(true);
+	__atomic_fetch_add(&gGPUJetsamCalls, 1ull, __ATOMIC_RELAXED);
+	if (freed != 0) {
+		__atomic_fetch_add(&gGPUJetsamBytes, freed, __ATOMIC_RELAXED);
+	}
+	return freed;
 }

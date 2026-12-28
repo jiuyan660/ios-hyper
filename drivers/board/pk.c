@@ -3254,6 +3254,15 @@ sta_scan(const struct hakios_sta_scan *what)
 	}
 	/* joined, or a scan heard something not long ago: what it heard (a passive sweep takes the radio off its channel) */
 	if (pk_online || pk_join_pending || (pk_bss_count != 0 && wifi_now(NULL) - pk_bss_at_us < (uint64_t)min_s * 1000000)) {
+		uint64_t now = wifi_now(NULL);
+		lck_mtx_lock(&pk_lock);
+		for (unsigned k = 0; k < pk_bss_count; k++) {
+			pk_bss[k].seen_us = now;
+		}
+		if (pk_online) {
+			pk_current.seen_us = now;
+		}
+		lck_mtx_unlock(&pk_lock);
 		return 0;
 	}
 	bzero(&r, sizeof(r));
@@ -3370,6 +3379,7 @@ sta_state(struct hakios_sta_state *state)
 		 */
 		state->phase = HAKIOS_STA_JOINED;
 		pk_bss_to_sta(&pk_current, &state->bss);
+		state->bss.age_ms = 0;
 		if (state->bss.rssi == 0 || state->bss.rssi < -100) {
 			state->bss.rssi = -65;
 		}

@@ -2003,7 +2003,7 @@ index 7852185..6e47d56 100644
      fn is_shared(&self) -> bool {
          let inner = self.object();
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index a4b510a..405e3bd 100644
+index a4b510a..2f33cbb 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -21,16 +21,21 @@
@@ -2034,7 +2034,25 @@ index a4b510a..405e3bd 100644
  //! write.
  //!
  //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
-@@ -167,6 +172,15 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
+@@ -164,9 +169,33 @@ pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
+ /// recorded session's 448 pipelines, against 1.5-11.1 MB on NVIDIA's, RADV's and ANV's drivers for
+ /// those.
+ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
++/// Minimum configurable `VkPipelineCache` bound (32 MiB) via `M2V_PIPELINE_CACHE_BOUND_MB`.
++pub(crate) const MIN_PIPELINE_CACHE_BOUND_MB: u64 = 32;
++/// Maximum configurable `VkPipelineCache` bound (2048 MiB) via `M2V_PIPELINE_CACHE_BOUND_MB`.
++pub(crate) const MAX_PIPELINE_CACHE_BOUND_MB: u64 = 2048;
++
++fn configured_pipeline_cache_bound() -> u64 {
++    if let Ok(raw) = std::env::var("M2V_PIPELINE_CACHE_BOUND_MB") {
++        if let Ok(mb) = raw.trim().parse::<u64>() {
++            if (MIN_PIPELINE_CACHE_BOUND_MB..=MAX_PIPELINE_CACHE_BOUND_MB).contains(&mb) {
++                return mb << 20;
++            }
++        }
++    }
++    PIPELINE_CACHE_BOUND
++}
  /// How long pipeline creation stays quiet, no creation running and none ending, before the
  /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
  const QUIET_NANOS: u64 = 20_000_000;
@@ -2050,7 +2068,7 @@ index a4b510a..405e3bd 100644
  /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
  /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
  /// write's file lives only for that write. A younger one, of a write another process may still
-@@ -862,6 +876,38 @@ pub(crate) fn blob_name(header: &[u8; 32]) -> String {
+@@ -862,6 +891,38 @@ pub(crate) fn blob_name(header: &[u8; 32]) -> String {
      format!("{BLOB}-{}", hex(header))
  }
  
@@ -2089,7 +2107,7 @@ index a4b510a..405e3bd 100644
  /// Removes the blobs in `dir` past the [`BLOBS_KEPT`] most recently written, the blob named `own`
  /// counted among the kept whether or not it is there yet, and each blob's temporary file
  /// ([`write_whole`]) older than [`STALE_TEMP`], which a write cut short before its rename left. A
-@@ -887,6 +933,15 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
+@@ -887,6 +948,15 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
              Some((digits, temp)) => (digits, Some(temp)),
              None => (rest, None),
          };
@@ -2105,7 +2123,7 @@ index a4b510a..405e3bd 100644
          let blob = digits.len() == 64 && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
          let Some(time) = (entry.metadata().and_then(|meta| meta.modified()).ok()).filter(|_| blob)
          else {
-@@ -1063,6 +1118,8 @@ pub(crate) struct Caches {
+@@ -1063,6 +1133,8 @@ pub(crate) struct Caches {
      created: AtomicU64,
      /// Set by a creation's end, cleared by the reaper's look at the cache.
      grown: AtomicBool,
@@ -2114,7 +2132,7 @@ index a4b510a..405e3bd 100644
      /// [`PIPELINE_CACHE_BOUND`], lower in a test.
      bound: AtomicU64,
      /// The lowerings, refusals and records waiting for the reaper to write them.
-@@ -1173,6 +1230,8 @@ struct Pipelines {
+@@ -1173,6 +1245,8 @@ struct Pipelines {
      /// The size of the current cache's data when the blob was last written from it, or its write
      /// skipped past the bound, or when it was made: what the next write must grow past.
      written: u64,
@@ -2123,7 +2141,7 @@ index a4b510a..405e3bd 100644
  }
  
  /// A `VkPipelineCache` of the device's, held by each creation through it.
-@@ -1197,6 +1256,13 @@ pub(crate) fn keep_record(core: &Core, content: &Hash256, lowerings: &Lowerings)
+@@ -1197,6 +1271,13 @@ pub(crate) fn keep_record(core: &Core, content: &Hash256, lowerings: &Lowerings)
      );
  }
  
@@ -2137,7 +2155,7 @@ index a4b510a..405e3bd 100644
  /// Hands `bytes` to the reaper, to write as `file` in the store ([`keep_translation`]).
  fn keep(core: &Core, file: String, bytes: Vec<u8>) {
      if core.caches.store.is_none() {
-@@ -1313,6 +1379,23 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
+@@ -1313,6 +1394,23 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
      while !pipelines.made {
          pipelines = (caches.made.wait(pipelines)).unwrap_or_else(PoisonError::into_inner);
      }
@@ -2161,7 +2179,7 @@ index a4b510a..405e3bd 100644
      if pipelines.seeding {
          // Through the empty cache: what it compiles is not in this run's blob.
          core.counters.count(Metric::CreationsBeforeSeed);
-@@ -1367,9 +1450,18 @@ impl Caches {
+@@ -1367,9 +1465,18 @@ impl Caches {
      /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
      /// removal thread counts in `counters`' thread gauge.
      pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
@@ -2182,7 +2200,7 @@ index a4b510a..405e3bd 100644
              dir: dir.map(Path::to_owned),
              blob: OnceLock::new(),
              header: OnceLock::new(),
-@@ -1379,12 +1471,14 @@ impl Caches {
+@@ -1379,13 +1486,15 @@ impl Caches {
                  current: None,
                  retired: Vec::new(),
                  written: 0,
@@ -2193,11 +2211,13 @@ index a4b510a..405e3bd 100644
              creating: AtomicUsize::new(0),
              created: AtomicU64::new(0),
              grown: AtomicBool::new(false),
+-            bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
 +            idle_pending: AtomicBool::new(false),
-             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
++            bound: AtomicU64::new(configured_pipeline_cache_bound()),
              pending: Mutex::new(Pending::new(PENDING_BYTES)),
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1556,12 +1650,29 @@ impl Caches {
+             writes_stalled: AtomicBool::new(false),
+@@ -1556,12 +1665,29 @@ impl Caches {
          format!("{RENDERS}/{}", hex(content))
      }
  
@@ -2228,7 +2248,7 @@ index a4b510a..405e3bd 100644
      }
  
      /// What `decode` makes of the bytes kept for a lowered kernel of key digest `key`, where they
-@@ -1579,6 +1690,7 @@ impl Caches {
+@@ -1579,6 +1705,7 @@ impl Caches {
              marker if refusal(marker) => Some(None),
              lowering => decode(lowering).map(Some),
          });
@@ -2236,7 +2256,7 @@ index a4b510a..405e3bd 100644
          kept.flatten()
      }
  
-@@ -1601,6 +1713,10 @@ impl Caches {
+@@ -1601,6 +1728,10 @@ impl Caches {
          if let Some(store) = &self.store {
              if store.put(file, bytes) {
                  counters.cache_written(bytes.len() as u64);
@@ -2247,7 +2267,7 @@ index a4b510a..405e3bd 100644
              }
          }
      }
-@@ -1667,10 +1783,13 @@ impl Caches {
+@@ -1667,10 +1798,13 @@ impl Caches {
          drop(pipelines);
          self.made.notify_all();
          if let (Some(dir), Some(header)) = (&self.dir, header) {
@@ -2265,7 +2285,7 @@ index a4b510a..405e3bd 100644
              let data = (file.as_deref())
                  .and_then(unframe)
                  .filter(|data| data.starts_with(&header));
-@@ -1679,16 +1798,26 @@ impl Caches {
+@@ -1679,16 +1813,26 @@ impl Caches {
              let seeded = data.and_then(|data| unsafe { make_cache(device, data) });
              match seeded {
                  // SAFETY: the cache is the device's, and this thread's alone.
@@ -2294,7 +2314,7 @@ index a4b510a..405e3bd 100644
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          self.seeded
              .store(true, std::sync::atomic::Ordering::Release);
-@@ -1717,22 +1846,27 @@ impl Caches {
+@@ -1717,22 +1861,27 @@ impl Caches {
          pipelines.written = written;
          pipelines.seeding = false;
          drop(pipelines);
@@ -2327,7 +2347,7 @@ index a4b510a..405e3bd 100644
          Some(Duration::from_nanos(quiet.saturating_sub(now)))
      }
  
-@@ -1763,7 +1897,7 @@ impl Caches {
+@@ -1763,7 +1912,7 @@ impl Caches {
  
      /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
      /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
@@ -2336,7 +2356,7 @@ index a4b510a..405e3bd 100644
      /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
      /// a creation began since creation was quiet, the look is skipped and counted
      /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
-@@ -1779,11 +1913,13 @@ impl Caches {
+@@ -1779,11 +1928,13 @@ impl Caches {
              counters.pipeline_cache_look_skipped();
              return;
          };
@@ -2352,7 +2372,7 @@ index a4b510a..405e3bd 100644
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          self.held_alone(false);
          drop(alone);
-@@ -1808,6 +1944,7 @@ impl Caches {
+@@ -1808,6 +1959,7 @@ impl Caches {
          &self,
          device: &ash::Device,
          counters: &Counters,
@@ -2360,7 +2380,7 @@ index a4b510a..405e3bd 100644
      ) -> Option<(&Path, Vec<u8>, u64)> {
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          self.alone_hold.pass();
-@@ -1830,9 +1967,10 @@ impl Caches {
+@@ -1830,9 +1982,10 @@ impl Caches {
              return None;
          }
          let written = lock(&self.pipelines).written;
@@ -2374,7 +2394,7 @@ index a4b510a..405e3bd 100644
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          counters.read_cache_data();
          // SAFETY: the cache is the device's.
-@@ -1840,6 +1978,26 @@ impl Caches {
+@@ -1840,6 +1993,26 @@ impl Caches {
          Some((path, data, size))
      }
  
@@ -2401,7 +2421,7 @@ index a4b510a..405e3bd 100644
      /// Destroys each replaced cache that no creation holds.
      ///
      /// # Safety
-@@ -1864,6 +2022,60 @@ impl Caches {
+@@ -1864,6 +2037,60 @@ impl Caches {
          store.writable().then_some(path.as_path())
      }
  
@@ -2462,7 +2482,7 @@ index a4b510a..405e3bd 100644
      /// Writes `data`, the cache's data the driver gave at size `size`, over the device's blob at
      /// `path`, where it is within the bound; past it, the write is skipped and counted, and `size`
      /// kept as the last written, so a later write of the same data (the drop's after the reaper's
-@@ -1875,7 +2087,11 @@ impl Caches {
+@@ -1875,7 +2102,11 @@ impl Caches {
              lock(&self.pipelines).written = size;
              return;
          }
@@ -2475,7 +2495,7 @@ index a4b510a..405e3bd 100644
              counters.cache_written(24 + len);
              lock(&self.pipelines).written = size;
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1980,6 +2196,81 @@ impl Caches {
+@@ -1980,6 +2211,81 @@ impl Caches {
      }
  }
  
@@ -2557,7 +2577,7 @@ index a4b510a..405e3bd 100644
  /// Destroys `caches`.
  ///
  /// # Safety
-@@ -1991,3 +2282,32 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+@@ -1991,3 +2297,32 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
          unsafe { device.destroy_pipeline_cache(cache.0, None) };
      }
  }
@@ -12432,10 +12452,77 @@ index f640cd7..eb4a554 100644
      /// slot's `StorageImageChoice`.
      StorageTextureFormat { slot: SlotRef },
 diff --git a/crates/metal2vulkan/src/library/function.rs b/crates/metal2vulkan/src/library/function.rs
-index 5272346..4c02c16 100644
+index 5272346..5c65507 100644
 --- a/crates/metal2vulkan/src/library/function.rs
 +++ b/crates/metal2vulkan/src/library/function.rs
-@@ -79,6 +79,8 @@ impl Eq for Held {}
+@@ -42,16 +42,55 @@ pub struct Library(Arc<LibraryInner>);
+ 
+ /// The loaded bytes, split at load: each module in an allocation of its own, which every
+ /// [`Function`] over it shares, and every other byte in one more, which only the library keeps.
++/// Either a heap-owned copy of bytes or a zero-copy range over a shared immutable backing
++/// (such as a POSIX read-only `mmap` of a `.metallib` file).
++#[derive(Clone)]
++enum LibraryBytes {
++    Owned(Box<[u8]>),
++    Shared {
++        backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
++        range: Range<usize>,
++    },
++}
++
++impl std::ops::Deref for LibraryBytes {
++    type Target = [u8];
++    fn deref(&self) -> &[u8] {
++        match self {
++            LibraryBytes::Owned(b) => b,
++            LibraryBytes::Shared { backing, range } => {
++                backing.as_ref().as_ref().get(range.clone()).unwrap_or(&[])
++            }
++        }
++    }
++}
++
++impl PartialEq for LibraryBytes {
++    fn eq(&self, other: &Self) -> bool {
++        &**self == &**other
++    }
++}
++
++impl Eq for LibraryBytes {}
++
++impl std::fmt::Debug for LibraryBytes {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("LibraryBytes").field("len", &self.len()).finish()
++    }
++}
++
+ #[derive(Debug, PartialEq, Eq)]
+ struct LibraryInner {
+     /// The table, which every function of the library shares.
+     table: Arc<Table>,
+     /// Every loaded byte outside the modules (a metallib's header, function list, metadata, other
+-    /// sections and padding), in order.
++    /// sections and padding), in order. Empty when `shared` is `Some`.
+     rest: Box<[u8]>,
++    /// Zero-copy backing for the whole library container when constructed via `from_*_shared`.
++    shared: Option<LibraryBytes>,
+     /// Each module with its offset in the loaded bytes, ascending and disjoint: one allocation for
+     /// each run of bitcode one or more functions' modules cover, so functions over one module
+-    /// share one.
++    /// share one (or zero-copy slices into `shared`).
+     modules: Vec<(usize, Arc<Held>)>,
+ }
+ 
+@@ -59,7 +98,7 @@ struct LibraryInner {
+ /// and the library weakly.
+ #[derive(Debug)]
+ struct Held {
+-    bytes: Box<[u8]>,
++    bytes: LibraryBytes,
+     table: Arc<Table>,
+     library: Weak<LibraryInner>,
+ }
+@@ -79,6 +118,8 @@ impl Eq for Held {}
  struct Table {
      content_hash: Hash256,
      functions: Vec<FunctionEntry>,
@@ -12444,7 +12531,73 @@ index 5272346..4c02c16 100644
      /// What a metallib says of dynamic libraries; a bare module says nothing.
      dynamic: Dynamic,
  }
-@@ -252,16 +254,18 @@ impl Library {
+@@ -211,11 +252,65 @@ impl Library {
+         })
+     }
+ 
++    /// Zero-copy variant of [`Library::from_air`] over an immutable shared backing.
++    pub fn from_air_shared(
++        backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
++        range: Range<usize>,
++    ) -> Result<Library, Error> {
++        crate::pipeline::compile::guarded(|| {
++            let slice = backing
++                .as_ref()
++                .as_ref()
++                .get(range.clone())
++                .ok_or_else(|| invariant("shared air slice out of range"))?;
++            match container::parse(slice)? {
++                Container::Module(module) => {
++                    from_module_shared(slice, module.hash, Some((Arc::clone(&backing), range)))
++                }
++                Container::Metallib(_) => Err(InputError::new(
++                    InputErrorKind::Container(ContainerError::BadMagic),
++                    Location::container(0),
++                )
++                .into()),
++            }
++        })
++    }
++
++    /// Zero-copy variant of [`Library::from_metallib`] over an immutable shared backing.
++    pub fn from_metallib_shared(
++        backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
++        range: Range<usize>,
++    ) -> Result<Library, Error> {
++        crate::pipeline::compile::guarded(|| {
++            let slice = backing
++                .as_ref()
++                .as_ref()
++                .get(range.clone())
++                .ok_or_else(|| invariant("shared metallib slice out of range"))?;
++            let (parsed, whole) = parse_hashed(slice);
++            match parsed? {
++                Container::Metallib(ml) => {
++                    let off = (ml.bytes.as_ptr() as usize).saturating_sub(slice.as_ptr() as usize);
++                    let sub_range = range.start + off..range.start + off + ml.bytes.len();
++                    from_metallib_shared(&ml, whole, Some((Arc::clone(&backing), sub_range)))
++                }
++                Container::Module(_) => Err(InputError::new(
++                    InputErrorKind::Container(ContainerError::BadMagic),
++                    Location::container(0),
++                )
++                .into()),
++            }
++        })
++    }
++
+     /// The container bytes the library was parsed from (of a universal file, its AIR slice), equal
+     /// to them byte for byte: assembled on each call, as the library keeps each module in an
+     /// allocation of its own, which its functions share, and the other bytes in one more.
+     pub fn bytes(&self) -> Vec<u8> {
+         let inner = &self.0;
++        if let Some(shared) = &inner.shared {
++            return shared.to_vec();
++        }
+         let modules: usize = inner.modules.iter().map(|(_, m)| m.bytes.len()).sum();
+         let mut bytes = Vec::with_capacity(inner.rest.len() + modules);
+         let mut rest = &inner.rest[..];
+@@ -252,16 +347,18 @@ impl Library {
      /// The function named `name` (`newFunctionWithName:`). No match is
      /// `InvalidDescriptor(EntryNotFound)`; more than one is `InvalidDescriptor(AmbiguousEntry)`.
      pub fn function(&self, name: &str) -> Result<Function, Error> {
@@ -12471,10 +12624,63 @@ index 5272346..4c02c16 100644
      }
  
      /// The function at `index` in the table.
-@@ -367,9 +371,12 @@ impl Library {
+@@ -327,6 +424,16 @@ impl Library {
+         content_hash: Hash256,
+         functions: Vec<(FunctionEntry, Range<usize>)>,
+         dynamic: (Dynamic, Option<Range<usize>>),
++    ) -> Result<Library, Error> {
++        Self::split_shared(bytes, content_hash, functions, dynamic, None)
++    }
++
++    fn split_shared(
++        bytes: &[u8],
++        content_hash: Hash256,
++        functions: Vec<(FunctionEntry, Range<usize>)>,
++        dynamic: (Dynamic, Option<Range<usize>>),
++        shared: Option<(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>)>,
+     ) -> Result<Library, Error> {
+         let ranges = functions.iter().map(|(_, r)| r).chain(&dynamic.1);
+         let mut runs: Vec<Range<usize>> = ranges.cloned().collect();
+@@ -355,21 +462,43 @@ impl Library {
+         }
+         let (mut dynamic, module) = dynamic;
+         dynamic.module = module.as_ref().map(within).transpose()?;
+-        let mut rest = Vec::with_capacity(bytes.len());
+-        let mut runs = Vec::with_capacity(merged.len());
++        let mut rest = if shared.is_some() {
++            Vec::new()
++        } else {
++            Vec::with_capacity(bytes.len())
++        };
++        let mut runs: Vec<(usize, LibraryBytes)> = Vec::with_capacity(merged.len());
+         let mut done = 0;
+         for run in &merged {
+             let module = bytes
+                 .get(run.clone())
+                 .ok_or_else(|| invariant("a module outside the loaded bytes"))?;
+-            rest.extend_from_slice(bytes.get(done..run.start).unwrap_or_default());
+-            runs.push((run.start, Box::from(module)));
++            if let Some((ref backing, ref base)) = shared {
++                let start = base.start + run.start;
++                let end = base.start + run.end;
++                runs.push((
++                    run.start,
++                    LibraryBytes::Shared {
++                        backing: Arc::clone(backing),
++                        range: start..end,
++                    },
++                ));
++            } else {
++                rest.extend_from_slice(bytes.get(done..run.start).unwrap_or_default());
++                runs.push((run.start, LibraryBytes::Owned(Box::from(module))));
++            }
              done = run.end;
          }
-         rest.extend_from_slice(bytes.get(done..).unwrap_or_default());
+-        rest.extend_from_slice(bytes.get(done..).unwrap_or_default());
++        if shared.is_none() {
++            rest.extend_from_slice(bytes.get(done..).unwrap_or_default());
++        }
++        let shared_field = shared.map(|(backing, range)| LibraryBytes::Shared { backing, range });
 +        let mut name_order: Vec<u32> = (0u32..table.len() as u32).collect();
 +        name_order.sort_by(|&a, &b| table[a as usize].name.cmp(&table[b as usize].name));
          let table = Arc::new(Table {
@@ -12484,6 +12690,58 @@ index 5272346..4c02c16 100644
              dynamic,
          });
          Ok(Library(Arc::new_cyclic(|library| LibraryInner {
+@@ -389,6 +518,7 @@ impl Library {
+                 .collect(),
+             table,
+             rest: rest.into(),
++            shared: shared_field,
+         })))
+     }
+ }
+@@ -482,6 +612,14 @@ fn note_hashed_beside() {
+ /// The library of the metallib `ml`, its content hash `whole` where [`parse_hashed`] computed it
+ /// over `ml`'s bytes, else computed here.
+ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result<Library, Error> {
++    from_metallib_shared(ml, whole, None)
++}
++
++fn from_metallib_shared(
++    ml: &container::Metallib<'_>,
++    whole: Option<Hash256>,
++    shared: Option<(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>)>,
++) -> Result<Library, Error> {
+     let bytes = ml.bytes;
+     let mut functions = Vec::with_capacity(ml.functions.len());
+     for f in &ml.functions {
+@@ -549,10 +687,18 @@ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result
+         .map(|module| range_in(bytes, module))
+         .transpose()?;
+     let content_hash = whole.unwrap_or_else(|| container::sha256(bytes));
+-    Library::split(bytes, content_hash, functions, (dynamic, module))
++    Library::split_shared(bytes, content_hash, functions, (dynamic, module), shared)
+ }
+ 
+ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
++    from_module_shared(bytes, hash, None)
++}
++
++fn from_module_shared(
++    bytes: &[u8],
++    hash: Hash256,
++    shared: Option<(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>)>,
++) -> Result<Library, Error> {
+     let mut m = Meter::new(&Budget::standard());
+     let decoded = crate::air::decode(bytes, &mut m)?;
+     let abi = &decoded.abi;
+@@ -609,7 +755,7 @@ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
+         };
+         functions.push((entry, 0..bytes.len()));
+     }
+-    Library::split(bytes, hash, functions, (Dynamic::none(), None))
++    Library::split_shared(bytes, hash, functions, (Dynamic::none(), None), shared)
+ }
+ 
+ impl FunctionEntry {
 diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
 index 5b1b1dc..d9de646 100644
 --- a/crates/metal2vulkan/src/lower/access/local.rs
@@ -16620,6 +16878,39 @@ index a81c7a0..2bc6c96 100644
      inputs.word_colors =
          crate::pipeline::color_writes::word_colors(&r.color_attachments, r.alpha_to_coverage, p);
      inputs.rotated_colors = crate::pipeline::color_writes::rotated_colors(&r.color_attachments, p);
+diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs
+index ebd79bd..89ce665 100644
+--- a/crates/metal2vulkan/src/reflection/derive.rs
++++ b/crates/metal2vulkan/src/reflection/derive.rs
+@@ -282,6 +282,10 @@ impl Cx<'_> {
+     fn size_align(&self, param: u32, ty: &ArgTypeInfo) -> Result<(u64, u64), Error> {
+         match (ty.size, ty.align) {
+             (Some(size), Some(align)) => Ok((u64::from(size), u64::from(align))),
++            _ if matches!(
++                ty.name.as_ref().map(|n| n.to_string()).as_deref(),
++                Some("metal::rasterization_rate_map_data" | "rasterization_rate_map_data")
++            ) => Ok((24624, 4)),
+             _ => Err(self.gap(Some(param), ty.name.as_ref())),
+         }
+     }
+@@ -478,8 +482,15 @@ impl Cx<'_> {
+                 TypeDetail::Struct(self.struct_type(arg, r, argument_buffer)?),
+             )),
+             None => {
+-                let name = self.type_name(arg, ty)?;
+-                let dt = data_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
++                let Some(name) = &ty.name else {
++                    return Ok((DataType::None, TypeDetail::Plain));
++                };
++                let s = name.to_string();
++                if matches!(s.as_str(), "metal::rasterization_rate_map_data" | "rasterization_rate_map_data" | "REVFXLightConstantBuffer_s") {
++                    return Ok((DataType::None, TypeDetail::Plain));
++                }
++                let dt = data_type(&s)
++                    .ok_or_else(|| self.gap(Some(arg), Some(name)))?;
+                 Ok((dt, TypeDetail::Plain))
+             }
+         }
 diff --git a/crates/metal2vulkan/src/spirv/builder/module.rs b/crates/metal2vulkan/src/spirv/builder/module.rs
 index 7177beb..3c0c47b 100644
 --- a/crates/metal2vulkan/src/spirv/builder/module.rs

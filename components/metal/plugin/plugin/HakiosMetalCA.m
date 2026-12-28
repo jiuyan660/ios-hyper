@@ -3162,6 +3162,12 @@ hm_own_cache_dir(const char *dir)
 				    getenv("NATIVE_METAL_DUMP_CB"));
 			}
 		}
+		/* (2026-12-28 diag) Capture Weather's native-metal/metal2vulkan refusals verbatim to $TMPDIR/weather_metal.log
+		 * so SSH can inspect exact errors without syslog <private> redaction. */
+		bool hm_is_weather = strcmp(getprogname(), "Weather") == 0;
+		if (hm_is_weather) {
+			setenv("NMB_LOG_STDERR", "1", 0);
+		}
 		/* Turnip's and the runtime's own messages (stderr) into this log: the first 200 lines */
 		{
 			static int pipe_fds[2];
@@ -3173,10 +3179,33 @@ hm_own_cache_dir(const char *dir)
 			if (pipe(pipe_fds) == 0 && dup2(pipe_fds[1], 2) >= 0) {
 				dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 					FILE *in = fdopen(pipe_fds[0], "r");
-					char line[400];
-					int lines = 0;
+					FILE *wlog = NULL;
+					int wlines = 0;
+					if (hm_is_weather) {
+						char wpath[512];
+						const char *td = getenv("TMPDIR");
+						snprintf(wpath, sizeof(wpath), "%s%sweather_metal.log",
+						    (td != NULL && td[0] != '\0') ? td : "/private/var/tmp",
+						    (td != NULL && td[0] != '\0' && td[strlen(td) - 1] == '/') ? "" : "/");
+						wlog = fopen(wpath, "a");
+						if (wlog != NULL) {
+							fprintf(wlog, "=== Weather pid=%d ===\n", getpid());
+							fflush(wlog);
+						}
+					}
+					char line[1200];
+					int lines = 0, werrs = 0;
 
 					while (in != NULL && fgets(line, sizeof(line), in) != NULL) {
+						if (wlog != NULL && ((wlines < 120 && strstr(line, "yuvlog") == NULL) ||
+						    (werrs < 300 && (strstr(line, "native-metal") != NULL || strstr(line, "ensureRT") != NULL ||
+						     strcasestr(line, "refus") != NULL ||
+						     strcasestr(line, "error") != NULL || strcasestr(line, "fail") != NULL)))) {
+							if (wlines < 120 && strstr(line, "yuvlog") == NULL) wlines++;
+							else werrs++;
+							fputs(line, wlog);
+							fflush(wlog);
+						}
 						/* (hakios frames) the runtime's command-buffer dump (NATIVE_METAL_DUMP_CB, an owner's app):
 						 * every line, the first 300, not folded as alike */
 						if (strncmp(line, "native-metal dump", 17) == 0) {
@@ -3270,16 +3299,47 @@ hm_own_cache_dir(const char *dir)
 				    imp_implementationWithBlock(^const struct MTLTargetDeviceArch *(id me) { (void)me; return &target; }), "^v16@0:8");
 				/* (2026-12-26) MapKit.SnapshotService renders offscreen BGRA8Unorm_sRGB map snapshots into textures
 				 * created with MTLTextureUsageShaderRead only; metal2vulkan strictly refuses Refused(AttachmentUsage)
-				 * without MTLTextureUsageRenderTarget, leaving Home Screen Maps widgets black. */
-				if (strcmp(getprogname(), "com.apple.MapKit.SnapshotService") == 0) {
+				 * without MTLTextureUsageRenderTarget, leaving Home Screen Maps widgets black.
+				 * (2026-12-28) Weather's in-process WeatherMaps/VectorKit snapshotter hits the exact same refusal
+				 * (Refused(AttachmentUsage { pixel_format: BGRA8UnormSRGB })), leaving map snapshot cards spinning.
+				 * Scope Weather strictly to fmt==81 created from VectorKit/WeatherMaps so UI/font atlases stay untouched. */
+				BOOL is_snapshot_svc = strcmp(getprogname(), "com.apple.MapKit.SnapshotService") == 0;
+				BOOL is_weather_app = strcmp(getprogname(), "Weather") == 0;
+				if (is_snapshot_svc || is_weather_app) {
 					MTLTextureDescriptor *(^ensureRT)(MTLTextureDescriptor *) = ^MTLTextureDescriptor *(MTLTextureDescriptor *d) {
 						if (d == nil) return d;
 						NSUInteger fmt = (NSUInteger)d.pixelFormat;
-						BOOL color = (fmt == 70 || fmt == 71 || fmt == 80 || fmt == 81 ||
-							      fmt == 90 || fmt == 92 || fmt == 115 ||
-							      (fmt >= 552 && fmt <= 555));
 						MTLTextureUsage u = d.usage;
-						if (color && u != MTLTextureUsageUnknown && !(u & MTLTextureUsageRenderTarget)) {
+						if (u == MTLTextureUsageUnknown || (u & MTLTextureUsageRenderTarget)) return d;
+						BOOL want = NO;
+						if (is_snapshot_svc) {
+							want = (fmt == 70 || fmt == 71 || fmt == 80 || fmt == 81 ||
+								fmt == 90 || fmt == 92 || fmt == 115 ||
+								(fmt >= 552 && fmt <= 555));
+						} else if (fmt == 81) {
+							void *frames[24];
+							int nf = backtrace(frames, 24);
+							for (int i = 1; i < nf; i++) {
+								Dl_info info;
+								if (dladdr(frames[i], &info) != 0 && info.dli_fname != NULL &&
+								    (strstr(info.dli_fname, "VectorKit") != NULL ||
+								     strstr(info.dli_fname, "WeatherMaps") != NULL)) {
+									want = YES;
+									break;
+								}
+							}
+						}
+						if (want) {
+							if (is_weather_app) {
+								static int rt_logged;
+								if (rt_logged < 16) {
+									rt_logged++;
+									fprintf(stderr, "hakios: Weather ensureRT(VK) fmt=%lu u=0x%lx %lux%lu\n",
+									    (unsigned long)fmt, (unsigned long)u,
+									    (unsigned long)d.width, (unsigned long)d.height);
+									fflush(stderr);
+								}
+							}
 							MTLTextureDescriptor *c = [[d copy] autorelease];
 							c.usage = u | MTLTextureUsageRenderTarget;
 							return c;
