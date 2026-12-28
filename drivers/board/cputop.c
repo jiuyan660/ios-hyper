@@ -131,6 +131,7 @@ cputop_one(proc_t p, void *arg __unused)
  * round "prof:" lines: the counts, its shared cache (base, size, slide), then the busiest buckets of each kind as "hex:n"
  * (hex = address >> 5; user addresses as they are: unslide the cache's with its slide), then for user buckets outside the
  * cache the file each is in ("prof: file START-END +OFFSET PATH"). Decoded on the PC: work/perf-1207/profsym.py.
+ * prof=top: the two processes that took the most in the round before, one round each.
  */
 #include <sys/bsdtask_info.h>
 #include <sys/vnode.h>
@@ -144,6 +145,7 @@ extern bool hakios_prof_cache(task_t task, uint64_t *base, uint64_t *size, uint6
 
 static char prof_name[24];
 static uint32_t prof_us = 1000;
+static bool prof_busiest;                /* prof=top */
 static uint64_t prof_keys[PROF_KEYS];
 static uint32_t prof_counts[PROF_KEYS];
 
@@ -256,6 +258,25 @@ prof_round(void)
 	proc_rele(p);
 }
 
+/* prof=top: the process just chosen is sampled from now on; what is left of the one before is thrown away */
+static void
+prof_start(void)
+{
+	uint32_t stats[8];
+
+	for (uint32_t i = 0; i < cputop_now_count; i++) {
+		proc_t p;
+
+		if (strcmp(cputop_now[i].name, prof_name) != 0 || (p = proc_find(cputop_now[i].pid)) == PROC_NULL) {
+			continue;
+		}
+		hakios_prof_set(proc_task(p), prof_us);
+		(void)hakios_prof_take(prof_keys, prof_counts, PROF_KEYS, stats);
+		proc_rele(p);
+		return;
+	}
+}
+
 static void
 cputop_thread(void *arg __unused, wait_result_t w __unused)
 {
@@ -325,7 +346,17 @@ cputop_thread(void *arg __unused, wait_result_t w __unused)
 			then = mach_absolute_time();
 		}
 		if (prof_name[0] != 0) {
+			static unsigned turn;
+			uint32_t next = ++turn & 1;
+
 			prof_round();         /* (12-10 prof1) */
+			if (prof_busiest && next < cputop_now_count) {
+				if (cputop_now[next].pid == 0) {        /* (the kernel's threads have a line of their own) */
+					next = 2 < cputop_now_count ? 2 : 0;
+				}
+				strlcpy(prof_name, cputop_now[next].name, sizeof(prof_name));
+				prof_start();
+			}
 		}
 	}
 }
@@ -342,6 +373,7 @@ hakios_cputop_start(void)
 	(void)PE_parse_boot_argn("cputop", &cputop_seconds, sizeof(cputop_seconds));
 	(void)PE_parse_boot_argn("prof", prof_name, sizeof(prof_name));      /* (12-10 prof1) */
 	(void)PE_parse_boot_argn("prof_us", &prof_us, sizeof(prof_us));
+	prof_busiest = strcmp(prof_name, "top") == 0;
 	if (cputop_seconds == 0) {
 		return;
 	}

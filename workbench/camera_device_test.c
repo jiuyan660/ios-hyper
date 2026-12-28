@@ -220,6 +220,7 @@ static CFTypeID CFNumberGetTypeID(void) { return T_NUMBER; }
 static CFTypeID CFBooleanGetTypeID(void) { return T_BOOLEAN; }
 static CFTypeID CFDictionaryGetTypeID(void) { return T_DICTIONARY; }
 static CFTypeID CFArrayGetTypeID(void) { return T_ARRAY; }
+static CFTypeID CFNullGetTypeID(void) { return ~(CFTypeID)0; }
 static CFTypeID CVPixelBufferPoolGetTypeID(void) { return T_POOL; }
 static CFTypeID CFGetTypeID(CFTypeRef p) { return counted_object(p) ? ((const struct cf *)p)->type : 0; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
@@ -730,6 +731,17 @@ static void *test_dlsym(void *handle, const char *name);
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #include "../components/camera/src/camera_isp.c"
 #include "../components/camera/src/camera_device.c"
+
+/* the rest of the library, not in this test: no log, and a GPU that makes nothing (the processor's pictures are looked at) */
+int hakios_camera_log = 2;
+bool gpu_isp_owns(const uint8_t *frame) { (void)frame; return false; }
+bool
+gpu_isp_render(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb, uint32_t width,
+    uint32_t height, bool video_range)
+{
+	(void)isp, (void)f, (void)frame, (void)pb, (void)width, (void)height, (void)video_range;
+	return false;
+}
 #pragma clang diagnostic pop
 #undef malloc
 #undef calloc

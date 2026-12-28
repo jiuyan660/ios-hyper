@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /*
  * redwood_edgeback.c -- In-kernel NX789J Android-style global edge-back gesture engine.
  *

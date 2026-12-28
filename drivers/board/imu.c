@@ -767,6 +767,13 @@ sysctl_sample SYSCTL_HANDLER_ARGS
 
 SYSCTL_INT(_hw_sensors, OID_AUTO, orientation, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &shown_orientation), 0,
     "the phone's orientation (UIDeviceOrientation): 0 not known, 1 portrait, 2 upside down, 3 landscape left, 4 right, 5 face up, 6 down");
+
+int hakios_imu_orientation(void);
+int
+hakios_imu_orientation(void)
+{
+	return (int)__atomic_load_n(&shown_orientation, __ATOMIC_RELAXED);
+}
 SYSCTL_PROC(_hw_sensors, OID_AUTO, accel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_accel, "A",
     "the latest accelerometer sample: x y z in milli-g, on Darwin's axes");
 SYSCTL_UINT(_hw_sensors, OID_AUTO, samples, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &samples), 0,

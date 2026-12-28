@@ -416,9 +416,44 @@ pump_local_sockets(int usb_fd)
 	}
 }
 
+/*
+ * (2026-12-27) With no connection open there is nothing to do until the computer sends something: the read waits for it in the
+ * kernel. A look every millisecond, as before, was a thousand wake-ups a second all day, the cable out as well.
+ * F_SETFL sets the flag, then asks the driver (FIONBIO), which knows no ioctl: its answer does not matter, the flag does.
+ */
+static void
+usb_waits(int fd, bool wait)
+{
+	static int is = -1;
+	int flags;
+
+	if (fd < 0) {
+		is = -1;                /* (a new descriptor: opened without waiting) */
+		return;
+	}
+	if (is == (int)wait || (flags = fcntl(fd, F_GETFL, 0)) < 0) {
+		return;
+	}
+	(void)fcntl(fd, F_SETFL, wait ? flags & ~O_NONBLOCK : flags | O_NONBLOCK);
+	flags = fcntl(fd, F_GETFL, 0);
+	is = flags >= 0 && !(flags & O_NONBLOCK);
+}
+
+static bool
+any_conn(void)
+{
+	for (int i = 0; i < MAX_CONNS; i++) {
+		if (conns[i].used) {
+			return true;
+		}
+	}
+	return false;
+}
+
 int
 main(void)
 {
+	unsigned quiet = 0;
 	static uint8_t rxbuf[MAX_USB_FRAME * 2];
 	size_t rxlen = 0;
 
@@ -437,7 +472,9 @@ main(void)
 		}
 		say("opened %s", USBMUX_DEV);
 		rxlen = 0;
+		usb_waits(-1, false);
 		for (;;) {
+			usb_waits(usb_fd, !any_conn());
 			ssize_t r = read(usb_fd, rxbuf + rxlen, sizeof(rxbuf) - rxlen);
 			if (r > 0) {
 				rxlen += (size_t)r;
@@ -460,8 +497,10 @@ main(void)
 				break;
 			}
 			pump_local_sockets(usb_fd);
+			/* a connection that is open but quiet: every millisecond for a second, then every five */
+			quiet = r > 0 ? 0 : quiet + 1;
 			if (r <= 0) {
-				usleep(1000);
+				usleep(quiet > 1000 ? 5000 : 1000);
 			}
 		}
 		close_all_conns();

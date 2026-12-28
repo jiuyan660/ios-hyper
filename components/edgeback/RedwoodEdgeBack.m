@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /*
  * RedwoodEdgeBack.m -- SpringBoard global edge-back UI & context engine.
  *
@@ -7,8 +8,8 @@
  *   - ZERO NSTimer / dispatch_source_set_timer / idle CADisplayLink (0% idle CPU/GPU).
  *   - Opens /dev/redwood-edgeback, pushes config + live SpringBoard context (orientation,
  *     screen blank, lockscreen, Control Center/CoverSheet, Home screen, blacklist, keyboard),
- *     and renders 120Hz spring-driven iOS 26 Liquid Glass curved notch (default), HyperOS
- *     classic dark notch, or AOSP Material You pill.
+ *     and renders 120Hz spring-driven HyperOS's dark wave (default), an iOS 26 Liquid
+ *     Glass curved notch, or AOSP Material You pill.
  */
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -30,6 +31,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <sys/ioctl.h>
+#import "edge_tools.h"
 #import <sys/stat.h>
 #include <time.h>
 #import <unistd.h>
@@ -152,7 +154,7 @@ eb_log(const char *fmt, ...)
 
 @end
 
-@interface RWEdgeBackManager : NSObject
+@interface RWEdgeBackManager : NSObject <HKEdgeToolsHost>
 @property (nonatomic, assign) int devFd;
 @property (nonatomic, assign) BOOL readerStarted;
 @property (nonatomic, assign) NSInteger attachRetries;
@@ -194,6 +196,7 @@ eb_log(const char *fmt, ...)
 @property (nonatomic, assign) BOOL ctxControlCenterOpen;
 @property (nonatomic, assign) uint32_t lastPushedOrient;
 @property (nonatomic, assign) uint32_t lastPushedFlags;
+@property (nonatomic, assign) uint32_t lastPushedZones;
 
 @property (nonatomic, assign) int reloadToken;
 @property (nonatomic, assign) int blankToken;
@@ -472,9 +475,9 @@ eb_reader_thread_main(void *arg)
     self = [super init];
     if (self) {
         _devFd = -1;
-        _prefEnabled = YES;
-        _prefEdgeMode = 1;
-        _prefVisualStyle = 2;
+        _prefEnabled = NO;      /* opt-in */
+        _prefEdgeMode = 0;
+        _prefVisualStyle = 0;
         _prefSensitivity = 1;
         _prefDragDistance = 1;
         _prefHapticStrength = 2;
@@ -507,8 +510,9 @@ eb_reader_thread_main(void *arg)
 static id
 eb_pref_value(NSString *key, NSDictionary *fileFallback)
 {
-    id v = CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)key,
-                                                       (__bridge CFStringRef)kPrefsDomain));
+    /* this domain alone: CFPreferencesCopyAppValue goes on to the global domain, where any "enabled" would turn this on */
+    id v = CFBridgingRelease(CFPreferencesCopyValue((__bridge CFStringRef)key, (__bridge CFStringRef)kPrefsDomain,
+                                                    kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
     if (v != nil) {
         return v;
     }
@@ -520,9 +524,9 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
 
 - (void)loadPreferences
 {
-    BOOL enabled = YES;
-    NSInteger edgeMode = 1;
-    NSInteger visualStyle = 2;
+    BOOL enabled = NO;
+    NSInteger edgeMode = 0;
+    NSInteger visualStyle = 0;
     NSInteger sensitivity = 1;
     NSInteger dragDist = 1;
     NSInteger haptic = 2;
@@ -547,14 +551,26 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     if ((val = eb_pref_value(@"backToHomeAtRoot", dict)) != nil) backToHome = [val boolValue];
     if ((val = eb_pref_value(@"bottomExclusion", dict)) != nil) botExcl = [val integerValue];
 
-    if (edgeMode < 0 || edgeMode > 2) edgeMode = 1;
-    if (visualStyle < 0 || visualStyle > 2) visualStyle = 2;
+    if (edgeMode < 0 || edgeMode > 2) edgeMode = 0;
+    if (visualStyle < 0 || visualStyle > 2) visualStyle = 0;
     if (sensitivity < 0 || sensitivity > 2) sensitivity = 1;
     if (dragDist < 0 || dragDist > 2) dragDist = 1;
     if (haptic < 0 || haptic > 3) haptic = 2;
     if (landscape < 0 || landscape > 2) landscape = 1;
     if (botExcl < 0 || botExcl > 2) botExcl = 0;
 
+    static int told = -1;
+    if (told != (int)enabled) {
+        id global = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("enabled"), (__bridge CFStringRef)kPrefsDomain));
+        int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+        told = enabled;
+        if (fd >= 0) {
+            dprintf(fd, "edgeback: %s (its file: %s; with the global domain: %s)\n", enabled ? "ON" : "off",
+                    dict[@"enabled"] ? [[dict[@"enabled"] description] UTF8String] : "no value",
+                    global ? [[global description] UTF8String] : "no value");
+            close(fd);
+        }
+    }
     self.prefEnabled = enabled;
     self.prefEdgeMode = edgeMode;
     self.prefVisualStyle = visualStyle;
@@ -789,9 +805,13 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
         flags |= RW_EB_CTX_KEYBOARD_UP;
     }
 
-    if (orient == self.lastPushedOrient && flags == self.lastPushedFlags) {
+    hk_edge_tools_context((flags & (RW_EB_CTX_SCREEN_OFF | RW_EB_CTX_LOCKED | RW_EB_CTX_OVERLAY_OPEN)) != 0u ||
+                          orient != RW_EB_ORIENT_PORTRAIT);
+    uint32_t zones = hk_edge_tools_zones();
+    if (orient == self.lastPushedOrient && flags == self.lastPushedFlags && zones == self.lastPushedZones) {
         return;
     }
+    self.lastPushedZones = zones;
     self.lastPushedOrient = orient;
     self.lastPushedFlags = flags;
 
@@ -800,11 +820,44 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     ctx.version = RW_EB_ABI_VERSION;
     ctx.orientation = orient;
     ctx.flags = flags;
+    ctx.zones = zones;
     (void)ioctl(self.devFd, RW_EB_IOC_SET_CONTEXT, &ctx);
 
     if (self.window != nil) {
         [self applyCanvasLayoutForOrientation:orient];
     }
+}
+
+- (UIWindowScene *)edgeToolsScene
+{
+    return [self findActiveWindowScene];
+}
+
+- (void)edgeToolsHome
+{
+    [self triggerReturnToHome];
+}
+
+/* the Back button of Quick ball: the same swipe that Back gesture gives an app, and Home where there is nothing to go back to */
+- (void)edgeToolsBack
+{
+    struct rw_edgeback_synth_req req;
+    memset(&req, 0, sizeof(req));
+    [self syncContextNow];
+    if ((self.lastPushedFlags & (RW_EB_CTX_SCREEN_OFF | RW_EB_CTX_LOCKED | RW_EB_CTX_HOME_SCREEN)) != 0u) {
+        return;
+    }
+    self.activeGestureId = 0u;
+    [self publishGestureStateActive:NO committed:YES];
+    req.orientation = self.lastPushedOrient;
+    req.ui_y_permille = 380u;
+    (void)ioctl(self.devFd, RW_EB_IOC_TEST_SYNTH, &req);
+    [self notifyForegroundAppCommit:"quick ball"];
+}
+
+- (void)edgeToolsMoved
+{
+    [self scheduleContextSync];
 }
 
 - (void)scheduleContextSync
@@ -826,6 +879,7 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     self.devFd = fd;
     eb_install_defensive_sb_hooks();
     [self pushConfigToKernel];
+    hk_edge_tools_start(self);
 
     __weak typeof(self) weakSelf = self;
     notify_register_dispatch(kReloadNotify, &_reloadToken, dispatch_get_main_queue(), ^(int token) {
@@ -1031,41 +1085,14 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
 
 - (void)triggerReturnToHome
 {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        BOOL ok = NO;
-        int fd = open(HAKIOS_TOUCH_DEVICE, O_WRONLY);
-        if (fd >= 0) {
-            struct hakios_touch down = {
-                .time = mach_absolute_time(),
-                .type = HAKIOS_BUTTON_DOWN,
-                .finger = HAKIOS_BUTTON_HOME,
-                .x = 0,
-                .y = 0,
-            };
-            struct hakios_touch up = {
-                .time = 0,
-                .type = HAKIOS_BUTTON_UP,
-                .finger = HAKIOS_BUTTON_HOME,
-                .x = 0,
-                .y = 0,
-            };
-            if (write(fd, &down, sizeof(down)) == (ssize_t)sizeof(down)) {
-                usleep(30000);
-                up.time = mach_absolute_time();
-                if (write(fd, &up, sizeof(up)) == (ssize_t)sizeof(up)) {
-                    ok = YES;
-                }
-            }
-            close(fd);
-        }
-        if (!ok) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                id uiCtrl = eb_objc_shared_instance("SBUIController");
-                SEL menuSel = sel_registerName("clickedMenuButton");
-                if (uiCtrl != nil && [uiCtrl respondsToSelector:menuSel]) {
-                    ((void (*)(id, SEL))objc_msgSend)(uiCtrl, menuSel);
-                }
-            });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        /* what a keyboard's Home shortcut does; the touch device takes a Home press from root alone */
+        id sb = [UIApplication sharedApplication];
+        SEL home = sel_registerName("_handleGotoHomeScreenShortcut:");
+        if ([sb respondsToSelector:home]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(sb, home, nil);
+        } else {
+            eb_log("[edgeback] no way to the Home Screen\n");
         }
     });
 }
@@ -1404,7 +1431,8 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
     }
     double yPx = 0.38 * bounds.size.height;
     double maxDepth = (self.prefVisualStyle == 1) ? 44.0 : ((self.prefVisualStyle == 2) ? 36.0 : 34.0);
-    double depth = rw_eb_rubberband_depth(self.armThresholdPt, self.armThresholdPt, maxDepth);
+    double depth = (self.prefVisualStyle == 0) ? RW_EB_HYPER_ARM_PT
+        : rw_eb_rubberband_depth(self.armThresholdPt, self.armThresholdPt, maxDepth);
 
     self.gestureActive = YES;
     self.gestureSideRight = (self.prefEdgeMode != 2);
@@ -1552,7 +1580,11 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
         double pullPt = (double)ev->pull_pt_x10 / 10.0;
         double yPx = ((double)ev->ui_y_permille / 1000.0) * bounds.size.height;
         double maxDepth = (self.prefVisualStyle == 1) ? 44.0 : ((self.prefVisualStyle == 2) ? 36.0 : 34.0);
-        double depth = rw_eb_rubberband_depth(pullPt, self.armThresholdPt, maxDepth);
+        double depth = (self.prefVisualStyle == 0) ? rw_eb_hyper_depth(pullPt, self.armThresholdPt)
+            : rw_eb_rubberband_depth(pullPt, self.armThresholdPt, maxDepth);
+        if (self.prefVisualStyle == 0 && self.gestureActive && ev->kind != RW_EB_EVT_START) {
+            yPx = _ySpring.pos;     /* (the wave stays where the finger came down) */
+        }
 
         switch (ev->kind) {
             case RW_EB_EVT_START:
@@ -1798,14 +1830,18 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
         }
     } else {
         [self hideGlassNotchLayers];
-        /* HyperOS / RedMagicOS classic dark curved edge notch */
+        /* HyperOS's own wave */
         struct rw_eb_notch_geom ng;
-        rw_eb_notch_bezier(b.size.width, b.size.height, self.gestureSideRight,
-                           _ySpring.pos, d, progNorm, pop, &ng);
+        rw_eb_hyper_notch(b.size.width, b.size.height, self.gestureSideRight, _ySpring.pos, d, &ng);
 
-        CGPathRef p = eb_create_notch_cgpath(&ng, 0.0, 0.0, true);
+        CGPathRef p = eb_create_notch_cgpath(&ng, 0.0, 0.0, false);     /* (open: no line along the screen's edge) */
         self.bgLayer.path = p;
-        self.bgLayer.shadowPath = p;
+        self.bgLayer.shadowPath = NULL;
+        self.bgLayer.shadowOpacity = 0.0f;
+        self.bgLayer.lineWidth = 1.0 / MAX(1.0, self.window.screen.scale);
+        self.bgLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.30].CGColor;
+        self.bgLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.80].CGColor;
+        self.bgLayer.opacity = 1.0f;
         CGPathRelease(p);
 
         CGMutablePathRef arr = CGPathCreateMutable();
@@ -1814,19 +1850,8 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
         CGPathAddLineToPoint(arr, NULL, ng.arrow_bot.x, ng.arrow_bot.y);
         self.arrowLayer.path = arr;
         CGPathRelease(arr);
-
-        float bgAlpha = (float)rw_eb_clamp_d(d / 10.0, 0.0, 1.0);
-        self.bgLayer.opacity = bgAlpha;
+        self.arrowLayer.strokeColor = [UIColor colorWithWhite:0.92 alpha:1.0].CGColor;
         self.arrowLayer.opacity = (float)ng.arrow_alpha;
-        if (darkMode) {
-            self.bgLayer.fillColor = (pop > 0.5)
-                ? [UIColor colorWithWhite:0.26 alpha:0.92].CGColor
-                : [UIColor colorWithWhite:0.20 alpha:0.84].CGColor;
-        } else {
-            self.bgLayer.fillColor = (pop > 0.5)
-                ? [UIColor colorWithWhite:0.06 alpha:0.90].CGColor
-                : [UIColor colorWithWhite:0.08 alpha:0.78].CGColor;
-        }
     }
 
     [CATransaction commit];

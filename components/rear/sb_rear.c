@@ -22,11 +22,17 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <notify.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include "rear_glyph.h"
 
 #define REAR_MODULE     "com.ioshyper.controlcenter.rear"
 #define REAR_PREFS      "/var/mobile/Library/Preferences/com.ioshyper.rear.plist"
 #define REAR_STYLE_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
+#define REAR_OPTIONS    "/var/mobile/Library/Preferences/com.ioshyper.rear.options.plist"
+#define REAR_NOTE       "/var/mobile/Library/Caches/com.ioshyper.rear.note.plist"
 #define MSG(ret, ...)   ((ret (*)(__VA_ARGS__))objc_msgSend)
 
 static void
@@ -165,6 +171,152 @@ start_style_sync(void)
 	dispatch_resume(t);
 }
 
+/* ---- Settings > Xiaomi > Rear Display > Notifications: what arrives while the phone is locked, for reard to show ----
+ * Off unless turned on. The text goes along only where the app's previews are shown always (else the app's name alone), in a
+ * file of the user's own that reard deletes as it reads it. */
+
+static void (*original_post)(id, SEL, id);
+
+static BOOL
+answers(id object, const char *selector)
+{
+	return object != nil && MSG(BOOL, id, SEL, SEL)(object, sel_registerName("respondsToSelector:"), sel_registerName(selector));
+}
+
+static id
+ask(id object, const char *selector)
+{
+	return answers(object, selector) ? MSG(id, id, SEL)(object, sel_registerName(selector)) : nil;
+}
+
+static BOOL
+is_locked(void)
+{
+	id manager = ask((id)objc_getClass("SBLockScreenManager"), "sharedInstance");
+
+	return answers(manager, "isUILocked") && MSG(BOOL, id, SEL)(manager, sel_registerName("isUILocked"));
+}
+
+static void
+put(id dict, CFStringRef key, id value)
+{
+	Class string = objc_getClass("NSString");
+
+	if (value != nil && MSG(BOOL, id, SEL, Class)(value, sel_registerName("isKindOfClass:"), string)) {
+		MSG(void, id, SEL, id, id)(dict, sel_registerName("setObject:forKey:"), value, (id)key);
+	}
+}
+
+static void
+rear_note(id request)
+{
+	Class dicts = objc_getClass("NSMutableDictionary");
+	id chosen = MSG(id, Class, SEL, id)(dicts, sel_registerName("dictionaryWithContentsOfFile:"), (id)CFSTR(REAR_OPTIONS));
+	id on = chosen != nil ? MSG(id, id, SEL, id)(chosen, sel_registerName("objectForKey:"), (id)CFSTR("notifications")) : nil;
+	id content, options, note, name, when = ask(request, "timestamp");
+	mode_t mask;
+	BOOL kept;
+
+	if (!answers(on, "boolValue") || !MSG(BOOL, id, SEL)(on, sel_registerName("boolValue")) || !is_locked()) {
+		return;
+	}
+	/* (the ones put back after a restart are old) */
+	if (answers(when, "timeIntervalSinceNow") && MSG(double, id, SEL)(when, sel_registerName("timeIntervalSinceNow")) < -20.0) {
+		return;
+	}
+	content = ask(request, "content");
+	options = ask(request, "options");
+	if (content == nil || (answers(options, "canTurnOnDisplay") && !MSG(BOOL, id, SEL)(options, sel_registerName("canTurnOnDisplay")))) {
+		return;                 /* (quiet ones do not light the front screen either) */
+	}
+	note = MSG(id, Class, SEL)(dicts, sel_registerName("dictionary"));
+	name = ask(content, "customHeader");
+	put(note, CFSTR("app"), name != nil ? name : ask(content, "defaultHeader"));
+	put(note, CFSTR("bundle"), ask(request, "topLevelSectionIdentifier"));
+	if (answers(options, "contentPreviewSetting") && MSG(long, id, SEL)(options, sel_registerName("contentPreviewSetting")) == 0) {
+		put(note, CFSTR("title"), ask(content, "title"));
+		put(note, CFSTR("message"), ask(content, "message"));
+	}
+	mask = umask(077);
+	kept = MSG(BOOL, id, SEL, id, BOOL)(note, sel_registerName("writeToFile:atomically:"), (id)CFSTR(REAR_NOTE), YES);
+	chmod(REAR_NOTE, 0600);
+	umask(mask);
+	if (kept) {
+		notify_post("com.ioshyper.rear.note");
+	}
+}
+
+static void
+my_post(id self, SEL selector, id request)
+{
+	original_post(self, selector, request);
+	rear_note(request);
+}
+
+static void
+watch_notifications(void)
+{
+	Class cls = objc_getClass("NCNotificationDispatcher");
+	Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("postNotificationWithRequest:")) : NULL;
+
+	if (m == NULL) {
+		rc_say("no NCNotificationDispatcher: no notifications on the rear screen");
+		return;
+	}
+	original_post = (void (*)(id, SEL, id))method_getImplementation(m);
+	method_setImplementation(m, (IMP)my_post);
+}
+
+/* ---- the button's picture ----
+ * The button itself comes with the system image, which an update of ours does not write: a new picture is given to it here. */
+
+static void (*original_glyph[2])(id, SEL, id);
+
+static id
+our_glyph(id button, id theirs)
+{
+	const double scale = 3;
+	CGImageRef drawn;
+	id image;
+
+	if (theirs == nil || strcmp(object_getClassName(button), "HKRearViewController") != 0 || (drawn = rear_glyph_image(scale)) == NULL) {
+		return theirs;
+	}
+	image = MSG(id, Class, SEL, CGImageRef, double, long)(objc_getClass("UIImage"), sel_registerName("imageWithCGImage:scale:orientation:"), drawn, scale, 0);
+	CGImageRelease(drawn);
+	image = MSG(id, id, SEL, long)(image, sel_registerName("imageWithRenderingMode:"), 2 /* a template */);
+	return image != nil ? image : theirs;
+}
+
+static void
+my_glyph(id self, SEL selector, id image)
+{
+	original_glyph[0](self, selector, our_glyph(self, image));
+}
+
+static void
+my_selected_glyph(id self, SEL selector, id image)
+{
+	original_glyph[1](self, selector, our_glyph(self, image));
+}
+
+static BOOL
+draw_the_button(void)
+{
+	Class cls = objc_getClass("CCUIButtonModuleViewController");
+	Method off = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("setGlyphImage:")) : NULL;
+	Method on = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("setSelectedGlyphImage:")) : NULL;
+
+	if (off == NULL || on == NULL) {
+		return NO;
+	}
+	original_glyph[0] = (void (*)(id, SEL, id))method_getImplementation(off);
+	original_glyph[1] = (void (*)(id, SEL, id))method_getImplementation(on);
+	method_setImplementation(off, (IMP)my_glyph);
+	method_setImplementation(on, (IMP)my_selected_glyph);
+	return YES;
+}
+
 __attribute__((constructor))
 static void
 hakios_sb_rear_init(void)
@@ -172,11 +324,14 @@ hakios_sb_rear_init(void)
 	if (strcmp(getprogname(), "SpringBoard") != 0) {
 		return;
 	}
+	BOOL drawn = draw_the_button();         /* (before Control Center makes its buttons) */
 	/* (never at constructor time: SpringBoard's frameworks are not up yet; 16.5 did it from its own init, later) */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		rc_say("the button's picture: %s", drawn || draw_the_button() ? "ours" : "no CCUIButtonModuleViewController");
 		if (kernel_has_rear()) {
 			rear_cc_module();
 			start_style_sync();
+			watch_notifications();
 		}
 	});
 }

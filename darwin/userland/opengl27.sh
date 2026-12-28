@@ -36,7 +36,8 @@ open(sys.argv[2], 'wb').write(data.replace(old, new))
 print('  Mesa: %d Turnip path(s) moved to /hakios/lib' % n)
 PY
 "$LLVM/llvm-install-name-tool" -id /hakios/lib/libOSMesa.8.dylib "$A/libOSMesa.8.dylib"
-"$LDID" -S "$A/libOSMesa.8.dylib"
+# (marked ad hoc, as iOS 27 wants a library without a certificate to be)
+"$LDID" -Cadhoc -S "$A/libOSMesa.8.dylib"
 
 # the two libraries, arm64 (the games' architecture)
 CC="xnu-clang -arch arm64 -isysroot $SDK -O1 -mios-version-min=16.0 --ld-path=$DARWIN_LD"
@@ -46,8 +47,8 @@ $CC -dynamiclib -install_name /hakios/lib/libhakios-openglcore.dylib -I"$G" \
 	-L"$A" -lOSMesa.8 -framework CoreFoundation -framework CoreGraphics -framework IOSurface -lobjc
 $CC -dynamiclib -install_name /hakios/lib/libhakios-opengl.dylib -Wno-unused-parameter \
 	-o "$A/libhakios-opengl.dylib" "$G/opengl_loader.c"
-"$LDID" -S "$A/libhakios-openglcore.dylib"
-"$LDID" -S "$A/libhakios-opengl.dylib"
+"$LDID" -Cadhoc -S "$A/libhakios-openglcore.dylib"
+"$LDID" -Cadhoc -S "$A/libhakios-opengl.dylib"
 for f in libhakios-opengl.dylib libhakios-openglcore.dylib libOSMesa.8.dylib; do
 	echo "  $f: $(file -b "$A/$f" | cut -c1-40), $(stat -c %s "$A/$f") bytes"
 done

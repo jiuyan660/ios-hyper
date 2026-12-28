@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /*
  * rw_edgeback_ui_math.h -- Pure-C spring physics, Bezier notch geometry, Material You pill
  * layout, and blacklist parser for RedwoodEdgeBack (shared verbatim with host tests).
@@ -168,8 +169,8 @@ struct rw_eb_notch_geom {
 
 /*
  * Computes HyperOS / RedMagicOS symmetrical cubic-Bezier curved edge notch and chevron.
- * When is_right is true, bulge grows leftward (-X) from bounds_w and chevron points left (<).
- * When is_right is false, bulge grows rightward (+X) from 0 and chevron points right (>).
+ * When is_right is true, the bulge grows leftward (-X) from bounds_w; when false, rightward (+X) from 0. The chevron points
+ * left (<), the way back, from both sides.
  */
 static inline void
 rw_eb_notch_bezier(double bounds_w, double bounds_h, bool is_right, double y_center,
@@ -212,7 +213,7 @@ rw_eb_notch_bezier(double bounds_w, double bounds_h, bool is_right, double y_cen
 
 	/* Vector chevron inside notch; expands subtly when armed */
 	chev_x = x_edge + dir * d * 0.52;
-	chev_dir = is_right ? -1.0 : 1.0;
+	chev_dir = -1.0;                /* (left from either side: both edges go back) */
 	arm_w = 5.2 * (0.72 + 0.28 * rw_eb_clamp_d(p, 0.0, 1.0)) * (1.0 + 0.16 * pop);
 	arm_h = 6.2 * (0.75 + 0.25 * rw_eb_clamp_d(p, 0.0, 1.0)) * (1.0 + 0.16 * pop);
 
@@ -220,6 +221,55 @@ rw_eb_notch_bezier(double bounds_w, double bounds_h, bool is_right, double y_cen
 	out->arrow_tip = (struct rw_eb_pt){ chev_x + chev_dir * (arm_w * 0.5), yc };
 	out->arrow_bot = (struct rw_eb_pt){ chev_x - chev_dir * (arm_w * 0.5), yc + arm_h };
 	out->arrow_alpha = rw_eb_clamp_d((d - 4.0) / 14.0, 0.0, 1.0);
+}
+
+/*
+ * (2026-12-27) HyperOS's own wave, measured in seven screenshots of it (1200 px wide, 2.96 px a point): one shape whatever
+ * the depth, only stretched in x (the two curves a side fit it to 0.2 px), 92 px deep at most, black at 80 %. It stays
+ * where the finger came down. The arrow is there from about 42 px of depth on, all at once: from there letting go goes back.
+ */
+#define RW_EB_HYPER_MAX_PT 31.1
+#define RW_EB_HYPER_ARM_PT 14.2
+
+static inline double
+rw_eb_hyper_depth(double pull_pt, double arm_pt)
+{
+	double u = pull_pt / ((arm_pt > 1.0) ? arm_pt : 28.0);
+
+	/* (RW_EB_HYPER_ARM_PT at u = 1) */
+	return u <= 0.0 ? 0.0 : RW_EB_HYPER_MAX_PT * (1.0 - exp(-0.61 * u));
+}
+
+static inline void
+rw_eb_hyper_notch(double bounds_w, double bounds_h, bool is_right, double y_center, double depth_pt,
+    struct rw_eb_notch_geom *out)
+{
+	/* a side, from the screen's edge to the top of the wave: x as a part of the depth, y from the middle in points */
+	static const double wave[7][2] = { { 0.0, 143.4 }, { 0.0, 92.55 }, { 0.2836, 71.18 }, { 0.4799, 55.39 },
+	    { 0.6695, 40.14 }, { 1.0, 24.95 }, { 1.0, 0.0 } };
+	double d = rw_eb_clamp_d(depth_pt, 0.0, 40.0);
+	double dir = is_right ? -1.0 : 1.0, x_edge = is_right ? bounds_w : 0.0;
+	double yc = rw_eb_clamp_d(y_center, 0.0, bounds_h);
+	double mid = x_edge + dir * (d * 0.5 + 0.7);
+	const double past = is_right ? 0.0 : 1.0;       /* on the left it starts a point past the edge */
+	struct rw_eb_pt up[7], down[7];
+
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	for (int i = 0; i < 7; i++) {
+		up[i] = (struct rw_eb_pt){ x_edge + dir * ((d + past) * wave[i][0] - past), yc - wave[i][1] };
+		down[i] = (struct rw_eb_pt){ up[i].x, yc + wave[i][1] };
+	}
+	out->p0 = up[0], out->c0a = up[1], out->c0b = up[2], out->p1 = up[3];
+	out->c1a = up[4], out->c1b = up[5], out->p2 = up[6];
+	out->c2a = down[5], out->c2b = down[4], out->p3 = down[3];
+	out->c3a = down[2], out->c3b = down[1], out->p4 = down[0];
+	out->arrow_top = (struct rw_eb_pt){ mid + 1.85, yc - 5.4 };
+	out->arrow_tip = (struct rw_eb_pt){ mid - 1.85, yc };
+	out->arrow_bot = (struct rw_eb_pt){ mid + 1.85, yc + 5.4 };
+	out->arrow_alpha = rw_eb_clamp_d((d - (RW_EB_HYPER_ARM_PT - 1.0)) / 1.0, 0.0, 1.0);
 }
 
 struct rw_eb_pill_geom {
@@ -248,7 +298,6 @@ rw_eb_pill_calc(double bounds_w, double bounds_h, bool is_right, double y_center
 	double x = is_right ? (bounds_w - inset - w) : inset;
 	double yc = rw_eb_clamp_d(y_center, 64.0, bounds_h - 64.0);
 	double cx = x + w * 0.5;
-	double dir = is_right ? -1.0 : 1.0;
 	double arm_w = 5.4 * (1.0 + 0.14 * pop);
 	double arm_h = 6.2 * (1.0 + 0.14 * pop);
 
@@ -263,9 +312,9 @@ rw_eb_pill_calc(double bounds_w, double bounds_h, bool is_right, double y_center
 	out->w = w;
 	out->h = h;
 	out->corner_radius = h * 0.5;
-	out->arrow_top = (struct rw_eb_pt){ cx - dir * (arm_w * 0.5), yc - arm_h };
-	out->arrow_tip = (struct rw_eb_pt){ cx + dir * (arm_w * 0.5), yc };
-	out->arrow_bot = (struct rw_eb_pt){ cx - dir * (arm_w * 0.5), yc + arm_h };
+	out->arrow_top = (struct rw_eb_pt){ cx + (arm_w * 0.5), yc - arm_h };
+	out->arrow_tip = (struct rw_eb_pt){ cx - (arm_w * 0.5), yc };
+	out->arrow_bot = (struct rw_eb_pt){ cx + (arm_w * 0.5), yc + arm_h };
 	out->alpha = rw_eb_clamp_d(vis * 1.15, 0.0, 1.0);
 }
 

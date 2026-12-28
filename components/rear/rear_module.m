@@ -18,8 +18,7 @@
  *              (kern.hakios.rear_brightness, 8..4095, on a squared curve as the main panel's)
  * Both are kept in /var/mobile/Library/Preferences/com.ioshyper.rear.plist (power, brightness 0..1), which reard reads when it
  * starts and the package keeper keeps on the computer with the other settings.
- * The glyph: the back of the phone -- its outline, and the camera island across the top with the cameras on its left and the
- * small screen to their right.
+ * The glyph: the back's camera module with its two lenses (rear_glyph.h).
  * A bundle in the system image's /System/Library/ControlCenter/Bundles (build.sh), its identifier added to
  * ControlCenterServices' ModuleAllowedList.plist; inject_sb.c adds it to the controls shown.
  */
@@ -30,6 +29,8 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "rear_glyph.h"
 
 #define PREFS @"/var/mobile/Library/Preferences/com.ioshyper.rear.plist"
 
@@ -131,26 +132,11 @@ static float value_for(int level) { return level <= 8 ? 0 : sqrtf((float)(level 
 static UIImage *
 rear_glyph(void)
 {
-	UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
-	/* (18:40, user: 5% bigger, the Flashlight's size; 19:10: another 10%) everything drawn 1.05 x 1.1 times as large, on a
-	   canvas grown to match */
-	const CGFloat grow = 1.05 * 1.10;
-	UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(30 * grow, 30 * grow) format:format];
-	UIImage *image = [r imageWithActions:^(UIGraphicsImageRendererContext *c) {
-		CGContextScaleCTM(c.CGContext, grow, grow);
-		CGRect body = CGRectMake(7.5, 1.5, 15, 27);
-		UIBezierPath *outline = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:3.5];
-		outline.lineWidth = 2;
-		[[UIColor blackColor] set];
-		[outline stroke];
-		/* the island across the top, the cameras on its left (cut out), the screen on the right */
-		CGRect island = CGRectMake(10, 4, 10, 7.5);
-		[[UIBezierPath bezierPathWithRoundedRect:island cornerRadius:2] fill];
-		CGContextSetBlendMode(c.CGContext, kCGBlendModeClear);
-		[[UIBezierPath bezierPathWithOvalInRect:CGRectMake(11, 5, 2.6, 2.6)] fill];
-		[[UIBezierPath bezierPathWithOvalInRect:CGRectMake(11, 8, 2.6, 2.6)] fill];
-		[[UIBezierPath bezierPathWithRect:CGRectMake(14.6, 4, 0.9, 7.5)] fill];
-	}];
+	CGFloat scale = UIScreen.mainScreen.scale;
+	CGImageRef drawn = rear_glyph_image(scale);
+	UIImage *image = [UIImage imageWithCGImage:drawn scale:scale orientation:UIImageOrientationUp];
+
+	CGImageRelease(drawn);
 	return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 

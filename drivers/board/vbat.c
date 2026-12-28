@@ -124,6 +124,7 @@ static int adc_live_volt_mv;
 #define VPH_SID                 0x01
 #define VPH_CHANNEL             0x8e            /* the PMK8850's system supply */
 #define VBAT_SECONDS            10
+#define BQ27_SLOW_LOOKS         30              /* of VBAT_SECONDS: every five minutes */
 
 /* the charger PMIC's USB input (autoboot.c cable_in(): 0x11 with the cable in, 0x04 the moment it comes out) */
 #define USBIN_ID                0x729           /* slave 7, peripheral 0x29, on the second bus */
@@ -257,6 +258,16 @@ adc_microvolts_div3(int code)
 	return code < 0 || code > 0x7fff ? -1 : (int)((int64_t)code * 1875000 * 3 / 0x70e4);
 }
 
+/* the cable as last seen: 1 in, 0 out, -1 not known (hakios_usbmux.c looks less often with it out) */
+static volatile int cable_seen = -1;
+
+int hakios_cable_seen(void);
+int
+hakios_cable_seen(void)
+{
+	return cable_seen;
+}
+
 /* Is the USB cable in? 1 in, 0 out, -1 not known (no USB input found at the start, or a read that failed). Reads only. */
 static int
 vbat_cable(void)
@@ -275,7 +286,8 @@ vbat_cable(void)
 			break;
 		}
 	}
-	return problem != NULL ? -1 : (rt & USBIN_PLUGIN) != 0;
+	cable_seen = problem != NULL ? -1 : (rt & USBIN_PLUGIN) != 0;
+	return cable_seen;
 }
 
 static uint64_t
@@ -1030,6 +1042,11 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 {
 	struct i2c_gpio bus = { .sda = BQ27Z561_SDA, .scl = BQ27Z561_SCL };
 	uint16_t raw_curr = 0, raw_soh = 0, raw_dc = 0;
+	/*
+	 * (2026-12-27) the bus is driven pin by pin, the processor waiting out every bit: what changes over days (the full charge,
+	 * the cycles, the health, the design capacity) is read at every BQ27_SLOW_LOOKS'th look only, and kept. a94000_lock's.
+	 */
+	static struct { uint16_t fcc, cycles, soh, dc; unsigned left; } slow;
 
 	*fail_why = "bus";
 	lck_mtx_lock(&a94000_lock);
@@ -1061,6 +1078,11 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 	}
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, temp_dk);
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_RM, rm_mah);
+	if (slow.left > 0 && soh_pct != NULL && dc_mah != NULL) {
+		slow.left--;
+		*fcc_mah = slow.fcc, *cycles = slow.cycles, *soh_pct = slow.soh, *dc_mah = slow.dc;
+		goto read;
+	}
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_FCC, fcc_mah);
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_CC, cycles);
 	if (soh_pct != NULL && i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_SOH, &raw_soh)) {
@@ -1074,6 +1096,12 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 			*dc_mah = raw_dc;
 		}
 	}
+	/* (kept only when all four were read: a failed one is asked for again at the next look) */
+	if (soh_pct != NULL && dc_mah != NULL && *fcc_mah >= 1000 && *fcc_mah <= 12000 && *soh_pct != 0 && *dc_mah != 0) {
+		slow.fcc = *fcc_mah, slow.cycles = *cycles, slow.soh = *soh_pct, slow.dc = *dc_mah;
+		slow.left = BQ27_SLOW_LOOKS - 1;
+	}
+read:
 	i2c_gpio_give_back(&bus);
 	lck_mtx_unlock(&a94000_lock);
 

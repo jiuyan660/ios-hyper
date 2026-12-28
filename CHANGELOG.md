@@ -171,6 +171,13 @@ tags yet, so the current work is one section.
   brightness by the room's light, and a screenshot with a three-finger swipe down. Texts are English, or Chinese on a phone set to Chinese.
   Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
   /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
+- Settings: a Xiaomi page in place of the HyperOS row: switch to HyperOS, how long the rear screen stays on and in which position
+  (as before unless changed; `kern.hakios.rear_face_gate`, `rear_face_timeout`), looking up lyrics online, and the back gesture
+- Settings > Xiaomi > Rear Display, after HyperOS's own pages: which pages it has, notifications while the phone is locked (off unless
+  turned on), Always-On Display, Smart Display, screenshots with the phone's back around them, brightness by hand, Sunlight Mode
+- Back gesture looks as HyperOS's own, works from both edges, and takes the place of iOS's own back swipes while it is on
+- Back gesture, off unless turned on: a swipe in from the screen's right edge goes back. From chashaochang's NX789J port, brought here
+  by jiuyan660
 - Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
   nx789j-hakios-ios26).
 - Metal: PUBG Mobile, Call of Duty: Mobile and Genshin Impact draw again: depth and stencil in two textures, a pass that reads its own
@@ -204,6 +211,26 @@ tags yet, so the current work is one section.
 - The card for AirPods opened beside the phone (without the pictures, unless Apple's files for them are on the phone)
 - Settings > General > iPhone Storage lists the installed apps and their sizes
 - Every program can use the GPU, not just a list of them, but three that work better without it
+- Weather no longer aborts at the astronomy card: its extended-range CAMetalLayer formats (552..555) become
+  BGRA8Unorm / BGRA8Unorm_sRGB, which QuartzCore accepts here (`libhakios-weather-xr.dylib`, injected into Weather)
+- Settings: the Tweaks row is hidden when iOS was started without tweaks (`notweaks=1`): its switches would do nothing then
+- Xiaomi 17 Pro Max: the Camera app on the rear display, with a live picture, zoom, timer and shutter (Settings > Xiaomi > Camera, off unless turned on)
+- Settings > Xiaomi > Accessibility, all off unless turned on: Back gesture (called Edge Back before), Quick ball (a floating button
+  with five actions) and Side toolbox (apps from a line at the screen's edge). Not in landscape or on the Lock Screen
+- Xiaomi 17 Pro Max: no thin line any more in the middle of the screen, nor a free pixel at its left edge
+
+## 2026-12-28
+
+- Camera and video use far less of the CPU: their picture is put on the screen by the GPU now. With the camera open, copying it took
+  almost three cores (`fb_yuvlayer=1` for the old way)
+- Older apps and games that use OpenGL ES 1 work, and ES 2 apps find the multisampling they look for
+- An app that makes a new OpenGL context after closing one no longer draws into the closed one
+- iCloud Photos: a file has a change count, which iOS asks for after a download (the cause was found by jiuyan660; not tested yet)
+- USB and the battery wake the CPU less often while the phone is idle
+- Games: a full-screen game's picture is put on the screen by the GPU too (`fb_applayer=1` for the old way)
+- The graphics driver pauses while it waits for the GPU instead of asking again without end
+- Camera: turning and resizing its picture takes less of the CPU
+- OpenGL: a context can share textures the way Core Image asks for it
 
 ## 2026-12-24
 

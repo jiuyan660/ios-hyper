@@ -932,6 +932,14 @@ dd_flush_wait(void)
 
 /* (2026-12-10) the middle's variant (hakios_dd_show); ~0u until the first frame reads dd_seam */
 static volatile uint32_t dd_variant = ~0u;
+/* (2026-12-27) where the left half starts, in eighths of a source column (hakios_dd_show) */
+#define DD_EDGE_MAX             24u
+static uint32_t dd_edge = 24;
+/*
+ * (2026-12-27) how many columns left of the middle the right half fetches, for the variants that do (hakios_dd_show): as at
+ * the left edge the scaler needs 3. With 2 a thin line stayed in the middle, which the variants' start phases only hid.
+ */
+#define DD_MARGIN               3u
 
 /* (2026-12-10) volume down pressed (board/buttons.c): with dd_seam_keys=1, the next variant of the middle, from the next frame */
 void hakios_dd_seam_key(void);
@@ -991,15 +999,34 @@ dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
 	 *      The owner's eyes on 12-14: 1 a line, 4 "almost gone, very thin", 5 gone -- the line is the scaling's, and what
 	 *      is left after 4 is a fraction of a column between the halves' grids. Then 6 better than 4, and 7, 8 and 9 the
 	 *      best, alike ("almost gone"): 7 is the default since (the right half started a quarter of a column on, its
-	 *      preload as 4's). What is left is not the phase: the scaler's edge (pixel extension) is the next suspect.
+	 *      preload as 4's). What was left was the margin: 4 with DD_MARGIN columns (12-27) shows no line.
 	 */
 	if (dd_variant == ~0u) {
-		dd_variant = 7;         /* (2026-12-14: was 1) */
+		dd_variant = 4;         /* (2026-12-27: was 7; 12-14: was 1) */
 		(void)PE_parse_boot_argn("dd_seam", (void *)&dd_variant, sizeof(dd_variant));
-		dd_variant = dd_variant > 9 || dd_variant == 2 || dd_variant == 3 ? 7 : dd_variant;     /* (2, 3: they hang it) */
+		dd_variant = dd_variant > 9 || dd_variant == 2 || dd_variant == 3 ? 4 : dd_variant;     /* (2, 3: they hang it) */
 		say("dd: the middle: variant %u (dd_seam; dd_seam_keys=1: volume down steps)\n", dd_variant);
 	}
 	const uint32_t seam = dd_variant;
+	/*
+	 * (2026-12-27, the owner: a light pixel left of what is drawn at the left edge, the first column of iOS's own picture
+	 * being right in a screenshot; gone with the CPU's copy, still there with both halves a quarter or a half column on)
+	 * The left half's first panel column shows what is left of source column 0. So it starts dd_edge eighths of a source
+	 * column further on (0..24, 8 = one column), and its steps are that much shorter in all: its last column, and with it
+	 * the middle, stays where it was. The owner's eyes: of 1, 1.5, 2 and 3
+	 * columns 3 are the first without the pixel.
+	 */
+	static bool edge_read;
+	if (!edge_read) {
+		uint32_t e = dd_edge;
+
+		edge_read = true;
+		if (PE_parse_boot_argn("dd_edge", &e, sizeof(e)) && e <= DD_EDGE_MAX) {
+			dd_edge = e;
+		}
+		say("dd: the left edge: %u eighths (dd_edge)\n", dd_edge);
+	}
+	const uint32_t edge = dd_edge;
 	if (!on || seam == 5 || (!dd.ready && dd.tried) || width < 2 || (width & 1) || height == 0 || width > DD_PANEL_W ||
 	    height > DD_PANEL_H || stride < width * 4) {
 		return false;
@@ -1032,9 +1059,11 @@ dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
 			preload_x += seam == 2 ? DD_SEAM_MORE : 0;
 		}
 		if (p == 1 && (seam == 4 || seam >= 6) && room) {
-			x = half - DD_SEAM_MORE;
-			fetch = input = half + DD_SEAM_MORE;
-			preload_x += DD_SEAM_MORE;
+			const uint32_t more = half > DD_MARGIN ? DD_MARGIN : DD_SEAM_MORE;
+
+			x = half - more;
+			fetch = input = half + more;
+			preload_x += more;
 			/* (12-14) 6 +1/8, 7 +1/4, 8 -1/8, 9 -1/4 of a source column */
 			if (seam == 6 || seam == 7) {
 				phase_x = (1u << 21) / (seam == 6 ? 8 : 4);
@@ -1042,6 +1071,11 @@ dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
 				preload_x -= 1;
 				phase_x = (1u << 21) - (1u << 21) / (seam == 8 ? 8 : 4);
 			}
+		}
+		if (p == 0 && room) {
+			preload_x += edge / 8;
+			phase_x = (edge % 8) * ((1u << 21) / 8);
+			step_h -= edge * ((1u << 21) / 8) / (DD_PANEL_W / 2 - 1);
 		}
 		wr(rec + 0x10, height << 16 | width);           /* the whole image */
 		wr(rec + 0x14, height << 16 | fetch);           /* this pipe's half of it ... */

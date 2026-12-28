@@ -50,6 +50,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "camera_isp.h"
+#include "nv12_scale.h"
 #ifdef HAKIOS_IOS27
 #include "gpu_isp_internal.h"
 #endif
@@ -1194,6 +1195,131 @@ nv12_wb(float Y, float *cb, float *cr)
 }
 
 /*
+ * (2026-12-28) Two neighbouring lines of the source at the picture's width, kept from row to row: a picture larger than its frame
+ * (640x480 into 1654x1240, the preview's) has two or three rows in a row between the same two lines, and the next ones share one.
+ * True: line `which` (0 the upper, 1 the lower) is another now and must be made.
+ */
+struct nv12_two {
+	uint16_t        *line[2], *more[2];     /* (more: a chroma line's Cr) */
+	uint32_t        from;                   /* the upper one's number; UINT32_MAX: none yet */
+};
+
+static unsigned
+nv12_two_at(struct nv12_two *t, uint32_t from)
+{
+	uint32_t was = t->from;
+
+	t->from = from;
+	if (was == from) {
+		return 0;
+	}
+	if (was != UINT32_MAX && (was + 1 == from || was == from + 1)) {
+		uint16_t *line = t->line[0], *more = t->more[0];
+
+		t->line[0] = t->line[1], t->line[1] = line;
+		t->more[0] = t->more[1], t->more[1] = more;
+		return was + 1 == from ? 2 : 1;
+	}
+	return 3;
+}
+
+/* nv12_render()'s rows of an NV12 picture; ya, yb, ca: its change of range */
+static void
+nv12_planes(const struct isp *isp, const struct nv12_src *s, uint8_t *yp, size_t ys, uint8_t *uvp, size_t uvs, uint32_t width,
+    uint32_t height, uint32_t first_row, uint32_t end_row, float ya, float yb, float ca)
+{
+	const uint32_t pairs = (width + 1) / 2;
+	const float sx = s->cw / width, sy = s->ch / height;
+	/* (one piece of memory: where each column is, for Y, for the chroma and for the Y beside it; then lines) */
+	struct nv12_at *at_y = malloc((size_t)(width + 2 * pairs) * sizeof(*at_y) + (size_t)(2 * width + 6 * pairs) * sizeof(uint16_t) +
+	    3 * (size_t)pairs * sizeof(float));
+
+	if (at_y == NULL) {
+		return;
+	}
+	float *fy = (float *)(at_y + width + 2 * pairs), *fb = fy + pairs, *fr = fb + pairs;
+	struct nv12_at *at_c = at_y + width, *at_l = at_c + pairs;
+	uint16_t *a = (uint16_t *)(fr + pairs), *b = a + width, *ab = b + width, *bb = ab + pairs, *ar = bb + pairs, *br = ar + pairs,
+	    *al = br + pairs, *bl = al + pairs;
+	struct nv12_two ty = { { a, b }, { NULL, NULL }, UINT32_MAX }, tc = { { ab, bb }, { ar, br }, UINT32_MAX },
+	    tl = { { al, bl }, { NULL, NULL }, UINT32_MAX };
+	uint8_t range[256];
+	bool as_it_is = ya == 1 && yb == 0;
+	float to_cb[4], to_cr[4], b0 = 128, r0 = 128;
+
+	for (int i = 0; i < 256; i++) {
+		range[i] = nv12_clamp(i * ya + yb);
+	}
+	/* nv12_wb() is a matrix: what it makes of 0, and of one step of each */
+	nv12_wb(0, &b0, &r0);
+	for (int i = 0; i < 3; i++) {
+		float cb = i == 1 ? 129 : 128, cr = i == 2 ? 129 : 128;
+
+		nv12_wb(i == 0 ? 1 : 0, &cb, &cr);
+		to_cb[i] = (cb - b0) * ca;
+		to_cr[i] = (cr - r0) * ca;
+	}
+	to_cb[3] = (b0 - 128) * ca + 128 - 128 * (to_cb[1] + to_cb[2]);
+	to_cr[3] = (r0 - 128) * ca + 128 - 128 * (to_cr[1] + to_cr[2]);
+
+	for (uint32_t x = 0; x < width; x++) {
+		uint32_t c = isp->turned ? width - 1 - x : x;
+
+		at_y[x] = nv12_place(s->x0 + (c + 0.5f) * sx - 0.5f, s->w);
+	}
+	for (uint32_t x = 0; x < pairs; x++) {
+		uint32_t c = isp->turned ? (width >= 2 * x + 2 ? width - 2 - 2 * x : 0) : 2 * x;
+		float fx = s->x0 + (c + 1.0f) * sx - 0.5f;
+
+		at_l[x] = nv12_place(fx, s->w);
+		at_c[x] = nv12_place((fx + 0.5f) / 2 - 0.5f, s->w / 2);
+	}
+	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row++) {
+		uint32_t r = isp->turned ? height - 1 - row : row;
+		struct nv12_at v = nv12_place(s->y0 + (r + 0.5f) * sy - 0.5f, s->h);
+		const uint8_t *line = s->y + (size_t)v.from * s->stride;
+		uint8_t *o = yp + (size_t)row * ys;
+
+		unsigned anew = nv12_two_at(&ty, v.from);
+
+		for (unsigned k = 0; k < 2; k++) {
+			if (anew & (1u << k)) {
+				nv12_line_y(ty.line[k], line + k * (size_t)s->stride, at_y, width);
+			}
+		}
+		nv12_between(o, ty.line[0], ty.line[1], v.part, width);
+		for (uint32_t x = 0; !as_it_is && x < width; x++) {
+			o[x] = range[o[x]];
+		}
+		if (row % 2 == 0) {
+			/* the 2x2's chroma, at the middle of its four pixels (a row of (width + 1) / 2 pairs: planes_drawable()) */
+			uint32_t r2 = isp->turned ? (height >= row + 2 ? height - 2 - row : 0) : row;
+			float cy = s->y0 + (r2 + 1.0f) * sy - 0.5f;
+			struct nv12_at vc = nv12_place((cy + 0.5f) / 2 - 0.5f, s->h / 2), vl = nv12_place(cy, s->h);
+			const uint8_t *chroma = s->uv + (size_t)vc.from * s->stride, *beside = s->y + (size_t)vl.from * s->stride;
+			uint8_t *u = uvp + (size_t)(row / 2) * uvs;
+
+			unsigned anew_c = nv12_two_at(&tc, vc.from), anew_l = nv12_two_at(&tl, vl.from);
+
+			for (unsigned k = 0; k < 2; k++) {
+				if (anew_c & (1u << k)) {
+					nv12_line_c(tc.line[k], tc.more[k], chroma + k * (size_t)s->stride, at_c, pairs);
+				}
+				if (anew_l & (1u << k)) {
+					nv12_line_y(tl.line[k], beside + k * (size_t)s->stride, at_l, pairs);
+				}
+			}
+			nv12_between_f(fb, tc.line[0], tc.line[1], vc.part, pairs);
+			nv12_between_f(fr, tc.more[0], tc.more[1], vc.part, pairs);
+			nv12_between_f(fy, tl.line[0], tl.line[1], vl.part, pairs);
+			nv12_colour(u, fy, fb, fr, to_cb, pairs);
+			nv12_colour(u + 1, fy, fb, fr, to_cr, pairs);
+		}
+	}
+	free(at_y);
+}
+
+/*
  * Rows first_row to end_row (even) of a width x height picture of an NV12 frame: NV12 (pf 420f / 420v) or BGRA, its range
  * changed where the frame's and the buffer's differ (BT.601's matrix for BGRA, as nv12_pair()).
  */
@@ -1240,37 +1366,9 @@ nv12_render(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 		}
 		return;
 	}
-	uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uvp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
-	size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-
-	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row++) {
-		uint32_t r = isp->turned ? height - 1 - row : row;
-		float fy = s.y0 + (r + 0.5f) * sy - 0.5f;
-		uint8_t *o = yp + (size_t)row * ys;
-
-		for (uint32_t x = 0; x < width; x++) {
-			uint32_t c = isp->turned ? width - 1 - x : x;
-
-			o[x] = nv12_clamp(nv12_y(&s, s.x0 + (c + 0.5f) * sx - 0.5f, fy) * ya + yb);
-		}
-		if (row % 2 == 0) {
-			/* the 2x2's chroma, at the middle of its four pixels */
-			uint32_t r2 = isp->turned ? (height >= row + 2 ? height - 2 - row : 0) : row;
-			float cy = s.y0 + (r2 + 1.0f) * sy - 0.5f;
-			uint8_t *u = uvp + (size_t)(row / 2) * uvs;
-
-			/* (a row of (width + 1) / 2 pairs: planes_drawable() checked that much) */
-			for (uint32_t x = 0; x < width; x += 2) {
-				uint32_t c = isp->turned ? (width >= x + 2 ? width - 2 - x : 0) : x;
-				float cb, cr;
-
-				nv12_c(&s, s.x0 + (c + 1.0f) * sx - 0.5f, cy, &cb, &cr);
-				nv12_wb(nv12_y(&s, s.x0 + (c + 1.0f) * sx - 0.5f, cy), &cb, &cr);
-				u[x] = nv12_clamp((cb - 128) * ca + 128);
-				u[x + 1] = nv12_clamp((cr - 128) * ca + 128);
-			}
-		}
-	}
+	nv12_planes(isp, &s, CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+	    CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height, first_row, end_row,
+	    ya, yb, ca);
 }
 
 /* an NV12 frame's levels for the metadata and the log: Y's mean (in 10-bit steps, as RAW's) on a 64 x 48 grid */

@@ -77,7 +77,7 @@ $DYN -fobjc-arc -framework Foundation -framework Security -lz -o "$OBJ/installer
 pac_strip "$OBJ/installerd"
 "$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
 # (popsicle) the rear screen's painter (components/rear/reard.m; kernel drivers/board/rear.c): job com.ioshyper.reard
-$DYN -fobjc-arc -framework Foundation -framework UIKit -framework CoreGraphics -o "$OBJ/reard" "$RN/../components/rear/reard.m"
+$DYN -O2 -fobjc-arc -framework Foundation -framework UIKit -framework CoreGraphics -framework ImageIO -o "$OBJ/reard" "$RN/../components/rear/reard.m"
 pac_strip "$OBJ/reard"
 "$LDID" -S"$RN/../components/rear/reard.entitlements" "$OBJ/reard"
 # (popsicle) iOS's position from the phone's GPS (components/location/locsim.m, was 16.5's src/locsim.m): the kernel's
@@ -140,8 +140,6 @@ cp "$OBJ/bluetool" "$T/bin/bluetool"
 cp "$OBJ/hakios-reboot-hyperos" "$T/bin/hakios-reboot-hyperos"
 chmod 4755 "$T/bin/hakios-reboot-hyperos"
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
-cp "$OBJ/hakios-reboot-hyperos" "$T/bin/hakios-reboot-hyperos"
-chmod 4755 "$T/bin/hakios-reboot-hyperos"
 cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
 chmod 755 "$T/bin/hakios-usbmuxd"
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
@@ -353,6 +351,7 @@ fi
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
 [ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
+[ -f "$T/lib/libhakios-weather-xr.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-weather-xr.dylib"
 # (2026-12-22) Fast zip.Store / extract-dir unfairplay & ipatool overrides in /hakios/bin (preferred by installerd without reflashing DSU)
 [ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ] && install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
 # ipatool only when asked (BUNDLE_IPATOOL=1): it is 45 MB, the system image has it (/usr/local/bin), and with it here the kernel and
@@ -701,6 +700,8 @@ echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 # (2026-11-28) poster snapshots as PNG, not ATX, in every process that writes or reads them (src:
 # components/wallpaper/inject_snapformat.c; boot-arg poster_atx=1: Apple's ATX)
 echo "/hakios/lib/libhakios-snapformat.dylib PosterBoard Preferences SpringBoard CollectionsPoster EmojiPosterExtension GradientPosterExtension MercuryPosterExtension PhotosPosterProvider AegirPoster ClockPosterExtension InfographPoster AmbientPhotoFramePosterProvider AvatarPosterExtension" >> $T/etc/inject.conf
+# (2026-12-27) Weather: the astronomy view sets an extended-range CAMetalLayer pixel format
+echo "/hakios/lib/libhakios-weather-xr.dylib Weather" >> $T/etc/inject.conf
 # (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:
 # components/wallpaper/inject_heicpng.c)
 echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider PhotosPicker com.apple.photos.ImageConversionService PhotosFileProvider" >> $T/etc/inject.conf

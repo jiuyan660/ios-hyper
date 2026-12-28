@@ -29,6 +29,7 @@
 extern void RedwoodUSBMuxStart(void);
 extern void RedwoodUSBMuxNotifyHost(bool connected);
 extern int RedwoodUSBMuxIsHostNotified(void);
+extern int hakios_cable_seen(void);     /* board/vbat.c: 1 in, 0 out, -1 not known */
 
 static LCK_GRP_DECLARE(usbmux_lck_grp, "hakios-usbmux");
 static LCK_MTX_DECLARE(usbmux_lock, &usbmux_lck_grp);
@@ -195,10 +196,10 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) != 0u) {
 			continue;
 		}
-		/* Active USB traffic: 1 ms pacing; idle/unplugged: 20 ms low-power backoff */
+		/* Active USB traffic: 1 ms pacing; idle: 20 ms; the cable out: 250 ms (a computer waits seconds for a first answer) */
 		lck_mtx_lock(&usbmux_worker_lock);
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) == 0u) {
-			struct timespec ts = { .tv_sec = 0, .tv_nsec = (busy ? 1 : 20) * 1000 * 1000 };
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = (busy ? 1 : hakios_cable_seen() == 0 ? 250 : 20) * 1000 * 1000 };
 			(void)msleep((void *)&usbmux_worker_kick, &usbmux_worker_lock, PZERO, "hkusbmux_wk", &ts);
 		}
 		lck_mtx_unlock(&usbmux_worker_lock);
@@ -244,6 +245,8 @@ usbmux_read(__unused dev_t dev, struct uio *uio, int ioflag)
 	}
 	lck_mtx_lock(&usbmux_lock);
 	for (;;) {
+		uint32_t seq = __atomic_load_n(&usbmux_io_seq, __ATOMIC_ACQUIRE);
+
 		got = qcom_usb_mux_read(usbmux_rx_bounce, want);
 		if (got > 0) {
 			break;
@@ -252,7 +255,11 @@ usbmux_read(__unused dev_t dev, struct uio *uio, int ioflag)
 			lck_mtx_unlock(&usbmux_lock);
 			return EAGAIN;
 		}
-		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+		if (__atomic_load_n(&usbmux_io_seq, __ATOMIC_ACQUIRE) != seq) {
+			continue;
+		}
+		/* (usbmux_on_io() wakes it; the time is for a wake-up lost between the look above and the sleep) */
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 250 * 1000 * 1000 };
 		error = msleep((void *)&usbmux_io_seq, &usbmux_lock, PCATCH | PZERO, "hkusbmux_rx", &ts);
 		if (error == EINTR || error == ERESTART) {
 			lck_mtx_unlock(&usbmux_lock);

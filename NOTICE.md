@@ -38,6 +38,7 @@ Taken from the NX789J port of chashaochang on GitHub (at `c864744252b1`), with o
 Public License 2.0 (`LICENSES/other/MPL-2.0`), that project's own licence, file by file:
 
 - `drivers/iokit/MiniM2Scaler.cpp`; the surfaces outside the kernel's own memory in `drivers/iokit/MiniIOSurface.cpp`
+- Edge Back: `components/edgeback/`, `drivers/board/edgeback.c`, `drivers/board/redwood_edgeback_core.h`, `include/board/redwood_edgeback.h`
 - `components/store/appstore_corner_fix.c`, `components/power/battery_health.m`, `components/power/battery_health_core.h`; the way to
   have AirPods judged near without a U1 chip in `components/bluetooth/airpods_card.m`, and the idea of
   `components/storage/storage_page.m`; the guards against a missing path and a missing CarPlay service in `components/settings/tweak_prefs.m`

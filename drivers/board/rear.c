@@ -50,6 +50,9 @@
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
 #include "time.h"
+#include "orientation_core.h"
+
+extern int hakios_imu_orientation(void);
 
 /* ---- popsicle's rear panel (constants: one board has it; a board key rear { } can replace them later) ---- */
 #define REAR_DSI                0x09ac3000u     /* DSI controller 1 ("qcom,mdss_dsi_ctrl1@9ac3000"; 16.5: DSI_BASE + 0x3000) */
@@ -99,14 +102,27 @@ static bool rear_ready;
 static int rear_power_wanted, rear_brightness_wanted = REAR_BRIGHT_DEFAULT;
 static uint32_t rear_frames;
 static int rear_event;
+static volatile uint32_t rear_wake_gen;
+static int rear_face_gate;                      /* 0 off (the default), 1 strict (FACE_DOWN only), 2 block FACE_UP only */
+static int rear_face_timeout = 10;              /* seconds of active-wake grace when blocked (0 = always-on, 5..3600) */
+static int rear_panel_active;                   /* read-only: 1 while panel is physically on, 0 when off/gated */
+
+#define REAR_GATE_DEBOUNCE_US   400000ULL       /* 400 ms orientation stability window against flip flicker */
 
 SYSCTL_DECL(_kern_hakios);              /* (the node: drivers/board/battery.c) */
 static int sysctl_rear_int SYSCTL_HANDLER_ARGS;
+static int sysctl_rear_gate_int SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_kern_hakios, OID_AUTO, rear_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     &rear_power_wanted, 0, sysctl_rear_int, "I", "the rear screen: 1 on, 0 asleep");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, rear_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     &rear_brightness_wanted, 0, sysctl_rear_int, "I", "the rear screen's brightness, 0..4095");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, rear_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &rear_frames, 0, "pictures put on the rear screen");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, rear_face_gate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    &rear_face_gate, 0, sysctl_rear_gate_int, "I", "rear orientation gate: 0 off, 1 strict (face down only), 2 block face up only");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, rear_face_timeout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    &rear_face_timeout, 0, sysctl_rear_gate_int, "I", "rear active-wake grace timeout in seconds (0 always-on, 5..3600)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, rear_panel_active, CTLFLAG_RD | CTLFLAG_LOCKED, &rear_panel_active, 0,
+    "1 when the rear panel is currently powered on after orientation gating, 0 when off");
 /*
  * (12-09) The rear mirror: the main screen's frames, scaled onto the rear screen by MiniIOMobileFramebuffer.cpp (mirrorDraw), which
  * asks hakios_rear_mirror_target() where to draw. 0 off, 1 fit, 2 fill; the turn's bit 0 reverses the long axis, bit 1 the short.
@@ -130,7 +146,42 @@ sysctl_rear_int SYSCTL_HANDLER_ARGS
 	int error = sysctl_handle_int(oidp, arg1, arg2, req);
 
 	if (error == 0 && req->newptr != USER_ADDR_NULL) {
-		rear_mirror_gen++;              /* (a mirror drawn anew, the whole panel cleared first) */
+		if (arg1 == &rear_mirror_wanted || arg1 == &rear_mirror_turn || arg1 == &rear_mirror_x) {
+			rear_mirror_gen++;              /* (a mirror drawn anew, the whole panel cleared first) */
+		}
+		if ((arg1 == &rear_power_wanted && *(volatile int *)&rear_power_wanted != 0) ||
+		    (arg1 == &rear_mirror_wanted && *(volatile int *)&rear_mirror_wanted > 0)) {
+			__atomic_add_fetch(&rear_wake_gen, 1, __ATOMIC_SEQ_CST);
+		}
+		thread_wakeup(&rear_event);
+	}
+	return error;
+}
+
+static int
+sysctl_rear_gate_int SYSCTL_HANDLER_ARGS
+{
+	int val = *(int *)arg1;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (arg1 == &rear_face_gate) {
+			if (val < 0) {
+				val = 0;
+			} else if (val > 2) {
+				val = 2;
+			}
+			*(volatile int *)&rear_face_gate = val;
+		} else if (arg1 == &rear_face_timeout) {
+			if (val <= 0) {
+				val = 0;
+			} else if (val < 5) {
+				val = 5;
+			} else if (val > 3600) {
+				val = 3600;
+			}
+			*(volatile int *)&rear_face_timeout = val;
+		}
 		thread_wakeup(&rear_event);
 	}
 	return error;
@@ -338,12 +389,105 @@ static void
 rear_thread(void *arg, wait_result_t wr_)
 {
 	int power = 0, brightness = -1;
+	int stable_ori = ORIENT_UNKNOWN, pending_ori = ORIENT_UNKNOWN;
+	uint64_t pending_since_us = 0;
+	bool prev_raw_want = false;
+	bool grace_active = false;
+	uint64_t grace_until_us = 0;
+	uint32_t last_wake_gen = __atomic_load_n(&rear_wake_gen, __ATOMIC_SEQ_CST);
+	int last_logged_allowed = -1, last_logged_ori = -1, last_logged_gate = -1;
 
 	(void)arg;
 	(void)wr_;
 	for (;;) {
-		int want_power = *(volatile int *)&rear_power_wanted != 0 || *(volatile int *)&rear_mirror_wanted > 0;
+		uint64_t now = now_us();
+		int raw_want = *(volatile int *)&rear_power_wanted != 0 || *(volatile int *)&rear_mirror_wanted > 0;
 		int want_bright = *(volatile int *)&rear_brightness_wanted;
+		int gate = *(volatile int *)&rear_face_gate;
+		int ori_raw = hakios_imu_orientation();
+		uint32_t cur_wake_gen = __atomic_load_n(&rear_wake_gen, __ATOMIC_SEQ_CST);
+		bool wake_trigger = false;
+		bool ori_allowed = true;
+		bool allowed = true;
+		int grace_rem = 0;
+		int want_power;
+		uint32_t wait_ms;
+
+		/* 400 ms orientation debounce on top of orientation_core.h hysteresis */
+		if (ori_raw == stable_ori) {
+			pending_ori = stable_ori;
+			pending_since_us = 0;
+		} else if (ori_raw != pending_ori) {
+			pending_ori = ori_raw;
+			pending_since_us = now;
+		} else if (now - pending_since_us >= REAR_GATE_DEBOUNCE_US) {
+			stable_ori = ori_raw;
+			pending_since_us = 0;
+		}
+
+		/* ORIENT_UNKNOWN (0) fails safe (allow) so rear screen never bricks if IMU is absent */
+		if (gate == 0 || stable_ori == ORIENT_UNKNOWN) {
+			ori_allowed = true;
+		} else if (gate == 1) {
+			ori_allowed = (stable_ori == ORIENT_FACE_DOWN);
+		} else {
+			ori_allowed = (stable_ori != ORIENT_FACE_UP);
+		}
+
+		if (!raw_want) {
+			grace_active = false;
+			grace_until_us = 0;
+			allowed = false;
+		} else {
+			wake_trigger = (!prev_raw_want) || (cur_wake_gen != last_wake_gen);
+			if (wake_trigger) {
+				int to = *(volatile int *)&rear_face_timeout;
+				if (to <= 0) {
+					grace_active = true;
+					grace_until_us = 0;     /* 0 = always-on */
+				} else {
+					if (to < 5) {
+						to = 5;
+					} else if (to > 3600) {
+						to = 3600;
+					}
+					grace_active = true;
+					grace_until_us = now + (uint64_t)to * 1000000ULL;
+				}
+			}
+
+			if (ori_allowed) {
+				allowed = true;
+				/* Once placed face-down, normal orientation gating takes over */
+				if (gate != 0 && stable_ori == ORIENT_FACE_DOWN && !wake_trigger) {
+					grace_active = false;
+					grace_until_us = 0;
+				}
+			} else if (grace_active && (grace_until_us == 0 || now < grace_until_us)) {
+				allowed = true;
+				grace_rem = (grace_until_us == 0) ? -1 : (int)((grace_until_us - now + 999999ULL) / 1000000ULL);
+			} else {
+				grace_active = false;
+				grace_until_us = 0;
+				allowed = false;
+				grace_rem = 0;
+			}
+		}
+
+		if (raw_want && ((int)allowed != last_logged_allowed || stable_ori != last_logged_ori ||
+		    gate != last_logged_gate || (wake_trigger && !ori_allowed))) {
+			say("rear: face gate: ori=%d gate=%d grace=%d -> %s\n",
+			    stable_ori, gate, grace_rem, allowed ? "allow" : "block");
+			last_logged_allowed = (int)allowed;
+			last_logged_ori = stable_ori;
+			last_logged_gate = gate;
+		} else if (!raw_want) {
+			last_logged_allowed = -1;
+		}
+
+		prev_raw_want = (raw_want != 0);
+		last_wake_gen = cur_wake_gen;
+		want_power = (raw_want && allowed) ? 1 : 0;
 
 		want_bright = want_bright < 0 ? 0 : want_bright > 4095 ? 4095 : want_bright;
 		if (want_power != power) {
@@ -354,6 +498,7 @@ rear_thread(void *arg, wait_result_t wr_)
 				rear_panel_off();
 			}
 			power = want_power;
+			*(volatile int *)&rear_panel_active = power;
 		}
 		if (power && want_bright != brightness) {
 			bool ok = rear_long_dcs(0x51, (uint8_t)(want_bright >> 8), (uint8_t)want_bright);
@@ -361,8 +506,9 @@ rear_thread(void *arg, wait_result_t wr_)
 			say("rear: brightness %d %s\n", want_bright, ok ? "sent" : "NOT acknowledged");
 			brightness = want_bright;
 		}
-		/* (woken by a sysctl write; a 1 s timeout as a safety net) */
-		assert_wait_timeout(&rear_event, THREAD_UNINT, 1000, NSEC_PER_MSEC);
+		/* Poll at 200-250 ms while debouncing or actively gated; 1 s idle safety net otherwise */
+		wait_ms = (pending_ori != stable_ori) ? 200u : (raw_want && gate != 0) ? 250u : 1000u;
+		assert_wait_timeout(&rear_event, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
 	}
 }
@@ -458,6 +604,18 @@ rear_start(void *arg, wait_result_t wr_)
 		say("rear: /dev/hakios-rear cannot be made\n");
 		goto out;
 	}
+	(void)PE_parse_boot_argn("rear_face_gate", &rear_face_gate, sizeof(rear_face_gate));
+	if (rear_face_gate < 0 || rear_face_gate > 2) {
+		rear_face_gate = 0;
+	}
+	(void)PE_parse_boot_argn("rear_face_timeout", &rear_face_timeout, sizeof(rear_face_timeout));
+	if (rear_face_timeout < 0) {
+		rear_face_timeout = 10;
+	} else if (rear_face_timeout > 0 && rear_face_timeout < 5) {
+		rear_face_timeout = 5;
+	} else if (rear_face_timeout > 3600) {
+		rear_face_timeout = 3600;
+	}
 	if (kernel_thread_start(rear_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "rear screen");
 		thread_deallocate(thread);
@@ -471,7 +629,7 @@ rear_start(void *arg, wait_result_t wr_)
 		thread_wakeup(&rear_event);
 	}
 	rear_ready = true;
-	say("rear: /dev/hakios-rear ready (%u x %u); kern.hakios.rear_power / rear_brightness\n", REAR_W, REAR_H);
+	say("rear: /dev/hakios-rear ready (%u x %u); face_gate=%d timeout=%ds\n", REAR_W, REAR_H, rear_face_gate, rear_face_timeout);
 out:
 	thread_terminate(current_thread());
 }

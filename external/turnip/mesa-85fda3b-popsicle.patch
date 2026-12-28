@@ -1037,6 +1037,38 @@ index b6b8ba7e2..0e5fe64b5 100644
  
     va_list ap;
     va_start(ap, msg);
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+index e5eb134..120198d 100644
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -411,9 +411,11 @@ __vk_sync_wait_many(struct vk_device *device,
+                                             wait_flags, abs_timeout_ns);
+    } else if (wait_flags & VK_SYNC_WAIT_ANY) {
+       /* If we have multiple syncs and they don't support wait_any or they're
+-       * not all the same type, there's nothing better we can do than spin.
++       * not all the same type, there's nothing better we can do than look at
++       * each in turn: with a pause between two rounds, as without one a wait
++       * of a few milliseconds for the GPU is tens of thousands of kernel calls.
+        */
+-      do {
++      for (;;) {
+          for (uint32_t i = 0; i < wait_count; i++) {
+             VkResult result = __vk_sync_wait(device, waits[i].sync,
+                                              waits[i].wait_value,
+@@ -422,9 +424,10 @@ __vk_sync_wait_many(struct vk_device *device,
+             if (result != VK_TIMEOUT)
+                return result;
+          }
+-      } while (os_time_get_nano() < abs_timeout_ns);
+-
+-      return VK_TIMEOUT;
++         if (os_time_get_nano() >= abs_timeout_ns)
++            return VK_TIMEOUT;
++         os_time_sleep(100);
++      }
+    } else {
+       for (uint32_t i = 0; i < wait_count; i++) {
+          VkResult result = __vk_sync_wait(device, waits[i].sync,
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
 index 67c3e7ff1..9fbb04262 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m

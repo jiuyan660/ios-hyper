@@ -35,6 +35,7 @@
  * (iOS 16.5 did all this in mediaserverd, by the addresses of the code it replaced:
  * userland/userland/src/inject_media.c.)
  */
+#include "rear_frames.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreMedia/CoreMedia.h>
@@ -979,6 +980,7 @@ stitcher_render(id self, SEL selector, void *sample_buffer, id input)
 	struct preview_geometry g;
 
 	if (from != NULL && geometry(self, &g)) {
+		rear_frames_take(from, g.degrees, g.flip_horizontal, g.flip_vertical);
 		to = composed(from, &g);
 	}
 	if (to != NULL && CMSampleBufferGetSampleTimingInfo(sb, 0, &timing) == 0 &&
