@@ -30,7 +30,9 @@ int board_awdl_vif_state(const void *payload, size_t length);
 void board_awdl_set_infra(uint16_t freq_mhz);           /* en0's access point's frequency, 0 when not joined */
 
 /* ---- awdl0.c -> the radio (pk.c). Called with awdl0's lock held: they only queue, never wait ---- */
-#define BOARD_AWDL_FREQ 5220u                           /* channel 44: the one channel the radio is on */
+uint16_t board_awdl_freq(void);                         /* 5220 (ch 44, EU) or 5745 (ch 149, CN/US via awdl_ch=149) */
+uint8_t board_awdl_channel(void);
+#define BOARD_AWDL_FREQ (board_awdl_freq())
 int pk_awdl_enable(int on, const uint8_t mac[6]);       /* 0: asked (the outcome comes as board_awdl_state) */
 /* one 802.11 frame (no FCS); token: a data frame's sequence number for board_awdl_tx_done, and it is sent only within FOR_US (then
  * its neighbour leaves the channel); -1: no word about it, and no end. 0 or EAGAIN (full) */

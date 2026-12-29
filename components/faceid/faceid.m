@@ -299,12 +299,259 @@ island_do(SEL sel, int arg)
 	}
 }
 
+/* ---- Dynamic Island Face ID capsule HUD + haptic feedback (clean-room CoreAnimation) ---- */
+typedef enum {
+	HKFaceHUDHidden = 0,
+	HKFaceHUDScanning = 1,
+	HKFaceHUDMatched = 2,
+	HKFaceHUDFailed = 3,
+} HKFaceHUDState;
+
+@interface HKFaceIDHUDWindow : UIWindow
+@end
+
+@implementation HKFaceIDHUDWindow
+- (BOOL)_canAffectStatusBarAppearance { return NO; }
+- (BOOL)_ignoresHitTest { return YES; }
+@end
+
+static HKFaceIDHUDWindow *hud_win;
+static UIView *hud_pill;
+static CAShapeLayer *hud_ring;
+static CAShapeLayer *hud_arc;
+static CAShapeLayer *hud_glyph;
+static unsigned hud_gen;
+
+static UIWindowScene *
+hud_main_scene(void)
+{
+	for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+		if ([sc isKindOfClass:UIWindowScene.class]) {
+			UIWindowScene *ws = (UIWindowScene *)sc;
+			if (ws.screen == UIScreen.mainScreen) {
+				return ws;
+			}
+		}
+	}
+	return nil;
+}
+
+static void
+hud_ensure(void)
+{
+	if (hud_win != nil) {
+		return;
+	}
+	UIWindowScene *ws = hud_main_scene();
+	CGRect scr = UIScreen.mainScreen.bounds;
+	hud_win = ws ? [[HKFaceIDHUDWindow alloc] initWithWindowScene:ws]
+	             : [[HKFaceIDHUDWindow alloc] initWithFrame:scr];
+	hud_win.frame = scr;
+	hud_win.windowLevel = 1058.0; /* above SBCoverSheetWindow (1050), non-interactive */
+	hud_win.backgroundColor = UIColor.clearColor;
+	hud_win.userInteractionEnabled = NO;
+	hud_win.hidden = YES;
+
+	const CGFloat pillW = 156.0, pillH = 38.0;
+	hud_pill = [[UIView alloc] initWithFrame:CGRectMake((scr.size.width - pillW) * 0.5, 11.0, pillW, pillH)];
+	hud_pill.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.92];
+	hud_pill.layer.cornerRadius = pillH * 0.5;
+	hud_pill.layer.borderWidth = 1.0;
+	hud_pill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+	hud_pill.alpha = 0.0;
+
+	const CGFloat cx = pillW - 21.0, cy = pillH * 0.5, r = 10.5;
+	hud_ring = [CAShapeLayer layer];
+	hud_ring.frame = CGRectMake(cx - r, cy - r, r * 2.0, r * 2.0);
+	hud_ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, r * 2.0, r * 2.0)].CGPath;
+	hud_ring.fillColor = UIColor.clearColor.CGColor;
+	hud_ring.strokeColor = [UIColor colorWithRed:0.35 green:0.82 blue:1.0 alpha:0.85].CGColor;
+	hud_ring.lineWidth = 2.0;
+	[hud_pill.layer addSublayer:hud_ring];
+
+	hud_arc = [CAShapeLayer layer];
+	hud_arc.frame = hud_ring.frame;
+	hud_arc.path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(r, r) radius:r
+	                                          startAngle:-M_PI_2 endAngle:M_PI * 0.35 clockwise:YES].CGPath;
+	hud_arc.fillColor = UIColor.clearColor.CGColor;
+	hud_arc.strokeColor = [UIColor colorWithRed:0.45 green:0.90 blue:1.0 alpha:1.0].CGColor;
+	hud_arc.lineWidth = 2.2;
+	hud_arc.lineCap = kCALineCapRound;
+	[hud_pill.layer addSublayer:hud_arc];
+
+	hud_glyph = [CAShapeLayer layer];
+	hud_glyph.frame = hud_ring.frame;
+	hud_glyph.fillColor = UIColor.clearColor.CGColor;
+	hud_glyph.lineWidth = 2.1;
+	hud_glyph.lineCap = kCALineCapRound;
+	hud_glyph.lineJoin = kCALineJoinRound;
+	[hud_pill.layer addSublayer:hud_glyph];
+
+	[hud_win addSubview:hud_pill];
+}
+
+static void
+hud_hide_now(unsigned gen)
+{
+	if (gen != hud_gen || hud_win == nil) {
+		return;
+	}
+	[UIView animateWithDuration:0.22 animations:^{
+		hud_pill.alpha = 0.0;
+		hud_pill.transform = CGAffineTransformMakeScale(0.86, 0.86);
+	} completion:^(BOOL finished) {
+		(void)finished;
+		if (gen == hud_gen) {
+			[hud_ring removeAllAnimations];
+			[hud_arc removeAllAnimations];
+			[hud_pill.layer removeAllAnimations];
+			hud_win.hidden = YES;
+			hud_pill.transform = CGAffineTransformIdentity;
+		}
+	}];
+}
+
+// Settings > Xiaomi > Accessibility > Custom Dynamic Island animation: off unless switched on. Apple's own padlock and glyph
+// in the island are what an iPhone shows; this draws over them.
+static BOOL
+hud_wanted(void)
+{
+	static int token = -1;
+	static BOOL on;
+	int changed = 0;
+
+	if (token == -1 && notify_register_check("com.redwood.edgetools/reload", &token) != NOTIFY_STATUS_OK) {
+		token = -1;
+		return NO;
+	}
+	if (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed) {     // (the first time as well)
+		NSNumber *v = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.redwood.edgetools.plist"][@"islandAnimation"];
+		on = [v isKindOfClass:[NSNumber class]] && v.boolValue;
+	}
+	return on;
+}
+
+static void
+hud_set_state(HKFaceHUDState st)
+{
+	if (hud_win == nil ? st == HKFaceHUDHidden || !hud_wanted() : st != HKFaceHUDHidden && !hud_wanted()) {
+		return;
+	}
+	hud_ensure();
+	if (hud_win == nil) {
+		return;
+	}
+	unsigned gen = ++hud_gen;
+	[hud_ring removeAllAnimations];
+	[hud_arc removeAllAnimations];
+	[hud_pill.layer removeAllAnimations];
+
+	if (st == HKFaceHUDHidden) {
+		hud_hide_now(gen);
+		return;
+	}
+
+	hud_win.hidden = NO;
+	if (st == HKFaceHUDScanning) {
+		hud_ring.strokeColor = [UIColor colorWithRed:0.35 green:0.82 blue:1.0 alpha:0.35].CGColor;
+		hud_arc.hidden = NO;
+		hud_glyph.path = NULL;
+		hud_pill.layer.borderColor = [UIColor colorWithRed:0.35 green:0.82 blue:1.0 alpha:0.35].CGColor;
+
+		CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+		spin.fromValue = @(0.0);
+		spin.toValue = @(M_PI * 2.0);
+		spin.duration = 0.95;
+		spin.repeatCount = HUGE_VALF;
+		[hud_arc addAnimation:spin forKey:@"spin"];
+
+		CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+		pulse.fromValue = @(0.92);
+		pulse.toValue = @(1.10);
+		pulse.duration = 0.75;
+		pulse.autoreverses = YES;
+		pulse.repeatCount = HUGE_VALF;
+		[hud_ring addAnimation:pulse forKey:@"pulse"];
+
+		hud_pill.transform = CGAffineTransformMakeScale(0.88, 0.88);
+		[UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.4
+		                    options:UIViewAnimationOptionBeginFromCurrentState
+		                 animations:^{
+			hud_pill.alpha = 1.0;
+			hud_pill.transform = CGAffineTransformIdentity;
+		} completion:nil];
+
+		/* Safety auto-hide if scan stalls */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((SCAN_MS + 1200) * NSEC_PER_MSEC)),
+		    dispatch_get_main_queue(), ^{ hud_hide_now(gen); });
+	} else if (st == HKFaceHUDMatched) {
+		hud_arc.hidden = YES;
+		UIColor *okCol = [UIColor colorWithRed:0.22 green:0.86 blue:0.46 alpha:1.0];
+		hud_ring.strokeColor = okCol.CGColor;
+		hud_pill.layer.borderColor = [okCol colorWithAlphaComponent:0.55].CGColor;
+
+		UIBezierPath *chk = [UIBezierPath bezierPath];
+		[chk moveToPoint:CGPointMake(5.5, 10.8)];
+		[chk addLineToPoint:CGPointMake(9.2, 14.5)];
+		[chk addLineToPoint:CGPointMake(15.8, 7.2)];
+		hud_glyph.path = chk.CGPath;
+		hud_glyph.strokeColor = okCol.CGColor;
+
+		CABasicAnimation *draw = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+		draw.fromValue = @(0.0);
+		draw.toValue = @(1.0);
+		draw.duration = 0.22;
+		[hud_glyph addAnimation:draw forKey:@"check"];
+
+		UINotificationFeedbackGenerator *haptic = [[UINotificationFeedbackGenerator alloc] init];
+		[haptic prepare];
+		[haptic notificationOccurred:UINotificationFeedbackTypeSuccess];
+
+		[UIView animateWithDuration:0.18 animations:^{
+			hud_pill.alpha = 1.0;
+			hud_pill.transform = CGAffineTransformMakeScale(1.04, 1.04);
+		} completion:^(BOOL f) {
+			(void)f;
+			[UIView animateWithDuration:0.15 animations:^{ hud_pill.transform = CGAffineTransformIdentity; }];
+		}];
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), ^{ hud_hide_now(gen); });
+	} else if (st == HKFaceHUDFailed) {
+		hud_arc.hidden = YES;
+		UIColor *errCol = [UIColor colorWithRed:1.0 green:0.32 blue:0.30 alpha:1.0];
+		hud_ring.strokeColor = errCol.CGColor;
+		hud_pill.layer.borderColor = [errCol colorWithAlphaComponent:0.55].CGColor;
+
+		UIBezierPath *x = [UIBezierPath bezierPath];
+		[x moveToPoint:CGPointMake(6.8, 6.8)];
+		[x addLineToPoint:CGPointMake(14.2, 14.2)];
+		[x moveToPoint:CGPointMake(14.2, 6.8)];
+		[x addLineToPoint:CGPointMake(6.8, 14.2)];
+		hud_glyph.path = x.CGPath;
+		hud_glyph.strokeColor = errCol.CGColor;
+
+		CAKeyframeAnimation *shake = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
+		shake.values = @[ @0, @(-8), @8, @(-6), @6, @(-3), @0 ];
+		shake.duration = 0.36;
+		[hud_pill.layer addAnimation:shake forKey:@"shake"];
+
+		UINotificationFeedbackGenerator *haptic = [[UINotificationFeedbackGenerator alloc] init];
+		[haptic prepare];
+		[haptic notificationOccurred:UINotificationFeedbackTypeError];
+
+		hud_pill.alpha = 1.0;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 850 * NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), ^{ hud_hide_now(gen); });
+	}
+}
+
 static void
 lock_scanning(void)
 {
 	island_do(sel_registerName("_setAcquiring:"), 1);
 	locks_do(sel_registerName("setCanShowScanningState:"), 1);
 	locks_do(sel_registerName("_updateLockForMatchStarted"), -1);
+	hud_set_state(HKFaceHUDScanning);
 }
 
 static void
@@ -313,6 +560,7 @@ lock_matched(void)
 	island_do(sel_registerName("_setAcquiring:"), 0);
 	island_do(sel_registerName("setAuthenticated:"), 1);
 	locks_do(sel_registerName("_updateIconViewStateAnimated:"), 1);
+	hud_set_state(HKFaceHUDMatched);
 	say("padlock: %lu + island %lu told: matched", (unsigned long)find_locks().count, (unsigned long)island_locks.allObjects.count);
 }
 
@@ -322,6 +570,7 @@ lock_failed(void)
 	island_do(sel_registerName("_setAcquiring:"), 0);
 	island_do(sel_registerName("shake"), -1);
 	locks_do(sel_registerName("updateLockForBiometricMatchFailure"), -1);
+	hud_set_state(HKFaceHUDFailed);
 }
 
 static int scan_fd = -1;                /* the request under way, -1 if none (main thread only) */
@@ -338,6 +587,7 @@ cancel_scan(void)
 		shutdown(scan_fd, SHUT_RDWR);   /* (closed by the scan's own block) */
 		scan_fd = -1;
 	}
+	hud_set_state(HKFaceHUDHidden);
 }
 
 static void
@@ -1149,6 +1399,17 @@ place_glyph(UIView *ring)
 	eyes.lineWidth = width * 1.21;
 	circle.strokeColor = features.strokeColor = eyes.strokeColor = grey;
 	g.hidden = screen_state > 2;
+	if (!g.hidden && hud_wanted() && [g.layer animationForKey:@"hk_breathe"] == nil) {
+		CABasicAnimation *br = [CABasicAnimation animationWithKeyPath:@"opacity"];
+		br.fromValue = @(0.48);
+		br.toValue = @(1.0);
+		br.duration = 1.4;
+		br.autoreverses = YES;
+		br.repeatCount = HUGE_VALF;
+		[g.layer addAnimation:br forKey:@"hk_breathe"];
+	} else if (g.hidden) {
+		[g.layer removeAnimationForKey:@"hk_breathe"];
+	}
 	[ring bringSubviewToFront:g];
 }
 

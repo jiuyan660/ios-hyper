@@ -2697,17 +2697,36 @@ static id (*old_data_task_promise)(id, SEL, id);
 static id (*old_data_task)(id, SEL, id);
 
 /*
- * Prefer the configured storefront when the account has none OR has the same country code with a
- * different language suffix (e.g. China Mainland 143465-2,29 = en-GB overridden to 143465-19,29 = zh-Hans).
- * Any trailing storefront modifier (such as " t:apps3") is preserved. Accounts from other countries
- * are left untouched.
+ * Prefer the configured storefront when:
+ *  - the account has none (was == NULL),
+ *  - HAKIOS_FORCE_STOREFRONT=1 is set,
+ *  - the account returned a malformed/truncated storefront (not starting with 6 digits + '-', e.g. "94,29"
+ *    observed in real logs on China Mainland accounts), or
+ *  - it has the same country code with a different language suffix (e.g. 143465-2,29 -> 143465-19,29).
+ * Any trailing storefront modifier (such as " t:apps3") is preserved. Valid accounts from other countries
+ * are left untouched unless HAKIOS_FORCE_STOREFRONT=1.
  */
+static bool
+is_valid_storefront(const char *s)
+{
+	if (s == NULL) {
+		return false;
+	}
+	for (int i = 0; i < 6; i++) {
+		if (s[i] < '0' || s[i] > '9') {
+			return false;
+		}
+	}
+	return s[6] == '-';
+}
+
 static id
 prefer_storefront(id was)
 {
 	char was_s[128], want_s[128], merged[160];
-	const char *dash, *sp;
+	const char *dash, *sp, *force;
 	size_t country_len, base_len;
+	static bool bad_said;
 
 	if (was == NULL) {
 		return (id)storefront;
@@ -2717,7 +2736,22 @@ prefer_storefront(id was)
 	}
 	if (!CFStringGetCString((CFStringRef)was, was_s, (CFIndex)sizeof(was_s), kCFStringEncodingUTF8) ||
 	    !CFStringGetCString(storefront, want_s, (CFIndex)sizeof(want_s), kCFStringEncodingUTF8)) {
-		return was;
+		return (id)storefront;
+	}
+	force = knob("HAKIOS_FORCE_STOREFRONT");
+	if ((force != NULL && *force != '0') || !is_valid_storefront(was_s)) {
+		if (!bad_said) {
+			bad_said = true;
+			say("hakios: store: overriding %s storefront '%s' -> '%s'\n",
+			    is_valid_storefront(was_s) ? "forced" : "malformed", was_s, want_s);
+		}
+		sp = strchr(was_s, ' ');
+		if (sp != NULL) {
+			snprintf(merged, sizeof(merged), "%s%s", want_s, sp);
+			return ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
+			    sel_registerName("stringWithUTF8String:"), merged);
+		}
+		return (id)storefront;
 	}
 	dash = strchr(want_s, '-');
 	if (dash == NULL) {
@@ -2899,11 +2933,12 @@ static id
 new_query_items(id self, SEL _cmd, id client, id profile, id version, id cookies, id account, id front)
 {
 	entered[COUNT_queryItems]++;
-	id items = old_query_items(self, _cmd, client, profile, version, cookies, account, front);
+	id use_front = prefer_storefront(front);
+	id items = old_query_items(self, _cmd, client, profile, version, cookies, account, use_front);
 	char one[64], two[160];
 
 	say("hakios: store: BAG QUERY profile %s, storefront %s -> %s\n", text_of(profile, one, sizeof(one)),
-	    text_of(front, two, sizeof(two)), items != NULL ? "items" : "(nil)");
+	    text_of(use_front, two, sizeof(two)), items != NULL ? "items" : "(nil)");
 	return items;
 }
 

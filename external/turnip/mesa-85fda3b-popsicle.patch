@@ -836,7 +836,7 @@ index 4c2bf6a41..a8ccd76bb 100644
  struct _drmVersion;
  VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
 diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
-index dba43f9a9..8b010ed1a 100644
+index dba43f9..aa548b3 100644
 --- a/src/freedreno/vulkan/tu_pipeline.cc
 +++ b/src/freedreno/vulkan/tu_pipeline.cc
 @@ -1958,7 +1958,10 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
@@ -879,6 +879,22 @@ index dba43f9a9..8b010ed1a 100644
     tu_cs_emit_pkt4(cs, GRAS_SC_SCREEN_SCISSOR_TL(CHIP, 0).reg, vp->scissor_count * 2);
  
     for (uint32_t i = 0; i < vp->scissor_count; i++) {
+@@ -3366,8 +3373,14 @@ tu6_emit_blend(struct tu_cs *cs,
+       if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+          continue;
+       unsigned remapped_idx = cal->color_map[i];
+-      num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
+       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
++      /* A target past the last one this draw writes still costs fill rate when it is counted, and iOS gives nearly every
++       * pass two more than it draws into: counted up to the last written one. Alpha-to-coverage needs one to be there.
++       * (from OneiOS, https://github.com/akshaynexus/OneiOS b8c366fb, measured there on an Adreno 730)
++       */
++      if (alpha_to_coverage_enable || i >= cb->attachment_count ||
++          ((cb->color_write_enables & (1u << i)) && att->write_mask != 0))
++         num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
+       if ((cb->color_write_enables & (1u << i)) && i < cb->attachment_count) {
+          const enum a3xx_rb_blend_opcode color_op = tu6_blend_op(att->color_blend_op);
+          const enum adreno_rb_blend_factor src_color_factor =
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
 index 8c228e9ff..d99d55c40 100644
 --- a/src/freedreno/vulkan/tu_shader.cc

@@ -21,10 +21,8 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <Block.h>
-#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
@@ -33,15 +31,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include "absinthe_bag.h"
-
-/* The host that runs sapd also runs a tiny line sink here, so our log survives the kernel log flood. */
-#define KC_SINK_HOST "192.168.1.18"
-#define KC_SINK_PORT 8100
 
 typedef int OSStatus;
 
@@ -82,7 +75,7 @@ say(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	if (n > 0) {
-		int fd, s;
+		int fd;
 
 		write(2, line, (size_t)n);
 		/* Also to a file the kernel log flood cannot evict. */
@@ -90,22 +83,6 @@ say(const char *format, ...)
 		if (fd >= 0) {
 			write(fd, line, (size_t)n);
 			close(fd);
-		}
-		/* And best-effort to the host line sink over Wi-Fi, so it can be read live without ssh. */
-		s = socket(AF_INET, SOCK_STREAM, 0);
-		if (s >= 0) {
-			struct sockaddr_in addr;
-			struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
-
-			setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-			memset(&addr, 0, sizeof(addr));
-			addr.sin_family = AF_INET;
-			addr.sin_port = htons(KC_SINK_PORT);
-			addr.sin_addr.s_addr = inet_addr(KC_SINK_HOST);
-			if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-				write(s, line, (size_t)n);
-			}
-			close(s);
 		}
 	}
 }
@@ -316,7 +293,7 @@ static void
 say_long(const char *s)
 {
 	int n = (int)strlen(s);
-	int fd, sk;
+	int fd;
 
 	if (n <= 0) {
 		return;
@@ -326,21 +303,6 @@ say_long(const char *s)
 	if (fd >= 0) {
 		write(fd, s, (size_t)n);
 		close(fd);
-	}
-	sk = socket(AF_INET, SOCK_STREAM, 0);
-	if (sk >= 0) {
-		struct sockaddr_in addr;
-		struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
-
-		setsockopt(sk, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-		memset(&addr, 0, sizeof(addr));
-		addr.sin_family = AF_INET;
-		addr.sin_port = htons(KC_SINK_PORT);
-		addr.sin_addr.s_addr = inet_addr(KC_SINK_HOST);
-		if (connect(sk, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-			write(sk, s, (size_t)n);
-		}
-		close(sk);
 	}
 }
 
@@ -530,79 +492,6 @@ my_arrayForKey(id self, SEL cmd, id key)
  * wrapping the completion handler of -[NSURLSession dataTaskWithRequest:completionHandler:] for
  * auth.itunes.apple.com. This is what returns the short JSON/plist the store treats as failure.
  */
-/*
- * Route the App Store media-account auth through a host proxy, so we see every request/response body on
- * the host and can pace calls to Apple instead of hammering them into HTTP 429. The rewrite happens here,
- * inside the process and before TLS, so Apple's cert pinning does not apply: the device talks plain HTTP
- * to the host, and the host does the real HTTPS to Apple. Only auth.itunes.apple.com is redirected; the
- * signed catalog traffic is untouched.
- */
-#define KC_PROXY "http://192.168.1.18:8101/_/"
-
-static id
-rewrite_request(id request)
-{
-	char u[400] = "";
-	id url = request != NULL ? ((id (*)(id, SEL))objc_msgSend)(request, sel_registerName("URL")) : NULL;
-	id s = url != NULL ? ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString")) : NULL;
-
-	if (s != NULL) {
-		((char (*)(id, SEL, char *, long, unsigned long))objc_msgSend)(
-		    s, sel_registerName("getCString:maxLength:encoding:"), u, (long)sizeof(u), 4);
-	}
-	/* ONLY GrandSlam (gsa) via proxy. auth.itunes (AMS media otp) must go DIRECT: AMS rejects a proxied
-	 * URL with AMSErrorDomain 300 "URL not trusted", which broke media sign-in after GrandSlam succeeded. */
-	if (strstr(u, "https://gsa.apple.com/grandslam") == u) {
-		char nu[460];
-		id ns, newurl, mreq;
-
-		snprintf(nu, sizeof(nu), KC_PROXY "%s", u + strlen("https://"));
-		ns = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
-		    sel_registerName("stringWithUTF8String:"), nu);
-		newurl = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSURL"),
-		    sel_registerName("URLWithString:"), ns);
-		mreq = ((id (*)(id, SEL))objc_msgSend)(request, sel_registerName("mutableCopy"));
-		if (mreq != NULL && newurl != NULL) {
-			((void (*)(id, SEL, id))objc_msgSend)(mreq, sel_registerName("setURL:"), newurl);
-			say("hakios: kc: proxied %s -> %s\n", u, nu);
-			return mreq; /* autoreleased mutableCopy; fine for the brief call below */
-		}
-	}
-	return request;
-}
-
-static id (*orig_dataTask1)(id, SEL, id);
-static id
-hooked_dataTask1(id self, SEL _cmd, id request)
-{
-	return orig_dataTask1(self, _cmd, rewrite_request(request));
-}
-
-/* The most upstream rewrite: every auth.itunes request URL is built from a string here. Redirect it to
- * the host proxy at creation, so whatever task/session (foreground, background, nsurlsessiond) carries
- * it goes through the proxy. Only auth.itunes is touched. */
-static id (*orig_urlWithString)(id, SEL, id);
-static id
-hooked_urlWithString(id self, SEL _cmd, id str)
-{
-	if (str != NULL) {
-		char u[400] = "";
-		((char (*)(id, SEL, char *, long, unsigned long))objc_msgSend)(
-		    str, sel_registerName("getCString:maxLength:encoding:"), u, (long)sizeof(u), 4);
-		if (strncmp(u, "https://gsa.apple.com/grandslam", 31) == 0) {
-			char nu[460];
-			id ns;
-
-			snprintf(nu, sizeof(nu), "http://192.168.1.18:8101/_/%s", u + 8);
-			ns = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
-			    sel_registerName("stringWithUTF8String:"), nu);
-			say("hakios: kc: url-rewrite %s -> %s\n", u, nu);
-			return orig_urlWithString(self, _cmd, ns);
-		}
-	}
-	return orig_urlWithString(self, _cmd, str);
-}
-
 static id (*orig_dataTask)(id, SEL, id, id);
 
 static id
@@ -611,7 +500,6 @@ hooked_dataTask(id self, SEL _cmd, id request, id completion)
 	char u[300] = "";
 	id url;
 
-	request = rewrite_request(request);
 	url = request != NULL ? ((id (*)(id, SEL))objc_msgSend)(request, sel_registerName("URL")) : NULL;
 	id s = url != NULL ? ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString")) : NULL;
 
@@ -724,18 +612,7 @@ install_hooks(void)
 			if (MSHookMessageEx != NULL && urlsession != NULL) {
 				MSHookMessageEx(urlsession, sel_registerName("dataTaskWithRequest:completionHandler:"),
 				    (IMP)hooked_dataTask, (IMP *)&orig_dataTask);
-				MSHookMessageEx(urlsession, sel_registerName("dataTaskWithRequest:"),
-				    (IMP)hooked_dataTask1, (IMP *)&orig_dataTask1);
-				say("hakios: kc: NSURLSession proxy+logging installed\n");
-			}
-			if (MSHookMessageEx != NULL) {
-				Class nsurl = object_getClass((id)objc_getClass("NSURL"));
-
-				if (nsurl != NULL) {
-					MSHookMessageEx(nsurl, sel_registerName("URLWithString:"),
-					    (IMP)hooked_urlWithString, (IMP *)&orig_urlWithString);
-					say("hakios: kc: NSURL URLWithString rewrite installed\n");
-				}
+				say("hakios: kc: NSURLSession logging installed\n");
 			}
 			if (MSHookMessageEx != NULL) {
 				Class md = (Class)objc_getClass("NSMutableData");

@@ -36,6 +36,7 @@
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <os/log.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -62,6 +63,7 @@ say(const char *format, ...)
 	va_start(ap, format);
 	vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
 	va_end(ap);
+	os_log(OS_LOG_DEFAULT, "%{public}s", line);
 	strlcat(line, "\n", sizeof(line));
 	write(fd >= 0 ? fd : 2, line, strlen(line));
 }
@@ -436,12 +438,273 @@ install_cache(void)
 	}
 }
 
+static void (*orig_cametal_set_fmt)(id, SEL, unsigned long);
+static void (*orig_cametal_set_dev)(id, SEL, id);
+
+static void install_aegir_pso_probe(void);
+static void install_aegir_pso_probe_on_class(Class dev);
+
+static void
+hakios_poster_set_device(id self, SEL _cmd, id dev)
+{
+	if (dev != nil && strcmp(getprogname(), "AegirPoster") == 0) {
+		install_aegir_pso_probe_on_class(object_getClass(dev));
+	}
+	if (orig_cametal_set_dev != NULL) {
+		orig_cametal_set_dev(self, _cmd, dev);
+	}
+}
+
+static void
+hakios_poster_set_pixel_format(id self, SEL _cmd, unsigned long fmt)
+{
+	static int xr_logged, fp16_logged;
+	unsigned long orig = fmt;
+
+	if (strcmp(getprogname(), "AegirPoster") == 0) {
+		id dev = nil;
+		if (self != nil && class_respondsToSelector(object_getClass(self), sel_registerName("device"))) {
+			dev = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("device"));
+		}
+		if (dev != nil) {
+			install_aegir_pso_probe_on_class(object_getClass(dev));
+		}
+	}
+	if (fmt == 552UL || fmt == 554UL) {
+		fmt = 80UL; /* BGRA10_XR / BGR10_XR -> BGRA8Unorm */
+	} else if (fmt == 553UL || fmt == 555UL) {
+		fmt = 81UL; /* BGRA10_XR_sRGB / BGR10_XR_sRGB -> BGRA8Unorm_sRGB */
+	} else if (fmt == 115UL && !fp16_logged) {
+		fp16_logged = 1;
+		say("CAMetalLayer saw RGBA16Float (115); left unchanged");
+	}
+	if (fmt != orig && xr_logged < 4) {
+		xr_logged++;
+		say("CAMetalLayer pixelFormat %lu -> %lu (avoid CAMetalLayerInvalid)", orig, fmt);
+	}
+	if (orig_cametal_set_fmt != NULL) {
+		orig_cametal_set_fmt(self, _cmd, fmt);
+	}
+}
+
+static bool xr_done;
+static Class aegir_hooked_classes[4];
+static int aegir_hooked_count;
+static id (*orig_aegir_new_pso_opts)(id, SEL, id, unsigned long, id *, id *);
+static id (*orig_aegir_new_pso)(id, SEL, id, id *);
+static void (*orig_aegir_new_pso_ch)(id, SEL, id, id);
+static void (*orig_aegir_new_pso_opts_ch)(id, SEL, id, unsigned long, id);
+
+static bool
+aegir_pso_already_hooked(Class cls)
+{
+	for (int i = 0; i < aegir_hooked_count; i++) {
+		if (aegir_hooked_classes[i] == cls) return true;
+	}
+	return false;
+}
+
+static void
+aegir_log_pso_failure(id desc, id err, const char *which)
+{
+	static int logged;
+	if (logged >= 12) return;
+	logged++;
+	char vs_name[64] = "?", fs_name[64] = "?", err_full[420] = "none";
+	unsigned long fmt0 = 0, samples = 0, arch_cnt = 0;
+	if (desc != nil) {
+		id vs = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("vertexFunction"));
+		id fs = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("fragmentFunction"));
+		if (vs != nil) {
+			CFStringRef s = ((CFStringRef (*)(id, SEL))objc_msgSend)(vs, sel_registerName("name"));
+			if (s != NULL && CFGetTypeID(s) == CFStringGetTypeID()) CFStringGetCString(s, vs_name, sizeof(vs_name), kCFStringEncodingUTF8);
+		}
+		if (fs != nil) {
+			CFStringRef s = ((CFStringRef (*)(id, SEL))objc_msgSend)(fs, sel_registerName("name"));
+			if (s != NULL && CFGetTypeID(s) == CFStringGetTypeID()) CFStringGetCString(s, fs_name, sizeof(fs_name), kCFStringEncodingUTF8);
+		}
+		id cas = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("colorAttachments"));
+		if (cas != nil) {
+			id c0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(cas, sel_registerName("objectAtIndexedSubscript:"), 0);
+			if (c0 != nil) fmt0 = ((unsigned long (*)(id, SEL))objc_msgSend)(c0, sel_registerName("pixelFormat"));
+		}
+		if (class_respondsToSelector(object_getClass(desc), sel_registerName("rasterSampleCount"))) {
+			samples = ((unsigned long (*)(id, SEL))objc_msgSend)(desc, sel_registerName("rasterSampleCount"));
+		}
+		if (class_respondsToSelector(object_getClass(desc), sel_registerName("binaryArchives"))) {
+			id archs = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("binaryArchives"));
+			if (archs != nil) arch_cnt = ((unsigned long (*)(id, SEL))objc_msgSend)(archs, sel_registerName("count"));
+		}
+	}
+	if (err != nil) {
+		if (class_respondsToSelector(object_getClass(err), sel_registerName("localizedDescription"))) {
+			id ld = ((id (*)(id, SEL))objc_msgSend)(err, sel_registerName("localizedDescription"));
+			if (ld != nil && CFGetTypeID((CFTypeRef)ld) == CFStringGetTypeID()) {
+				CFStringGetCString((CFStringRef)ld, err_full, sizeof(err_full), kCFStringEncodingUTF8);
+			}
+		} else {
+			describe(err, err_full, sizeof(err_full));
+		}
+		for (char *c = err_full; *c; c++) if (*c == '\n') *c = ' ';
+	}
+	say("AegirPSO FAIL (%s): vs=%s fs=%s fmt0=%lu samples=%lu arch=%lu",
+	    which, vs_name, fs_name, fmt0, samples, arch_cnt);
+	if (arch_cnt == 0 || strstr(err_full, "binary archiv") == NULL) {
+		size_t el = strlen(err_full);
+		say("AegirPSO ERR1: %.240s", err_full);
+		if (el > 240) say("AegirPSO ERR2: %.240s", err_full + 240);
+	}
+}
+
+static void
+aegir_downgrade_desc_xr(id desc)
+{
+	if (desc == nil) return;
+	id cas = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("colorAttachments"));
+	if (cas == nil) return;
+	id c0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(cas, sel_registerName("objectAtIndexedSubscript:"), 0);
+	if (c0 == nil) return;
+	unsigned long fmt0 = ((unsigned long (*)(id, SEL))objc_msgSend)(c0, sel_registerName("pixelFormat"));
+	unsigned long nf = fmt0;
+	if (fmt0 == 552UL || fmt0 == 554UL) nf = 80UL;
+	else if (fmt0 == 553UL || fmt0 == 555UL) nf = 81UL;
+	if (nf != fmt0) {
+		((void (*)(id, SEL, unsigned long))objc_msgSend)(c0, sel_registerName("setPixelFormat:"), nf);
+		say("AegirPSO XR-DOWN %lu -> %lu", fmt0, nf);
+	}
+}
+
+static id
+hook_aegir_new_pso_opts(id self, SEL _cmd, id desc, unsigned long opts, id *refl, id *err)
+{
+	id localErr = nil;
+	id *ep = err ? err : &localErr;
+	aegir_downgrade_desc_xr(desc);
+	id st = orig_aegir_new_pso_opts(self, _cmd, desc, opts, refl, ep);
+	if (st == nil) aegir_log_pso_failure(desc, *ep, "opts");
+	return st;
+}
+
+static id
+hook_aegir_new_pso(id self, SEL _cmd, id desc, id *err)
+{
+	id localErr = nil;
+	id *ep = err ? err : &localErr;
+	aegir_downgrade_desc_xr(desc);
+	id st = orig_aegir_new_pso(self, _cmd, desc, ep);
+	if (st == nil) aegir_log_pso_failure(desc, *ep, "plain");
+	return st;
+}
+
+static void
+hook_aegir_new_pso_ch(id self, SEL _cmd, id desc, id handler)
+{
+	say("AegirPSO call (async plain)");
+	if (orig_aegir_new_pso_ch != NULL) orig_aegir_new_pso_ch(self, _cmd, desc, handler);
+}
+
+static void
+hook_aegir_new_pso_opts_ch(id self, SEL _cmd, id desc, unsigned long opts, id handler)
+{
+	say("AegirPSO call (async opts)");
+	if (orig_aegir_new_pso_opts_ch != NULL) orig_aegir_new_pso_opts_ch(self, _cmd, desc, opts, handler);
+}
+
+static void
+install_aegir_pso_probe_on_class(Class dev)
+{
+	if (dev == Nil || strcmp(getprogname(), "AegirPoster") != 0 || aegir_pso_already_hooked(dev) || aegir_hooked_count >= 4) {
+		return;
+	}
+	aegir_hooked_classes[aegir_hooked_count++] = dev;
+	Method m1 = class_getInstanceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:options:reflection:error:"));
+	Method m2 = class_getInstanceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:error:"));
+	Method m3 = class_getInstanceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:completionHandler:"));
+	Method m4 = class_getInstanceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:options:completionHandler:"));
+	if (m1 != NULL) {
+		IMP p = method_setImplementation(m1, (IMP)hook_aegir_new_pso_opts);
+		if (orig_aegir_new_pso_opts == NULL && p != (IMP)hook_aegir_new_pso_opts) {
+			orig_aegir_new_pso_opts = (id (*)(id, SEL, id, unsigned long, id *, id *))p;
+		}
+	}
+	if (m2 != NULL) {
+		IMP p = method_setImplementation(m2, (IMP)hook_aegir_new_pso);
+		if (orig_aegir_new_pso == NULL && p != (IMP)hook_aegir_new_pso) {
+			orig_aegir_new_pso = (id (*)(id, SEL, id, id *))p;
+		}
+	}
+	if (m3 != NULL) {
+		IMP p = method_setImplementation(m3, (IMP)hook_aegir_new_pso_ch);
+		if (orig_aegir_new_pso_ch == NULL && p != (IMP)hook_aegir_new_pso_ch) {
+			orig_aegir_new_pso_ch = (void (*)(id, SEL, id, id))p;
+		}
+	}
+	if (m4 != NULL) {
+		IMP p = method_setImplementation(m4, (IMP)hook_aegir_new_pso_opts_ch);
+		if (orig_aegir_new_pso_opts_ch == NULL && p != (IMP)hook_aegir_new_pso_opts_ch) {
+			orig_aegir_new_pso_opts_ch = (void (*)(id, SEL, id, unsigned long, id))p;
+		}
+	}
+	say("AegirPoster PSO probe installed on %s (m1=%d m2=%d m3=%d m4=%d)",
+	    class_getName(dev), m1 != NULL, m2 != NULL, m3 != NULL, m4 != NULL);
+}
+
+static void
+install_aegir_pso_probe(void)
+{
+	if (strcmp(getprogname(), "AegirPoster") != 0) {
+		return;
+	}
+	install_aegir_pso_probe_on_class(objc_getClass("NBDeviceMethods"));
+	install_aegir_pso_probe_on_class(objc_getClass("HakiosMetalDevice"));
+	/* Never call MTLCreateSystemDefaultDevice() during ctor/dyld init (caused SIGSEGV in r23). */
+}
+
+static void
+install_xr_fix(void)
+{
+	if (xr_done) {
+		return;
+	}
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "poster_xr=0") != NULL) {
+		xr_done = true;
+		say("CAMetalLayer XR downgrade disabled (poster_xr=0)");
+		return;
+	}
+	Class cls = objc_getClass("CAMetalLayer");
+	if (cls == Nil) {
+		return;
+	}
+	Method m = class_getInstanceMethod(cls, sel_registerName("setPixelFormat:"));
+	if (m != NULL && (types_are(m, "v@:Q") || types_are(m, "v@:q"))) {
+		xr_done = true;
+		orig_cametal_set_fmt = (void (*)(id, SEL, unsigned long))
+		    method_setImplementation(m, (IMP)hakios_poster_set_pixel_format);
+		say("CAMetalLayer XR downgrade installed (552..555 -> 80/81)");
+	} else {
+		xr_done = true;
+		say("CAMetalLayer setPixelFormat: missing or unexpected types; left alone");
+	}
+	if (strcmp(getprogname(), "AegirPoster") == 0) {
+		Method md = class_getInstanceMethod(cls, sel_registerName("setDevice:"));
+		if (md != NULL && types_are(md, "v@:@") && orig_cametal_set_dev == NULL) {
+			orig_cametal_set_dev = (void (*)(id, SEL, id))
+			    method_setImplementation(md, (IMP)hakios_poster_set_device);
+			say("AegirPoster CAMetalLayer setDevice: probe installed");
+		}
+	}
+}
+
 static void
 install(void)
 {
 	Class cls;
 	Method m;
 
+	install_xr_fix();
+	install_aegir_pso_probe();
 	install_encoder();
 	install_cache();
 	if (!format_done && (cls = objc_getClass("PUIImageOnDiskFormat")) != Nil) {
@@ -499,7 +762,8 @@ image_added(const struct mach_header *header, intptr_t slide)
 {
 	(void)header, (void)slide;
 	/* (not from dyld's callback itself, under its lock: the runtime's lock may be taken the other way round) */
-	if (!format_done || !capture_done || !encoder_done ||
+	if (!format_done || !capture_done || !encoder_done || !xr_done ||
+	    (aegir_hooked_count < 2 && strcmp(getprogname(), "AegirPoster") == 0) ||
 	    (!cache_done && strcmp(getprogname(), "PosterBoard") == 0)) {
 		dispatch_async(dispatch_get_main_queue(), ^{ install(); });
 	}

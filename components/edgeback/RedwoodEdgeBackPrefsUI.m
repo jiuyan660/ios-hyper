@@ -927,17 +927,6 @@ rw_edgeback_install_preferences_ui(void)
             class_addProtocol([RWEdgeBackSettingsViewController class], psProto);
         }
 
-        SEL specSel = @selector(specifiers);
-        Class listCls = objc_getClass("PSListController");
-        Method mList = (listCls != Nil) ? class_getInstanceMethod(listCls, specSel) : NULL;
-        if (mList != NULL) {
-            orig_listSpecifiers = (id (*)(id, SEL))method_setImplementation(mList, (IMP)hook_listSpecifiers);
-        }
-
-        Class genCls = objc_getClass("PSGGeneralController");
-        Method mGen = (genCls != Nil) ? class_getInstanceMethod(genCls, specSel) : NULL;
-        if (mGen != NULL && mGen != mList) {
-            orig_generalSpecifiers = (id (*)(id, SEL))method_setImplementation(mGen, (IMP)hook_generalSpecifiers);
-        }
+        /* Settings entry is placed directly under HyperOS in Settings root card (tweak_prefs.m). */
     });
 }

@@ -383,7 +383,7 @@ static int reap_reo(PeachRx *r, const uint32_t d[8], PeachReceive receive, void 
     info.pn = u32(m + 0x10) | (uint64_t)u32(m + 0x14) << 32;
     info.amsdu = fl == 3 ? 0 : (fl & 1) ? 1 : (fl & 2) ? 3 : 2;
     memcpy(info.transmitter, m + 0x42, 6);
-    if (info.encrypted && (info.cipher != 6 || !info.decrypted ||
+    if (info.encrypted && (!(info.cipher == 6 || (info.multicast && (info.cipher == 4 || info.cipher == 2))) || !info.decrypted ||
         info.pn >= 0x1000000000000ull || u32(m + 0x18) || u32(m + 0x1c))) { drop = 1; why |= 1u << 10; }
     if (drop) {
         for (unsigned b = 0; b < 11; b++) if (why & (1u << b)) r->drop_why[b]++;

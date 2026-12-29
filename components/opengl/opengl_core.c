@@ -291,9 +291,11 @@ extern void glReadPixels(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)
  *                                           the textures are decoded here (my_glCompressedTexImage2D)
  *   GL_APPLE_framebuffer_multisample        (2026-12-27) OpenGL ES 2's way to a multisampled picture: its two functions
  *                                           are below (my_glResolveMultisampleFramebufferAPPLE)
- * Not GL_EXT_shader_framebuffer_fetch, which iPhones list too: this Mesa's Vulkan driver cannot do it (a shader that reads
- * gl_LastFragData crashed on a PC).
+ * GL_EXT_shader_framebuffer_fetch (gl_LastFragData) Mesa lists itself since 2026-12-28 (external/osmesa/mesa/
+ * zink-framebuffer-fetch.patch). It reads the first colour buffer only: all that OpenGL ES 2 has, but OpenGL ES 3 has
+ * several, so there the name is left out.
  */
+#define NAME_FETCH      "GL_EXT_shader_framebuffer_fetch"
 #define NAME_PVRTC      "GL_IMG_texture_compression_pvrtc"
 #define NAME_MSAA       "GL_APPLE_framebuffer_multisample"
 
@@ -333,6 +335,17 @@ extension_names(unsigned long api, const char *mesa)
 			strcat(names, NAME_MSAA " ");
 		}
 		names[strlen(names) - 1] = 0;
+		if (api == 3) {
+			size_t n = strlen(NAME_FETCH);
+
+			for (char *at = names; (at = strstr(at, NAME_FETCH)) != NULL;) {
+				if ((at == names || at[-1] == ' ') && (at[n] == ' ' || at[n] == 0)) {
+					memmove(at, at + n + (at[n] == ' '), strlen(at + n + (at[n] == ' ')) + 1);
+				} else {
+					at += n;
+				}
+			}
+		}
 		made[api] = names;
 	}
 	pthread_mutex_unlock(&lock);
@@ -361,6 +374,21 @@ my_glGetString(void *context, GLenum name)
 		return (const GLubyte *)extension_names(((struct eagl *)context)->api, (const char *)answer);
 	}
 	return answer != NULL ? answer : (const GLubyte *)"";
+}
+
+/* The names one by one, as OpenGL ES 3 asks for them: the one that is left out there is answered with one that is listed twice. */
+static const GLubyte *
+my_glGetStringi(void *context, GLenum name, GLuint index)
+{
+	const GLubyte *answer;
+
+	enter(context);
+	answer = glGetStringi(name, index);
+	if (name == 0x1f03 /* GL_EXTENSIONS */ && answer != NULL && ((struct eagl *)context)->api == 3 &&
+	    strcmp((const char *)answer, NAME_FETCH) == 0) {
+		return (const GLubyte *)"GL_EXT_blend_minmax";
+	}
+	return answer;
 }
 
 /*
@@ -697,12 +725,10 @@ my_glScissor(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
  * 430 x 932 drawable) all read (0,0,0,0). RGBA/BGRA bytes are expanded; any other format only has its origin scaled.
  */
 static void
-my_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *data)
+read_pixels(struct eagl *e, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *data)
 {
-	struct eagl *e = context;
 	double sx, sy;
 
-	enter(e);
 	bound_scale(e, &sx, &sy);
 	if ((sx == 1 && sy == 1) || width <= 0 || height <= 0 || data == NULL) {
 		glReadPixels(x, y, width, height, format, type, data);
@@ -733,6 +759,93 @@ my_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, 
 		return;
 	}
 	glReadPixels((GLint)(x * sx), (GLint)(y * sy), width, height, format, type, data);
+}
+
+/*
+ * (2026-12-28, System Check scenekit.gles2.snapshot: the centre (0,0,0,0)) SceneKit's picture of a scene drawn with OpenGL ES.
+ * -[SCNRenderer createSnapshot:error:] reads the pixels, right, and then turns them the right way up by drawing them moved by
+ * minus the height -- taken from an unsigned number, on 64 bits: 4294965432 points instead of -1864, and the picture it gives is
+ * empty. So the pixels are kept as it reads them, and the picture is made here, the top row first. Metal's scenes read none here
+ * and keep SceneKit's picture.
+ */
+struct scene_picture {
+	uint8_t *pixels;                /* RGBA, the bottom row first */
+	size_t width, height;
+};
+static _Thread_local struct scene_picture *scene_picture;       /* while SceneKit makes one on this thread */
+static CGImageRef (*scene_snapshot)(id, SEL, double, id *);
+
+static void
+my_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *data)
+{
+	struct scene_picture *p = scene_picture;
+
+	enter(context);
+	read_pixels(context, x, y, width, height, format, type, data);
+	if (p != NULL && p->pixels == NULL && data != NULL && x == 0 && y == 0 && width > 0 && height > 0 &&
+	    format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+		size_t row = (size_t)width * 4;
+
+		if ((p->pixels = malloc(row * (size_t)height)) != NULL) {
+			p->width = (size_t)width;
+			p->height = (size_t)height;
+			for (size_t j = 0; j < p->height; j++) {
+				memcpy(p->pixels + j * row, (const uint8_t *)data + (p->height - 1 - j) * row, row);
+			}
+		}
+	}
+}
+
+static CGImageRef
+my_scene_snapshot(id self, SEL selector, double time, id *error)
+{
+	struct scene_picture picture = { NULL, 0, 0 }, *before = scene_picture;
+	CGImageRef image, right = NULL;
+	CFDataRef data;
+
+	scene_picture = &picture;
+	image = scene_snapshot(self, selector, time, error);
+	scene_picture = before;
+	if (picture.pixels == NULL) {
+		return image;
+	}
+	data = CFDataCreate(NULL, picture.pixels, (CFIndex)(picture.width * picture.height * 4));
+	free(picture.pixels);
+	if (data != NULL) {
+		CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+		CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+
+		if (provider != NULL && space != NULL) {
+			right = CGImageCreate(picture.width, picture.height, 8, 32, picture.width * 4, space,
+			    (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider, NULL, false,
+			    kCGRenderingIntentDefault);
+		}
+		CGColorSpaceRelease(space);
+		CGDataProviderRelease(provider);
+		CFRelease(data);
+	}
+	if (right == NULL) {
+		return image;
+	}
+	CGImageRelease(image);
+	return right;
+}
+
+/* SceneKit may be opened after this library: looked for as each context is made (SceneKit makes its own). */
+static void
+mend_scene_snapshot(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	Class renderer = objc_getClass("SCNRenderer");
+	Method method;
+
+	pthread_mutex_lock(&lock);
+	if (scene_snapshot == NULL && renderer != Nil &&
+	    (method = class_getInstanceMethod(renderer, sel_registerName("createSnapshot:error:"))) != NULL) {
+		scene_snapshot = (CGImageRef (*)(id, SEL, double, id *))method_getImplementation(method);
+		method_setImplementation(method, (IMP)my_scene_snapshot);
+	}
+	pthread_mutex_unlock(&lock);
 }
 
 /*
@@ -1257,6 +1370,7 @@ make_context(id self, unsigned long api, id sharegroup)
 			*(void **)((uint8_t *)self + ivar_getOffset(private)) = e->head;
 		}
 	}
+	mend_scene_snapshot();
 	thread_current = NULL;
 	thread_serial = 0;
 	enter(e);

@@ -61,9 +61,10 @@ static int rates_from_ies(const unsigned char *p, size_t n, unsigned frequency,
 }
 static int suite(const unsigned char *p, unsigned type)
 { return !p[0] && p[1] == 15 && p[2] == 172 && p[3] == type; }
-static int rsn_supported(const unsigned char *p, size_t n)
+static unsigned rsn_group_cipher(const unsigned char *p, size_t n)
 {
-    if (n < 8 || u16(p) != 1 || !suite(p + 2, 4)) return 0;
+    if (n < 8 || u16(p) != 1 || (!suite(p + 2, 4) && !suite(p + 2, 2))) return 0;
+    unsigned gc = p[5];
     p += 6; n -= 6;
     for (unsigned list = 0; list < 2; list++) {
         if (n < 2) return 0;
@@ -74,15 +75,19 @@ static int rsn_supported(const unsigned char *p, size_t n)
         if (!found) return 0;
         p += count * 4; n -= count * 4;
     }
-    if (!n) return 1; /* omitted RSN capabilities = zero */
+    if (!n) return gc; /* omitted RSN capabilities = zero */
     if (n < 2 || (u16(p) & 0x40)) return 0; /* no required PMF support yet */
     p += 2; n -= 2;
-    if (!n) return 1;
+    if (!n) return gc;
     if (n < 2) return 0;
     unsigned count = u16(p); p += 2; n -= 2;
     if (count > n / 16) return 0;
     p += count * 16; n -= count * 16;
-    return !n || (n == 4 && suite(p, 6));
+    return (!n || (n == 4 && suite(p, 6))) ? gc : 0;
+}
+static int rsn_supported(const unsigned char *p, size_t n)
+{
+    return rsn_group_cipher(p, n) != 0;
 }
 static int bss_security(unsigned security, const PeachWmiBss *b)
 {
@@ -482,9 +487,13 @@ int peach_station_associate(PeachStation *s, unsigned bss_index, unsigned securi
     if (err) return err;
     const PeachWmiRegDomain *reg = &s->wmi->regulatory[s->wmi->radio.phy];
     if (!reg->valid || reg->generation != s->wmi->scan_reg_generation) return PeachMhiInvalid;
-    s->security = security; memcpy(s->bssid, b->bssid, 6);
+    s->security = security; s->group_tkip = 0; memcpy(s->bssid, b->bssid, 6);
     if (security) {
-        static const unsigned char selected[] = {48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+        const unsigned char *ap_rsn = find_element(b->ies, b->ie_bytes, 48, 8);
+        unsigned gc = ap_rsn ? rsn_group_cipher(ap_rsn + 2, ap_rsn[1]) : 0;
+        if (!gc) return PeachMhiInvalid;
+        s->group_tkip = (gc == 2);
+        unsigned char selected[] = {48,20,1,0,0,15,172,(unsigned char)gc,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
         memcpy(s->rsn, selected, sizeof(selected)); s->rsn_bytes = sizeof(selected);
     }
     STRY(s, rates_from_ies(b->ies, b->ie_bytes, b->frequency, s->rates, &s->rate_count));

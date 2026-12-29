@@ -22,6 +22,11 @@ files you have: Apple's iOS download (IPSW) and your own phone's firmware, which
 
 > **WARNING:** A user has reported receiving an account ban after using WeChat. Use WeChat at your own risk.
 
+> **WARNING, Apple Account:** signing in uses made-up device details, not those of a real Apple device, and Apple could lock an
+> account for it. With app decryption set up, downloading from the App Store can also authorize the phone as a computer on your
+> account by itself, and an account has only five of those. If you add the optional signing service (`redwood_nacd`), it presents
+> itself to Apple as a Mac. Use an Apple Account you can afford to lose, and at your own risk.
+
 ## Start here
 
 **[The step-by-step guide](Documentation/ios-hyper-guide.md)**: what you need, how to build, how to install, how to undo.
@@ -74,7 +79,7 @@ Each item has been checked on the developer's phone.
 | Video | H.264 and HEVC played with software decoding (FFmpeg) |
 | Files | The Files app with persistent storage (On My iPhone) and Recently Deleted |
 | Apps | Decrypted IPAs install directly through an option in wiggle mode on the home screen |
-| Siri | Ask by voice and Siri answers out loud, with iOS 27's new look: the light around the screen and the new Siri page in Settings |
+| Siri | Ask by voice and Siri answers out loud, opens apps and sets timers and alarms, with iOS 27's new look: the light around the screen and the new Siri page in Settings |
 | App Store | Apple's own App Store, right on the phone: sign in on Apple's own page, then get, install and update apps with your Apple ID. Apps you already own show the cloud button. The first download asks you to sign in once more; protected apps open with your own decryption key ([guide](Documentation/appleid-setup-guide.md)) |
 | iCloud | Sign in with your Apple ID directly on the phone, on Apple's own sign-in page. Syncing (Notes, Photos) is not there yet |
 

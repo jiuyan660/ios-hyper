@@ -218,7 +218,7 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
         'datamigrator', 'backupd', 'thermalmonitord', 'keybagd', 'nfcd', 'biometrickitd', 'pearld',
         'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil', 'camerad', 'cameraispd', 'ReportCrash',
         'osanalytics', 'lockdown', 'audio', 'jetsamproperties',
-        'purplebuddy', 'restore', 'usb', 'accessoryd',
+        'purplebuddy', 'restore', 'usb', 'dockaccessoryd',
         'mobileassetd', 'bird',
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # Darwin 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
@@ -302,6 +302,39 @@ if os.environ.get('OSLOG_LEVEL'):
 FAIRPLAYD_THROTTLE = 600
 
 
+CARPLAY_LAUNCH_EVENTS = {
+    'com.apple.accessoryd': {
+        'com.apple.accessoryd.btServiceMatching': None,
+    },
+    'com.apple.carkitd': {
+        'com.apple.bluetooth.connections': ('CarPlay',),
+        'com.apple.notifyd.matching': ('com.apple.carkit.carplay-attached',),
+    },
+    'com.apple.caraccessoryd': {
+        'com.apple.notifyd.matching': ('com.apple.carkit.carplay-attached',),
+    },
+}
+
+
+def filter_carplay_launch_events(label, orig_events):
+    """Keep only wireless CarPlay LaunchEvents on accessoryd/carkitd/caraccessoryd (never USB/iokit matching)."""
+    spec = CARPLAY_LAUNCH_EVENTS.get(label)
+    if not spec or not isinstance(orig_events, dict):
+        return None
+    kept = {}
+    for domain, names in spec.items():
+        src_dom = orig_events.get(domain)
+        if not isinstance(src_dom, dict):
+            continue
+        if names is None:
+            kept[domain] = src_dom
+        else:
+            sub = {k: src_dom[k] for k in names if k in src_dom}
+            if sub:
+                kept[domain] = sub
+    return kept or None
+
+
 def quiet_fairplayd(label, job):
     """fairplayd's job not restarted every ten seconds (above); any other job as it is."""
     if label.startswith('com.apple.fairplayd.'):        # (not com.apple.fairplaydeviceidentityd, a daemon of its own)
@@ -369,9 +402,12 @@ if rest:
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
         if not job.get('MachServices') or not present(program):
             continue
+        kept_events = filter_carplay_launch_events(label, job.get('LaunchEvents'))
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
                     'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave', '_LimitLoadToDeviceTree'):
             job.pop(key, None)
+        if kept_events:
+            job['LaunchEvents'] = kept_events
         job['StandardErrorPath'] = '/dev/console'
         job['StandardOutPath'] = '/dev/console'
         # One experiment at a time, carried to every job because the thing being measured is what

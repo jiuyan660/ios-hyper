@@ -80,10 +80,10 @@ typedef struct {
 } PeachWmiAssociation;
 
 typedef struct {
-    unsigned installed;
+    unsigned installed, key_bytes, cipher;
     uint32_t generation;
     uint64_t rsc;
-    unsigned char bytes[16];
+    unsigned char bytes[32];
 } PeachWmiKey;
 typedef struct {
     PeachHtc *htc;
@@ -244,6 +244,8 @@ int peach_wmi_vdev_up(PeachWmi *);
  * do not authorize the port; RX PN setup and the 4-way exchange remain. */
 int peach_wmi_install_ccmp(PeachWmi *, const PeachHtt *, unsigned group, unsigned index,
                            const unsigned char key[16], uint64_t rsc);
+int peach_wmi_install_tkip_group(PeachWmi *, const PeachHtt *, unsigned index,
+                                 const unsigned char key[32], uint64_t rsc);
 /* Submit firmware peer authorization only after real association and, for
  * protected peers, successful key ACKs plus matching HTT security state. */
 int peach_wmi_authorize(PeachWmi *, const PeachHtt *);

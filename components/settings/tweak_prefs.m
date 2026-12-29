@@ -44,6 +44,8 @@
  * is as far from the list as Apple's: that is read from the list's layout now. Before, a rounded view was looked for to copy,
  * none was ever found on iOS 27, and fixed numbers were used (16 pt from the sides, 24 pt apart): a little too wide and too far.
  */
+#import "ir_remote_vc.h"
+#import "diag_vc.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -595,8 +597,34 @@ rear_option_set(NSString *key, BOOL on)
 	say(@"rear settings: %@ = %d", key, on);
 }
 
+static NSString *
+rear_option_str(NSString *key, NSString *otherwise)
+{
+	id v = [NSDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE][key];
+	return [v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0 ? v : otherwise;
+}
+
+static void
+rear_option_set_str(NSString *key, NSString *val)
+{
+	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE] ?: [NSMutableDictionary dictionary];
+	d[key] = val ?: @"auto";
+	[d writeToFile:REAR_OPTIONS_FILE atomically:YES];
+	say(@"rear settings: %@ = %@", key, val);
+}
+
+static void
+rear_option_set_val(NSString *key, id val)
+{
+	if (val == nil) { return; }
+	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE] ?: [NSMutableDictionary dictionary];
+	d[key] = val;
+	[d writeToFile:REAR_OPTIONS_FILE atomically:YES];
+	say(@"rear settings: %@ = %@", key, val);
+}
+
 typedef NS_ENUM(NSInteger, HKRearPage) {
-	HKRearMain, HKRearManage, HKRearNotes, HKRearAlwaysOn, HKRearShot, HKRearAbout, HKRearCamera, HKAccess, HKRearBrightness /* (an icon only) */
+	HKRearMain, HKRearManage, HKRearNotes, HKRearAlwaysOn, HKRearShot, HKRearAbout, HKRearCamera, HKAccess, HKRearFrontAod, HKRearBrightness /* (an icon only) */
 };
 
 // the pictures of the rows, drawn: sizes are parts of the icon's side
@@ -705,6 +733,9 @@ rear_icon(HKRearPage page)
 		case HKRearBrightness:
 			symbol(@"sun.max.fill", 0.62, 0.5, 0.5, 0);
 			break;
+		case HKRearFrontAod:
+			symbol(@"moon.stars.fill", 0.56, 0.5, 0.5, 0);
+			break;
 		}
 	}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
@@ -722,6 +753,7 @@ rear_title(HKRearPage page)
 	case HKRearAbout: return zh ? @"关于背屏" : @"About rear display";
 	case HKRearCamera: return zh ? @"相机" : @"Camera";
 	case HKAccess: return zh ? @"辅助功能" : @"Accessibility";
+	case HKRearFrontAod: return zh ? @"息屏显示" : @"Always-On Display";
 	case HKRearBrightness: return zh ? @"亮度" : @"Brightness";
 	}
 	return @"";
@@ -748,7 +780,7 @@ line_color(BOOL faint)
 	}];
 }
 
-typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKDrawPages };
+typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKDrawPages, HKDrawFrontAod };
 
 @interface HKBackView : UIView
 @property (nonatomic) HKDrawing drawing;
@@ -797,26 +829,100 @@ typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKD
 		[b stroke];
 		CGContextRestoreGState(g);
 	};
-	if (_drawing == HKDrawHalf) {
-		[line setFill];
-		[box(0.131, 0.459, 0.155, 0.644, 0.01) fill];
-		[box(0.131, 0.687, 0.155, 0.785, 0.01) fill];
-		body(0.143, 0.094, 0.867, 0.906, 0.0234, 0.13, NO);
-		[faint setFill];
-		[box(0.195, 0.148, 0.814, 0.512, 0.078) fill];
-		[line setFill];
-		[dot(0.292, 0.244, 0.076) fill];
-		[dot(0.292, 0.417, 0.076) fill];
-	} else if (_drawing == HKDrawWhole) {
-		[line setFill];
-		[box(0.291, 0.293, 0.31, 0.396, 0.007) fill];
-		[box(0.291, 0.417, 0.31, 0.47, 0.007) fill];
-		body(0.299, 0.094, 0.701, 0.906, 0.0186, 0.078, YES);
-		[faint setFill];
-		[box(0.336, 0.132, 0.664, 0.333, 0.043) fill];
-		[line setFill];
-		[dot(0.389, 0.185, 0.041) fill];
-		[dot(0.389, 0.28, 0.041) fill];
+	if (_drawing == HKDrawHalf || _drawing == HKDrawWhole) {
+		NSString *cid = rear_option_str(@"screenshotColor", @"auto");
+		UIColor *hi, *mid, *lo, *rim;
+		BOOL isLight = [cid isEqualToString:@"white"];
+		if (isLight) {
+			hi = [UIColor colorWithRed:0.96 green:0.96 blue:0.97 alpha:1];
+			mid = [UIColor colorWithRed:0.86 green:0.87 blue:0.89 alpha:1];
+			lo = [UIColor colorWithRed:0.75 green:0.77 blue:0.80 alpha:1];
+			rim = [UIColor colorWithRed:0.99 green:0.99 blue:1.0 alpha:0.9];
+		} else if ([cid isEqualToString:@"purple"]) {
+			hi = [UIColor colorWithRed:0.62 green:0.60 blue:0.69 alpha:1];
+			mid = [UIColor colorWithRed:0.48 green:0.46 blue:0.55 alpha:1];
+			lo = [UIColor colorWithRed:0.34 green:0.32 blue:0.40 alpha:1];
+			rim = [UIColor colorWithRed:0.76 green:0.74 blue:0.83 alpha:0.75];
+		} else if ([cid isEqualToString:@"green"]) {
+			hi = [UIColor colorWithRed:0.46 green:0.55 blue:0.49 alpha:1];
+			mid = [UIColor colorWithRed:0.33 green:0.41 blue:0.35 alpha:1];
+			lo = [UIColor colorWithRed:0.22 green:0.28 blue:0.24 alpha:1];
+			rim = [UIColor colorWithRed:0.60 green:0.69 blue:0.62 alpha:0.75];
+		} else if ([cid isEqualToString:@"orange"]) {
+			hi = [UIColor colorWithRed:0.88 green:0.64 blue:0.43 alpha:1];
+			mid = [UIColor colorWithRed:0.75 green:0.51 blue:0.31 alpha:1];
+			lo = [UIColor colorWithRed:0.56 green:0.36 blue:0.21 alpha:1];
+			rim = [UIColor colorWithRed:0.95 green:0.76 blue:0.58 alpha:0.80];
+		} else {
+			hi = [UIColor colorWithRed:0.28 green:0.29 blue:0.31 alpha:1];
+			mid = [UIColor colorWithRed:0.18 green:0.19 blue:0.21 alpha:1];
+			lo = [UIColor colorWithRed:0.10 green:0.11 blue:0.12 alpha:1];
+			rim = [UIColor colorWithRed:0.45 green:0.46 blue:0.49 alpha:0.75];
+		}
+		CGContextRef g = UIGraphicsGetCurrentContext();
+		CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+		CGFloat r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2;
+		[hi getRed:&r0 green:&g0 blue:&b0 alpha:&a0];
+		[mid getRed:&r1 green:&g1 blue:&b1 alpha:&a1];
+		[lo getRed:&r2 green:&g2 blue:&b2 alpha:&a2];
+		CGFloat comps[12] = { r0,g0,b0,1, r1,g1,b1,1, r2,g2,b2,1 }, locs[3] = { 0, 0.5, 1 };
+		CGGradientRef grad = CGGradientCreateWithColorComponents(rgb, comps, locs, 3);
+		BOOL isHalf = (_drawing == HKDrawHalf);
+		CGRect br = isHalf ? CGRectMake(0.143 * z, 0.094 * z, 0.724 * z, 1.30 * z)
+		                   : CGRectMake(0.299 * z, 0.094 * z, 0.402 * z, 0.812 * z);
+		CGFloat bcr = (isHalf ? 0.125 : 0.072) * z;
+		CGContextSaveGState(g);
+		UIRectClip(CGRectMake(0, 0, z, 0.906 * z));
+		UIBezierPath *bpath = [UIBezierPath bezierPathWithRoundedRect:br cornerRadius:bcr];
+		CGContextAddPath(g, bpath.CGPath); CGContextClip(g);
+		CGContextDrawLinearGradient(g, grad, br.origin, CGPointMake(CGRectGetMaxX(br), isHalf ? 0.95 * z : CGRectGetMaxY(br)), 0);
+		bpath.lineWidth = 0.015 * z; [rim setStroke]; [bpath stroke];
+		CGContextRestoreGState(g);
+		CGGradientRelease(grad);
+		CGColorSpaceRelease(rgb);
+		CGRect deco = isHalf ? CGRectMake(0.195 * z, 0.145 * z, 0.620 * z, 0.382 * z)
+		                     : CGRectMake(0.328 * z, 0.123 * z, 0.344 * z, 0.205 * z);
+		UIBezierPath *dp = [UIBezierPath bezierPathWithRoundedRect:deco cornerRadius:(isHalf ? 0.072 : 0.039) * z];
+		CGContextSaveGState(g);
+		CGContextSetShadowWithColor(g, CGSizeMake(0, (isHalf ? 0.014 : 0.008) * z), (isHalf ? 0.024 : 0.014) * z,
+		    [UIColor colorWithWhite:0 alpha:(isLight ? 0.28 : 0.50)].CGColor);
+		[[UIColor colorWithRed:0.03 green:0.03 blue:0.035 alpha:1] setFill];
+		[dp fill];
+		CGContextRestoreGState(g);
+		dp.lineWidth = 0.01 * z;
+		[[UIColor colorWithWhite:1 alpha:0.20] setStroke];
+		[dp stroke];
+		CGFloat lx = (isHalf ? 0.309 : 0.391) * z, lr = (isHalf ? 0.068 : 0.037) * z;
+		CGFloat ly[2] = { (isHalf ? 0.238 : 0.175) * z, (isHalf ? 0.435 : 0.275) * z };
+		for (int i = 0; i < 2; i++) {
+			UIBezierPath *ring = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(lx - lr, ly[i] - lr, lr * 2, lr * 2)];
+			[[UIColor colorWithRed:0.10 green:0.10 blue:0.11 alpha:1] setFill]; [ring fill];
+			ring.lineWidth = 0.008 * z; [[UIColor colorWithWhite:1 alpha:0.18] setStroke]; [ring stroke];
+			CGFloat ir = lr * 0.45;
+			[[UIColor colorWithRed:0.01 green:0.01 blue:0.015 alpha:1] setFill];
+			[[UIBezierPath bezierPathWithOvalInRect:CGRectMake(lx - ir, ly[i] - ir, ir * 2, ir * 2)] fill];
+		}
+		[[UIColor colorWithRed:0.03 green:0.03 blue:0.035 alpha:1] setFill];
+		[box(isHalf ? 0.244 : 0.355, isHalf ? 0.594 : 0.363, isHalf ? 0.374 : 0.427, isHalf ? 0.642 : 0.389, isHalf ? 0.024 : 0.013) fill];
+		[[UIColor colorWithRed:0.97 green:0.93 blue:0.80 alpha:0.95] setFill];
+		[dot(isHalf ? 0.422 : 0.454, isHalf ? 0.618 : 0.376, isHalf ? 0.024 : 0.013) fill];
+		[[UIColor colorWithWhite:(isLight ? 0.25 : 0.92) alpha:0.65] setFill];
+		[box(isHalf ? 0.464 : 0.478, isHalf ? 0.608 : 0.370, isHalf ? 0.548 : 0.526, isHalf ? 0.620 : 0.377, 0.004) fill];
+		if (!isHalf) {
+			[[UIColor colorWithWhite:(isLight ? 0.25 : 0.92) alpha:0.55] setFill];
+			[box(0.448, 0.752, 0.552, 0.770, 0.005) fill];
+		}
+	} else if (_drawing == HKDrawFrontAod) {
+		[[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:1] setFill];
+		[box(0.28, 0.08, 0.72, 0.92, 0.09) fill];
+		[[UIColor colorWithWhite:0.35 alpha:0.8] setStroke];
+		UIBezierPath *f = box(0.28, 0.08, 0.72, 0.92, 0.09);
+		f.lineWidth = 0.016 * z; [f stroke];
+		[[UIColor colorWithWhite:0.86 alpha:1] setFill];
+		[box(0.39, 0.24, 0.61, 0.31, 0.015) fill];
+		[[UIColor colorWithWhite:0.55 alpha:0.9] setFill];
+		[box(0.42, 0.19, 0.58, 0.218, 0.008) fill];
+		[box(0.45, 0.36, 0.55, 0.39, 0.01) fill];
 	} else {
 		body(0, 0, 1, 1, 0.0252, 0.19, NO);
 		[[faint colorWithAlphaComponent:0.6] setFill];
@@ -861,11 +967,11 @@ typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKD
 		HKBackView *back = [[HKBackView alloc] initWithDrawing:drawing];
 		UILabel *l = [UILabel new];
 		frame.layer.cornerRadius = 25;
-		frame.layer.cornerCurve = kCACornerCurveContinuous;
+		frame.layer.cornerCurve = @"continuous";
 		frame.layer.borderWidth = chosen ? 3 : 0;
 		frame.layer.borderColor = UIColor.systemBlueColor.CGColor;
 		card.layer.cornerRadius = 19;
-		card.layer.cornerCurve = kCACornerCurveContinuous;
+		card.layer.cornerCurve = @"continuous";
 		card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
 		l.text = name;
 		l.textAlignment = NSTextAlignmentCenter;
@@ -1221,6 +1327,68 @@ push_ours(UIViewController *from, UIViewController *page)
 	return r;
 }
 
+- (HKRow *)colorRow
+{
+	UIStackView *row = [UIStackView new];
+	row.distribution = UIStackViewDistributionFillEqually;
+	row.spacing = 6;
+	NSString *cur = rear_option_str(@"screenshotColor", @"auto");
+	NSArray<NSDictionary *> *opts = @[
+		@{ @"id": @"auto",   @"zh": @"自动",   @"en": @"Auto",   @"c": [UIColor colorWithRed:0.35 green:0.36 blue:0.40 alpha:1] },
+		@{ @"id": @"black",  @"zh": @"黑色",   @"en": @"Black",  @"c": [UIColor colorWithRed:0.20 green:0.21 blue:0.23 alpha:1] },
+		@{ @"id": @"white",  @"zh": @"白色",   @"en": @"White",  @"c": [UIColor colorWithRed:0.93 green:0.94 blue:0.95 alpha:1] },
+		@{ @"id": @"purple", @"zh": @"冷烟紫", @"en": @"Purple", @"c": [UIColor colorWithRed:0.49 green:0.47 blue:0.55 alpha:1] },
+		@{ @"id": @"green",  @"zh": @"森野绿", @"en": @"Green",  @"c": [UIColor colorWithRed:0.22 green:0.29 blue:0.25 alpha:1] },
+		@{ @"id": @"orange", @"zh": @"琥珀橙", @"en": @"Orange", @"c": [UIColor colorWithRed:0.78 green:0.53 blue:0.32 alpha:1] },
+	];
+	__weak HKRearController *me = self;
+	for (NSDictionary *o in opts) {
+		NSString *cid = o[@"id"];
+		BOOL sel = [cur isEqualToString:cid];
+		UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+		b.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+		b.layer.cornerRadius = 12;
+		b.layer.borderWidth = sel ? 2.0 : 0.75;
+		b.layer.borderColor = (sel ? [UIColor systemBlueColor] : [UIColor separatorColor]).CGColor;
+		UIStackView *vs = [UIStackView new];
+		vs.axis = UILayoutConstraintAxisVertical;
+		vs.alignment = UIStackViewAlignmentCenter;
+		vs.spacing = 4;
+		vs.userInteractionEnabled = NO;
+		vs.translatesAutoresizingMaskIntoConstraints = NO;
+		UIView *dot = [UIView new];
+		dot.backgroundColor = o[@"c"];
+		dot.layer.cornerRadius = 11;
+		dot.layer.borderWidth = 0.75;
+		dot.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.18].CGColor;
+		dot.translatesAutoresizingMaskIntoConstraints = NO;
+		[dot.widthAnchor constraintEqualToConstant:22].active = YES;
+		[dot.heightAnchor constraintEqualToConstant:22].active = YES;
+		UILabel *lbl = [UILabel new];
+		lbl.text = _zh ? o[@"zh"] : o[@"en"];
+		lbl.font = [UIFont systemFontOfSize:11 weight:(sel ? UIFontWeightSemibold : UIFontWeightRegular)];
+		lbl.textColor = sel ? [UIColor labelColor] : [UIColor secondaryLabelColor];
+		[vs addArrangedSubview:dot];
+		[vs addArrangedSubview:lbl];
+		[b addSubview:vs];
+		[NSLayoutConstraint activateConstraints:@[
+			[b.heightAnchor constraintEqualToConstant:58],
+			[vs.centerXAnchor constraintEqualToAnchor:b.centerXAnchor],
+			[vs.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
+		]];
+		[b addAction:[UIAction actionWithHandler:^(UIAction *a) {
+			(void)a;
+			rear_option_set_str(@"screenshotColor", cid);
+			[me build];
+		}] forControlEvents:UIControlEventTouchUpInside];
+		[row addArrangedSubview:b];
+	}
+	HKRow *r = [HKRow new];
+	r.whole = row;
+	r.bare = YES;
+	return r;
+}
+
 - (NSArray<HKGroup *> *)shotGroups
 {
 	__weak HKRearController *me = self;
@@ -1242,6 +1410,9 @@ push_ours(UIViewController *from, UIViewController *page)
 	}
 	if (on && framed) {
 		[groups addObject:[self group:@[ [self styleRow] ] header:_zh ? @"截屏样式" : @"Screenshot style" footer:nil]];
+		[groups addObject:[self group:@[ [self colorRow] ]
+		                       header:_zh ? @"机身颜色" : @"Phone finish"
+		                       footer:_zh ? @"配色参考小米 17 Pro Max 官方机身色（自动模式默认黑色）。" : @"Matches official Xiaomi 17 Pro Max finishes (Auto defaults to Black)."]];
 	}
 	return groups;
 }
@@ -1268,6 +1439,10 @@ push_ours(UIViewController *from, UIViewController *page)
 		[self row:_zh ? @"返回手势" : @"Back gesture" on:edge_back_on() changed:^(BOOL on) { edge_back_set(on); }],
 		[self row:_zh ? @"悬浮球" : @"Quick ball" on:edge_tool_on(@"quickBall") changed:^(BOOL on) { edge_tool_set(@"quickBall", on); }],
 		[self row:_zh ? @"侧边工具箱" : @"Side toolbox" on:edge_tool_on(@"sideToolbox") changed:^(BOOL on) { edge_tool_set(@"sideToolbox", on); }],
+	] header:nil footer:nil], [self group:@[
+		[self row:_zh ? @"锁屏时双击熄灭屏幕" : @"Double tap to turn off screen when device is locked" on:edge_tool_on(@"doubleTapSleep") changed:^(BOOL on) { edge_tool_set(@"doubleTapSleep", on); }],
+	] header:nil footer:nil], [self group:@[
+		[self row:_zh ? @"自定义灵动岛动画" : @"Custom Dynamic Island animation" on:edge_tool_on(@"islandAnimation") changed:^(BOOL on) { edge_tool_set(@"islandAnimation", on); }],
 	] header:nil footer:nil] ];
 }
 
@@ -1296,6 +1471,42 @@ push_ours(UIViewController *from, UIViewController *page)
 	    [self group:rows header:nil footer:nil] ];
 }
 
+- (NSArray<HKGroup *> *)frontAodGroups
+{
+	BOOL zh = _zh;
+	NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE];
+	int style = dict[@"frontAodStyle"] != nil ? [dict[@"frontAodStyle"] intValue] : 0;
+	HKRow *on = [self row:zh ? @"旧版自绘息屏（备用）" : @"Legacy mock AOD" on:rear_option(@"legacyFrontAod", NO) changed:^(BOOL v) {
+		rear_option_set(@"legacyFrontAod", v);
+		rear_sysctl_set("hw.backlight.aod", v ? 1 : 0);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	HKRow *stRow = [self row:zh ? @"时钟样式" : @"Clock style" value:style of:@[ @0, @1 ] text:^NSString *(int s) {
+		return s == 1 ? (zh ? @"双层大字" : @"Stacked") : (zh ? @"经典横排" : @"Classic");
+	} chosen:^(int s) {
+		rear_option_set_val(@"frontAodStyle", @(s));
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	HKRow *bat = [self row:zh ? @"显示电量与充电状态" : @"Show battery" on:rear_option(@"frontAodBattery", YES) changed:^(BOOL v) {
+		rear_option_set(@"frontAodBattery", v);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	HKRow *mus = [self row:zh ? @"显示正在播放" : @"Show Now Playing" on:rear_option(@"frontAodMusic", YES) changed:^(BOOL v) {
+		rear_option_set(@"frontAodMusic", v);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	HKRow *smart = [self row:zh ? @"口袋与反扣自动灭屏" : @"Hide when covered" on:rear_option(@"frontAodSmartOff", YES) changed:^(BOOL v) {
+		rear_option_set(@"frontAodSmartOff", v);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	return @[
+		[self drawing:HKDrawFrontAod text:zh ? @"锁屏后在正面屏幕以柔和低亮度显示时间与状态，内置防烧屏位移；轻点、抬腕或按电源键即可唤醒。"
+		                                      : @"Shows time and status softly while locked with burn-in pixel shift. Tap, raise, or press power to wake."],
+		[self group:@[ on ] header:nil footer:nil],
+		[self group:@[ stRow, bat, mus, smart ] header:zh ? @"显示内容与保护" : @"Display & Protection" footer:nil],
+	];
+}
+
 - (void)build
 {
 	switch (_page) {
@@ -1309,6 +1520,7 @@ push_ours(UIViewController *from, UIViewController *page)
 	case HKRearAlwaysOn: _groups = [self alwaysOnGroups]; break;
 	case HKRearShot: _groups = [self shotGroups]; break;
 	case HKRearAbout: _groups = [self aboutGroups]; break;
+	case HKRearFrontAod: _groups = [self frontAodGroups]; break;
 	case HKAccess: _groups = [self accessGroups]; break;
 	default: _groups = [self mainGroups]; break;
 	}
@@ -1387,13 +1599,30 @@ push_ours(UIViewController *from, UIViewController *page)
 
 // ---------- Xiaomi ----------
 
-typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartAccess };
+typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartFrontAod, HKPartAccess, HKPartIR, HKPartDiag };
+
+static UIImage *
+xiaomi_tool_icon(UIColor *bg, NSString *symbolName)
+{
+	const CGFloat z = REAR_ICON_PT;
+	return [[[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(z, z)] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+		(void)c;
+		[bg setFill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, z, z) cornerRadius:0.235 * z] fill];
+		UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:0.56 * z weight:UIImageSymbolWeightMedium];
+		UIImage *s = [[UIImage systemImageNamed:symbolName withConfiguration:cfg]
+		    imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+		if (s) {
+			[s drawInRect:CGRectMake((z - s.size.width) / 2, (z - s.size.height) / 2, s.size.width, s.size.height)];
+		}
+	}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
 
 @interface HKXiaomiController : UITableViewController
 @end
 
 @implementation HKXiaomiController {
-	NSArray<NSArray<NSNumber *> *> *_parts;         // the groups, and the rows in each
+	NSArray<NSArray<NSNumber *> *> *_parts;
 	BOOL _zh;
 }
 
@@ -1406,12 +1635,21 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 		if (rear_sysctl_get("kern.hakios.rear_face_gate", -1) >= 0) {
 			[pages addObjectsFromArray:@[ @(HKPartRear), @(HKPartCamera) ]];
 		}
+		if (rear_sysctl_get("hw.backlight.aod", -1) >= 0) {
+			[pages addObject:@(HKPartFrontAod)];
+		}
 		if (rear_sysctl_get("hw.nx789j_edgeback_enable", -1) >= 0) {
 			[pages addObject:@(HKPartAccess)];
 		}
 		if (pages.count != 0) {
 			[parts addObject:pages];
 		}
+		NSMutableArray *tools = [NSMutableArray array];
+		if (access("/dev/hakios-ir", F_OK) == 0 || access("/hakios/bin/irtool", X_OK) == 0) {
+			[tools addObject:@(HKPartIR)];
+		}
+		[tools addObject:@(HKPartDiag)];
+		[parts addObject:tools];
 		_parts = parts;
 		_zh = chinese();
 	}
@@ -1452,14 +1690,25 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 		break;
 	case HKPartRear:
 	case HKPartCamera:
+	case HKPartFrontAod:
 	case HKPartAccess: {
 		HKPart part = [self part:indexPath];
-		HKRearPage page = part == HKPartCamera ? HKRearCamera : part == HKPartAccess ? HKAccess : HKRearMain;
+		HKRearPage page = part == HKPartCamera ? HKRearCamera : part == HKPartFrontAod ? HKRearFrontAod : part == HKPartAccess ? HKAccess : HKRearMain;
 		cell.textLabel.text = rear_title(page);
 		cell.imageView.image = rear_icon(page);
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		break;
 	}
+	case HKPartIR:
+		cell.textLabel.text = _zh ? @"红外遥控" : @"IR Remote";
+		cell.imageView.image = xiaomi_tool_icon([UIColor colorWithRed:0.96 green:0.46 blue:0.16 alpha:1], @"dot.radiowaves.left.and.right");
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		break;
+	case HKPartDiag:
+		cell.textLabel.text = _zh ? @"诊断与日志" : @"Diagnostics & Logs";
+		cell.imageView.image = xiaomi_tool_icon([UIColor colorWithRed:0.16 green:0.68 blue:0.48 alpha:1], @"waveform.path.ecg");
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		break;
 	}
 	return cell;
 }
@@ -1477,8 +1726,17 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 	case HKPartCamera:
 		push_ours(self, [[HKRearController alloc] initWithPage:HKRearCamera]);
 		break;
+	case HKPartFrontAod:
+		push_ours(self, [[HKRearController alloc] initWithPage:HKRearFrontAod]);
+		break;
 	case HKPartAccess:
 		push_ours(self, [[HKRearController alloc] initWithPage:HKAccess]);
+		break;
+	case HKPartIR:
+		push_ours(self, [[HKIRRemoteController alloc] initWithChinese:_zh]);
+		break;
+	case HKPartDiag:
+		push_ours(self, [[HKDiagController alloc] initWithChinese:_zh]);
 		break;
 	default:
 		break;

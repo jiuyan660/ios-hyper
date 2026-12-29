@@ -246,6 +246,34 @@ pin_out(unsigned n, bool high)
 /* ---- I2C by hand: a line pulled low, or let go (pulled up) ---- */
 
 static unsigned sda_pin, scl_pin;
+static vm_offset_t sda_addr, scl_addr, sda_in_addr, scl_in_addr;
+static uint32_t sda_cfg_hi, sda_cfg_lo, scl_cfg_hi, scl_cfg_lo;
+static bool sda_is_hi, i2c_bus_ready;
+
+static void
+i2c_bus_set(unsigned sda, unsigned scl)
+{
+	sda_pin = sda;
+	scl_pin = scl;
+	sda_addr = pin(sda);
+	scl_addr = pin(scl);
+	sda_in_addr = sda_addr + 4;
+	scl_in_addr = scl_addr + 4;
+	uint32_t sda_base = CFG_PULL_UP | CFG_DRIVE(2) | ((rd(sda_addr) & CFG_EGPIO_PRESENT) ? (CFG_EGPIO_PRESENT | CFG_EGPIO_ENABLE) : 0);
+	uint32_t scl_base = CFG_PULL_UP | CFG_DRIVE(2) | ((rd(scl_addr) & CFG_EGPIO_PRESENT) ? (CFG_EGPIO_PRESENT | CFG_EGPIO_ENABLE) : 0);
+
+	sda_cfg_hi = sda_base;
+	sda_cfg_lo = sda_base | CFG_OUTPUT;
+	scl_cfg_hi = scl_base;
+	scl_cfg_lo = scl_base | CFG_OUTPUT;
+	/* Output data register stays 0 for open-drain bit-banging: write once per bus select instead of per edge. */
+	wr(sda_in_addr, 0);
+	wr(scl_in_addr, 0);
+	wr(sda_addr, sda_cfg_hi);
+	wr(scl_addr, scl_cfg_hi);
+	sda_is_hi = true;
+	i2c_bus_ready = true;
+}
 
 /*
  * (2026-12-03) half a bit's time, microseconds: 5 (about 100 kHz, as ever) unless boot-arg cam8_i2c_us=N says otherwise
@@ -289,13 +317,45 @@ run_ms(void)
 static void
 line(unsigned n, bool high)
 {
+	if (i2c_bus_ready && n == sda_pin) {
+		if (sda_is_hi != high) {
+			wr(sda_addr, high ? sda_cfg_hi : sda_cfg_lo);
+			sda_is_hi = high;
+		}
+		return;
+	}
+	if (i2c_bus_ready && n == scl_pin) {
+		wr(scl_addr, high ? scl_cfg_hi : scl_cfg_lo);
+		return;
+	}
 	wr(pin(n) + 4, 0);
 	pin_cfg(n, CFG_PULL_UP | CFG_DRIVE(2) | (high ? 0 : CFG_OUTPUT));
+}
+
+static inline void
+line_sda(bool high)
+{
+	if (sda_is_hi != high) {
+		wr(sda_addr, high ? sda_cfg_hi : sda_cfg_lo);
+		sda_is_hi = high;
+	}
+}
+
+static inline void
+line_scl(bool high)
+{
+	wr(scl_addr, high ? scl_cfg_hi : scl_cfg_lo);
 }
 
 static bool
 level_of(unsigned n)
 {
+	if (i2c_bus_ready && n == sda_pin) {
+		return rd(sda_in_addr) & 1;
+	}
+	if (i2c_bus_ready && n == scl_pin) {
+		return rd(scl_in_addr) & 1;
+	}
 	return rd(pin(n) + 4) & 1;
 }
 
@@ -321,26 +381,25 @@ released_cfg(unsigned n)
 static void
 i2c_start(void)
 {
-	line(sda_pin, true);
-	line(scl_pin, true);
-	sda_cfg = released_cfg(sda_pin);
-	scl_cfg = released_cfg(scl_pin);
+	/* Force known open-drain high before START (no stale cache). */
+	wr(sda_addr, sda_cfg_hi);
+	sda_is_hi = true;
+	line_scl(true);
 	half_bit();
-	line(sda_pin, false);
-	sda_high = false;
+	line_sda(false);
 	half_bit();
-	line(scl_pin, false);
+	line_scl(false);
 	half_bit();
 }
 
 static void
 i2c_stop(void)
 {
-	line(sda_pin, false);
+	line_sda(false);
 	half_bit();
-	line(scl_pin, true);
+	line_scl(true);
 	half_bit();
-	line(sda_pin, true);
+	line_sda(true);
 	half_bit();
 }
 
@@ -349,20 +408,15 @@ i2c_bit(bool out)
 {
 	bool in = false;
 
-	if (out != sda_high) {
-		quick_line(sda_pin, sda_cfg, out);
-		sda_high = out;
-	}
+	line_sda(out);
 	half_bit();
-	quick_line(scl_pin, scl_cfg, true);
-	for (unsigned stretched = 0; !level_of(scl_pin) && stretched < 100; stretched++) {
+	line_scl(true);
+	for (unsigned stretched = 0; !(rd(scl_in_addr) & 1) && stretched < 100; stretched++) {
 		half_bit();
 	}
 	half_bit();
-	if (out) {              /* (held low by us, it is low) */
-		in = level_of(sda_pin);
-	}
-	quick_line(scl_pin, scl_cfg, false);
+	in = out ? ((rd(sda_in_addr) & 1) != 0) : false;
+	line_scl(false);
 	return in;
 }
 
@@ -884,10 +938,7 @@ run_sensor(const struct sensor *s, bool keep)
 	ms(1);
 	pin_out(s->reset, true);
 	ms(10);
-	sda_pin = s->sda;
-	scl_pin = s->scl;
-	line(sda_pin, true);
-	line(scl_pin, true);
+	i2c_bus_set(s->sda, s->scl);
 	half_bit();
 	say("%s: the bus at rest: sda %u scl %u (MCLK %s)\n", s->name, level_of(sda_pin), level_of(scl_pin),
 	    mclk_ok ? "running" : "NOT running");
@@ -1901,7 +1952,9 @@ static bool
 sensor_table(uint8_t address, const uint8_t *t, unsigned size)
 {
 	unsigned writes = 0, bytes = 0, failed = 0, paused = 0;
+	uint64_t t_start_ns = 0, t_end_ns = 0;
 
+	absolutetime_to_nanoseconds(mach_absolute_time(), &t_start_ns);
 	for (unsigned o = 0; o + 3 <= size;) {
 		if (t[o] == 0xff && t[o + 1] == 0xff) {
 			uint32_t pause = pause_max != 0 && t[o + 2] > pause_max ? pause_max : t[o + 2];
@@ -1923,8 +1976,10 @@ sensor_table(uint8_t address, const uint8_t *t, unsigned size)
 		bytes += t[o + 2];
 		o += 3u + t[o + 2];
 	}
-	say("sensor: table written: %u writes, %u bytes, %u not acknowledged; %u ms of its pauses; I2C half-bit %u us\n", writes,
-	    bytes, failed, paused, i2c_half_us);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &t_end_ns);
+	unsigned total_ms = (unsigned)((t_end_ns - t_start_ns) / 1000000ull);
+	say("sensor: table written: %u writes, %u bytes, %u not acknowledged; %u ms total (%u ms pauses, %u ms i2c); I2C half-bit %u us\n",
+	    writes, bytes, failed, total_ms, paused, total_ms > paused ? total_ms - paused : 0, i2c_half_us);
 	return failed == 0;
 }
 
@@ -1951,10 +2006,7 @@ sensor_up(const struct sensor *s)
 	ms(1);
 	pin_out(s->reset, true);
 	ms(s->reset_ms ? s->reset_ms : 10);
-	sda_pin = s->sda;
-	scl_pin = s->scl;
-	line(sda_pin, true);
-	line(scl_pin, true);
+	i2c_bus_set(s->sda, s->scl);
 	half_bit();
 	return on;
 }

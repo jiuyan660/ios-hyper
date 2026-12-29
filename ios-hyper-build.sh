@@ -129,7 +129,13 @@ step_dyld() {
 	mv "$IOS/dyld-strip.new" "$IOS/dyld-strip"
 }
 
-step_libraries() { bash "$REPO/darwin/userland/inj26.sh"; }
+step_libraries() {
+	# inj26.sh links these two, so they come first: openh264 (screen recording), and redwood (Siri's answers, and the
+	# Apple Account sign-in of the small image)
+	[ -f "$EXT/openh264/prefix/lib/libopenh264.a" ] || bash "$REPO/external/openh264/build.sh"
+	[ -f "$OBJ/redwood_anisetted" ] || bash "$REPO/external/redwood/build.sh"
+	bash "$REPO/darwin/userland/inj26.sh"
+}
 
 step_external() {
 	for r in external/turnip/build.sh external/metal2vulkan/build.sh darwin/userland/metal27.sh external/osmesa/build.sh \

@@ -334,8 +334,35 @@ island(int wait, const char *prefs)
 			}
 		}
 	}
-	island_moved = r == 0 || stale || !had_bool;
-	if (r == 1 && !stale && had_bool && !cell_changed && !pearl_changed && !als_changed && !tier_changed) {
+	/*
+	 * (2026-12-29, popsicle, native iOS AOD) iPhone12,1 lacks native Always-On Display
+	 * capability bits so BacklightServicesHost jumps ActiveOn -> Off directly instead of
+	 * rendering the native dimmed lockscreen/flipbook. Set both paired boolean keys unless
+	 * boot-arg native_aod=0 opts out.
+	 */
+	int aod_changed = 0;
+	{
+		static const char *const aod_names[] = { "DeviceSupportsAlwaysOnDisplay", "DeviceSupportsAlwaysOnTime" };
+		CFStringRef aod_keys[] = { CFSTR("2OOJf1VhaM7NxfRok3HbWQ"), CFSTR("j8/Omm6s1lsmTDFsXjsBfA") };
+		int want = !boot_arg_is("native_aod", "0");
+
+		for (int a = 0; a < 2; a++) {
+			CFStringRef k = aod_keys[a];
+			CFTypeRef have = CFDictionaryGetValue(extra_of(cache), k);
+
+			if (want && have != kCFBooleanTrue) {
+				CFDictionarySetValue(extra_of(cache), k, kCFBooleanTrue);
+				printf("mg_extra: aod: %s -> true in the MobileGestalt cache\n", aod_names[a]);
+				aod_changed = 1;
+			} else if (!want && have != NULL) {
+				CFDictionaryRemoveValue(extra_of(cache), k);
+				printf("mg_extra: aod: native_aod=0: %s taken out of the MobileGestalt cache\n", aod_names[a]);
+				aod_changed = 1;
+			}
+		}
+	}
+	island_moved = r == 0 || stale || !had_bool || aod_changed;
+	if (r == 1 && !stale && had_bool && !cell_changed && !pearl_changed && !als_changed && !tier_changed && !aod_changed) {
 		printf("mg_extra: island: %s is already %lld, DeviceSupportsDynamicIsland already true\n", ISLAND_SUBKEY, model);
 		return 1;
 	}
@@ -348,9 +375,9 @@ island(int wait, const char *prefs)
 		fclose(f);
 	}
 	printf("mg_extra: island: %s %lld -> %lld (iPhone 14 Pro%s), DeviceSupportsDynamicIsland %s -> true, in the MobileGestalt cache"
-	    " (island %s; cellular %d, Face ID %d, light %d, games %d)\n",
+	    " (island %s; cellular %d, Face ID %d, light %d, games %d, aod %d)\n",
 	    ISLAND_SUBKEY, old, model, model == 2796 ? " Max" : "", had_bool ? "true" : "unset",
-	    island_moved ? "changed" : "as it was", cell_changed, pearl_changed, als_changed, tier_changed);
+	    island_moved ? "changed" : "as it was", cell_changed, pearl_changed, als_changed, tier_changed, aod_changed);
 	return 0;
 }
 
@@ -480,6 +507,9 @@ island_boot(int wait)
 		if (pt != NULL && CFGetTypeID(pt) == CFStringGetTypeID()) CFStringGetCString(pt, ptb, sizeof(ptb), kCFStringEncodingUTF8);
 		printf("mg_extra: island-boot: MobileGestalt answers iphone-performance-gaming-tier %s, ProductType %s\n",
 		    MGGetBoolAnswer(CFSTR("iphone-performance-gaming-tier")) ? "TRUE" : "false", ptb);
+		printf("mg_extra: island-boot: MobileGestalt answers DeviceSupportsAlwaysOnDisplay %s, DeviceSupportsAlwaysOnTime %s\n",
+		    MGGetBoolAnswer(CFSTR("DeviceSupportsAlwaysOnDisplay")) ? "TRUE" : "false",
+		    MGGetBoolAnswer(CFSTR("DeviceSupportsAlwaysOnTime")) ? "TRUE" : "false");
 		if (pt != NULL) CFRelease(pt);
 	}
 	return r;

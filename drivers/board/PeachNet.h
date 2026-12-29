@@ -8,6 +8,8 @@ typedef struct {
     PeachControlJoinData join;
     unsigned passphrase_bytes;
     unsigned char passphrase[63];
+    unsigned scan_ssid_bytes;
+    unsigned char scan_ssid[32];
 } PeachNetRequest;
 typedef struct {
     unsigned state, result, security, powered;

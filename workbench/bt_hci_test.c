@@ -143,7 +143,7 @@ vendor_commands(void)
 	static const struct { uint16_t op; uint8_t sub; unsigned data; int first; } cases[] = {
 		{ 0xfd1b, 0, 64, 0x51 }, { 0xfce2, 0x15, 16, 0 }, { 0xfce2, 0x36, 16, 0 }, { 0xfce2, 0x0d, 8, 0 }, { 0xfce2, 0x2d, 4, 0 },
 		{ 0xfce2, 0x05, 1, 0 }, { 0xfce2, 0x0a, 1, 0 }, { 0xfce2, 0x01, 0, 0 }, { 0xfd48, 0, 1, 0 }, { 0xfce9, 0, 0, 0 },
-		{ 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 },
+		{ 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 }, { 0xfe3b, 0, 240, 0 }, { 0xfe47, 0, 240, 0 },
 	};
 	uint8_t c[16];
 

@@ -23,8 +23,8 @@ DROPBEAR=dropbear-2026.94
 DROPBEAR_SHA256=e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81
 DROPBEAR_URL=https://matt.ucc.asn.au/dropbear/releases/$DROPBEAR.tar.bz2
 MKSH=mksh-R59c
-MKSH_SHA256=77ae1665a337f1c48c61d6b961db3e52119b38e58884d1c89684af31f87bc506
-MKSH_URL=http://www.mirbsd.org/MirOS/dist/mir/mksh/$MKSH.tgz
+MKSH_SHA256=f9d437710bc75de84fdd226508f5855a0f7d2d766679a3fff1d2fec803bb8859
+MKSH_URL="https://github.com/MirBSD/mksh/archive/refs/tags/mksh-R59c.tar.gz"
 KEYS=${SSH_KEYS:-$(cd "$IOS_REPO/.." && pwd)/ssh}
 
 W=$XNUDEPS/build/ssh
@@ -37,7 +37,7 @@ fetch() { # fetch URL SHA256 FILE
 	echo "$2  $W/$3" | sha256sum -c --quiet - || { echo "ssh.sh: $3 is not the file this script was written for" >&2; exit 1; }
 }
 fetch "$DROPBEAR_URL" "$DROPBEAR_SHA256" "$DROPBEAR.tar.bz2"
-fetch "$MKSH_URL" "$MKSH_SHA256" "$MKSH.tgz"
+fetch "$MKSH_URL" "$MKSH_SHA256" "$MKSH-github.tgz"     # (its own name: "$MKSH.tgz" may be the mirbsd.org file of an earlier build)
 
 # the cross compiler as configure wants it: one command, the flags with it
 # (the libraries' compiler and linker, env.sh: arm64e through ld64, or arm64 named arm64e by pac_strip)
@@ -82,7 +82,7 @@ done
 # ---- mksh: /hakios/bin/sh -----------------------------------------------------------------------------
 rm -rf "$W/mksh"
 mkdir -p "$W/mksh"
-tar -xzf "$W/$MKSH.tgz" -C "$W/mksh" --strip-components=1
+tar -xzf "$W/$MKSH-github.tgz" -C "$W/mksh" --strip-components=1
 (cd "$W/mksh" && CC="$CROSS" CFLAGS=-O2 TARGET_OS=Darwin sh Build.sh -r > build.log 2>&1) || { tail -20 "$W/mksh/build.log" >&2; exit 1; }
 pac_strip "$W/mksh/mksh" "$OBJ/sh"
 

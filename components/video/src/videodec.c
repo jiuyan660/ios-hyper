@@ -723,6 +723,92 @@ ffmpeg_log(void *avcl, int level, const char *format, va_list ap)
  * +[AVURLAsset isPlayableExtendedMIMEType:] hook, opt-in by /private/var/tmp/opus-hide) is gone: Safari's silent video was
  * the realtime clamp (kernel thread_policy.c, 12-04), not Opus. Old code: videodec.c.before-opusclean-1208.
  */
+/*
+ * Register Apple's built-in software HEVC encoder (VCPHEVC.videocodec) inside videocodecd so
+ * VTTileCompressionSession / PhotosFormats wallpaper export ('hvc1') succeeds instead of failing
+ * with kVTCouldNotFindVideoEncoderErr (-12908) / -12782 (same model as inject_media.c).
+ */
+static void
+register_hevc_encoder(void)
+{
+	void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
+	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
+	void *create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
+	int (*register_encoder)(uint32_t, CFDictionaryRef, void *) = vt != NULL ? dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
+
+	if (create == NULL || register_encoder == NULL) {
+		say("no software HEVC encoder to register (%s)", codec == NULL ? "no VCPHEVC.videocodec" :
+		    create == NULL ? "no HEVCVideoEncoder_CreateInstance" : "missing VTRegisterVideoEncoderWithInfo");
+		return;
+	}
+	CFStringRef *name_key = dlsym(vt, "kVTVideoEncoder_EncoderNameKey");
+	CFStringRef *hw_key = dlsym(vt, "kVTVideoEncoder_IsHardwareAccelerated");
+	CFStringRef *sandbox_key = dlsym(vt, "kVTVideoEncoder_AllowSandboxedEncode");
+	CFStringRef *profiles_key = dlsym(vt, "kVTVideoEncoderInfo_SupportedProfileArray");
+	CFStringRef *rating_key = dlsym(vt, "kVTVideoEncoder_Rating");
+	CFStringRef *list_id_key = dlsym(vt, "kVTVideoEncoderList_EncoderID");
+	CFStringRef *list_name_key = dlsym(vt, "kVTVideoEncoderList_EncoderName");
+	CFStringRef *list_hw_key = dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated");
+
+	CFMutableDictionaryRef info = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (info == NULL) {
+		say("no memory for VCPHEVC encoder info");
+		return;
+	}
+	/* Contract keys verified on K90/23G90 VTRegisterVideoEncoderWithInfo; keep List_* fallbacks if absent. */
+	CFDictionarySetValue(info, CFSTR("CMClassImplementationID"), CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"));
+	if (list_id_key != NULL && *list_id_key != NULL) {
+		CFDictionarySetValue(info, *list_id_key, CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"));
+	}
+	if (name_key != NULL && *name_key != NULL) {
+		CFDictionarySetValue(info, *name_key, CFSTR("HEVC (VCPHEVC, software)"));
+	} else if (list_name_key != NULL && *list_name_key != NULL) {
+		CFDictionarySetValue(info, *list_name_key, CFSTR("HEVC (VCPHEVC, software)"));
+	}
+	if (hw_key != NULL && *hw_key != NULL) {
+		CFDictionarySetValue(info, *hw_key, kCFBooleanFalse);
+	} else if (list_hw_key != NULL && *list_hw_key != NULL) {
+		CFDictionarySetValue(info, *list_hw_key, kCFBooleanFalse);
+	}
+	if (sandbox_key != NULL && *sandbox_key != NULL) {
+		CFDictionarySetValue(info, *sandbox_key, kCFBooleanTrue);
+	}
+	if (rating_key != NULL && *rating_key != NULL) {
+		int32_t rating = 100;
+		CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rating);
+		if (n != NULL) {
+			CFDictionarySetValue(info, *rating_key, n);
+			CFRelease(n);
+		}
+	}
+	int has_profiles = 0;
+	if (profiles_key != NULL && *profiles_key != NULL) {
+		static const int32_t idcs[3] = { 1, 2, 3 }; /* Main, Main10, MainStill */
+		CFNumberRef nums[3] = { NULL, NULL, NULL };
+		bool ok = true;
+		for (int i = 0; i < 3; i++) {
+			nums[i] = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &idcs[i]);
+			if (nums[i] == NULL) ok = false;
+		}
+		if (ok) {
+			CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, (const void **)nums, 3, &kCFTypeArrayCallBacks);
+			if (arr != NULL) {
+				CFDictionarySetValue(info, *profiles_key, arr);
+				CFRelease(arr);
+				has_profiles = 1;
+			}
+		}
+		for (int i = 0; i < 3; i++) {
+			if (nums[i] != NULL) CFRelease(nums[i]);
+		}
+	}
+	int status = register_encoder('hvc1', info, create);
+	CFRelease(info);
+	say("registered software HEVC encoder (VCPHEVC.videocodec) for 'hvc1' (%d, sandbox=%d rating=%d profiles=%d)",
+	    status, (sandbox_key && *sandbox_key) ? 1 : 0, (rating_key && *rating_key) ? 1 : 0, has_profiles);
+}
+
 __attribute__((constructor)) static void
 start(void)
 {
@@ -746,6 +832,9 @@ start(void)
 
 	say("registered avc1 %d, hvc1 %d, hev1 %d, vp09 %d, av01 %d (hw_iris=%d, sw fallback active)",
 	    (int)h264, (int)hevc, (int)hev1, (int)vp9, (int)av1, hw_iris ? 1 : 0);
+	if (strcmp(me, "videocodecd") == 0) {
+		register_hevc_encoder();
+	}
 	if (strcmp(me, "assetsd") == 0) {
 		photos_save_start();   /* screen recordings into Photos (photos_save.c) */
 	}

@@ -7,8 +7,8 @@
 #   $OBJ/redwood_anisetted       the device anisette server on 127.0.0.1:6969 that sapd reads (nx789j
 #                                userland/redwood_anisetted.mm), with apple-auth and Mbed-TLS
 #
-# Sources (fetched): https://github.com/GIT-LINCC/nx789j-hakios-ios26 at 2399474 (its userland/); apple-auth v0.1.3
-# 98c862f (MIT) with nx789j's own patches/apple-auth-store-v1-md.patch (adds the uint64 store_dsid
+# Sources (fetched): https://github.com/GIT-LINCC/nx789j-hakios-ios26 at 64426ec (its userland/, with nx789j-ios27.patch); apple-auth v0.1.6
+# e8d4002 (MIT) with nx789j's own patches/apple-auth-store-v1-md.patch (adds the uint64 store_dsid
 # ProvisioningSession constructor redwood_anisetted uses); Mbed-TLS v3.6.2 (Apache-2.0 OR GPL-2.0-or-later), its
 # release tarball, which carries the generated sources a git checkout does not. Nothing of these projects is kept
 # here. redwood_fpdec needs, on the phone, a FairPlay credential the owner makes once (see the guide); redwood_anisetted

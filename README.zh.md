@@ -19,6 +19,10 @@
 > 写明你的澎湃OS 完整版本号（设置 > 我的设备）以及卡在哪一步：脚本报错（附上报错文字）、没有出现启动菜单、出现菜单但 iOS
 > 启动不了，或者直接回到了澎湃OS。
 
+> **警告（Apple 账户）：** 登录时使用的是虚构的设备信息，而不是真实 Apple 设备的信息，Apple 可能会因此锁定账户。设置好 App 解密后，
+> 从 App Store 下载时还可能自动把手机授权为你账户下的一台电脑，而每个账户最多只能授权五台。如果另外加入可选的签名服务
+> （`redwood_nacd`），它会向 Apple 自称是一台 Mac。请使用你能承受失去的 Apple 账户，风险自负。
+
 ## 从这里开始
 
 **[分步指南](Documentation/ios-hyper-guide.md)**（目前只有英文版）：需要准备什么、如何构建、如何安装、如何撤销。
@@ -68,7 +72,7 @@ echo "PHONE_PULL=$HOME/ios-hyper-phone"              >> ios-hyper.conf
 | 视频 | 通过软件解码（FFmpeg）播放 H.264 和 HEVC 视频 |
 | 文件 | “文件” App，支持持久存储（“我的 iPhone”）和“最近删除” |
 | App | 已解密的 IPA 可直接安装：在主屏幕编辑模式（图标抖动时）中有安装选项 |
-| Siri | 用语音提问，Siri 会语音回答；采用 iOS 27 的新外观：屏幕边缘的光效和“设置”中的新 Siri 页面 |
+| Siri | 用语音提问，Siri 会语音回答，还能打开 App、设置计时器和闹钟；采用 iOS 27 的新外观：屏幕边缘的光效和“设置”中的新 Siri 页面 |
 | App Store | Apple 官方的 App Store，直接在手机上使用：在 Apple 自己的页面登录，用你的 Apple 账户获取、安装和更新 App。已拥有的 App 会显示云朵按钮。首次下载时需要再登录一次；受保护的 App 使用你自己的解密密钥打开（见[指南](Documentation/appleid-setup-guide.md)） |
 | iCloud | 直接在手机上，通过 Apple 自己的登录页面登录你的 Apple 账户。同步（备忘录、照片）尚不可用 |
 

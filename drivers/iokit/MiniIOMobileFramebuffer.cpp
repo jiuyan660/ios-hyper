@@ -1450,6 +1450,7 @@ struct RowJob {
 	bool            toPanel;                /* (fb_one) each stripe drawn goes to the panel's memory at once */
 	const uint8_t * chroma;                 /* a two-plane layer (drawYUV()): its chroma, `pixels` its luma; NULL: four bytes a pixel */
 	uint32_t        chromaStride, chromaHeight;
+	bool            yuvVideo;               /* true: '420v' video range; false: '420f' full range (NEON fast path) */
 	volatile uint32_t next;                 /* the next stripe nobody has taken yet (no readout to keep ahead of) */
 	/* (fb_same) */
 	bool            compare;                /* this job compares the picture with fSame, a block a turn, and draws nothing */
@@ -1602,9 +1603,32 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			/* not scaled at all */
 			if (job->over) {
 				const uint32_t * row = (const uint32_t *) (pixels + (size_t) (sy + y - py0) * stride) + sx;
+				uint32_t * dst = to + px0;
+				int32_t x = 0;
 
-				for (int32_t x = 0; x < sw; x++) {
-					to[px0 + x] = over(row[x], to[px0 + x]);
+				if (gNeon) {
+					uint32x4_t amask = vdupq_n_u32(0xff000000u);
+
+					for (; x + 4 <= sw; x += 4) {
+						uint32x4_t sv = vld1q_u32(row + x);
+
+						if (vmaxvq_u32(sv) == 0) {
+							continue;
+						}
+						uint8x16_t out4 = vreinterpretq_u8_u32(sv);
+
+						if (vminvq_u32(vandq_u32(sv, amask)) != 0xff000000u) {
+							out4 = over4(out4, vreinterpretq_u8_u32(vld1q_u32(dst + x)));
+						}
+						vst1q_u32(dst + x, vreinterpretq_u32_u8(out4));
+					}
+				}
+				for (; x < sw; x++) {
+					uint32_t sv = row[x];
+
+					if (sv != 0) {
+						dst[x] = over(sv, dst[x]);
+					}
 				}
 				continue;
 			}
@@ -1629,8 +1653,15 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 					uint8x16_t w = vdupq_n_u8((uint8_t) weight);
 
 					for (; c + 4 <= last + 1; c += 4) {
-						vst1q_u32(mixed + c, vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(vld1q_u32(upper + c)),
-						    vreinterpretq_u8_u32(vld1q_u32(lower + c)), w)));
+						uint32x4_t ua = vld1q_u32(upper + c);
+						uint32x4_t la = vld1q_u32(lower + c);
+
+						if (vmaxvq_u32(veorq_u32(ua, la)) == 0) {
+							vst1q_u32(mixed + c, ua);
+						} else {
+							vst1q_u32(mixed + c, vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(ua),
+							    vreinterpretq_u8_u32(la), w)));
+						}
 					}
 				}
 				for (; c <= last; c++) {
@@ -1676,7 +1707,14 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				eight.val[1] = vreinterpretq_u8_u32(vld1q_u32(from + g->first + 4));
 				value = blend4(vqtbl2q_u8(eight, vld1q_u8(g->left)), vqtbl2q_u8(eight, vld1q_u8(g->right)), vld1q_u8(g->weight));
 				if (job->over) {
-					value = over4(value, vreinterpretq_u8_u32(vld1q_u32(out + i)));
+					uint32x4_t v32 = vreinterpretq_u32_u8(value);
+
+					if (vmaxvq_u32(v32) == 0) {
+						continue;       /* transparent hole (e.g. Camera overlay): avoid dst read+write */
+					}
+					if (vminvq_u32(vandq_u32(v32, vdupq_n_u32(0xff000000u))) != 0xff000000u) {
+						value = over4(value, vreinterpretq_u8_u32(vld1q_u32(out + i)));
+					}
 				}
 				vst1q_u32(out + i, vreinterpretq_u32_u8(value));
 			}
@@ -1684,11 +1722,21 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				uint32_t c = column[i], w = weights[i], a = from[c];
 				uint32_t value = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
 
-				out[i] = job->over ? over(value, out[i]) : value;
+				if (job->over) {
+					if (value != 0) {
+						out[i] = over(value, out[i]);
+					}
+				} else {
+					out[i] = value;
+				}
 			}
 		} else if (job->over) {
 			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = over(from[fColumn[x]], to[x]);
+				uint32_t value = from[fColumn[x]];
+
+				if (value != 0) {
+					to[x] = over(value, to[x]);
+				}
 			}
 		} else {
 			for (int32_t x = cx0; x < cx1; x++) {
@@ -1706,15 +1754,70 @@ void
 IOMobileFramebuffer::drawYUVRows(const RowJob * job, int32_t y0, int32_t y1)
 {
 	bool timely = scanWaitRows(y0 > 0 ? y0 : 0, y1, job->target);
+	uint8_t * base = fBackBuffer ? fBackBuffer : fBase;
+	const bool canReuse = fBackBuffer != NULL && job->cx1 > job->cx0;
+	const size_t rowCopyBytes = (size_t) (job->cx1 - job->cx0) * 4;
+	const bool useNeon = gNeon && !job->yuvVideo;
+	int32_t prevRow = -1;
+	const uint32_t * prevTo = NULL;
 
 	for (int32_t y = y0; y < y1; y++) {
 		const int32_t row = job->sy + (int32_t) ((int64_t) (y - job->py0) * job->sh / (job->py1 - job->py0));
+		uint32_t * to = (uint32_t *) (base + (size_t) y * fRowBytes);
+
+		/* Scaled preview/video repeats ~26%+ of source rows: copy converted BGRA row directly from cached backbuffer. */
+		if (canReuse && row == prevRow && prevTo != NULL) {
+			memcpy(to + job->cx0, prevTo + job->cx0, rowCopyBytes);
+			continue;
+		}
 		const uint8_t * yl = job->pixels + (size_t) row * job->stride;
 		const uint8_t * cl = job->chroma + (size_t) (row / 2 < (int32_t) job->chromaHeight ? row / 2 :
 		    (int32_t) job->chromaHeight - 1) * job->chromaStride;
-		uint32_t * to = (uint32_t *) ((fBackBuffer ? fBackBuffer : fBase) + (size_t) y * fRowBytes);
+		int32_t x = job->cx0;
 
-		for (int32_t x = job->cx0; x < job->cx1; x++) {
+		if (useNeon) {
+			const int16x8_t c128 = vdupq_n_s16(128);
+			const uint8x8_t a255 = vdup_n_u8(255);
+
+			for (; x + 8 <= job->cx1; x += 8) {
+				uint8_t ys[8], cbs[8], crs[8];
+
+				for (int k = 0; k < 8; k++) {
+					const uint32_t at = fColumn[x + k];
+					const uint8_t * c = cl + (at >> 16);
+
+					ys[k] = yl[at & 0xffff];
+					cbs[k] = c[0];
+					crs[k] = c[1];
+				}
+				const int16x8_t y16 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(ys)));
+				const int16x8_t cb16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cbs))), c128);
+				const int16x8_t cr16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(crs))), c128);
+
+				const int32x4_t y_lo = vmovl_s16(vget_low_s16(y16));
+				const int32x4_t y_hi = vmovl_high_s16(y16);
+				const int32x4_t cb_lo = vmovl_s16(vget_low_s16(cb16));
+				const int32x4_t cb_hi = vmovl_high_s16(cb16);
+				const int32x4_t cr_lo = vmovl_s16(vget_low_s16(cr16));
+				const int32x4_t cr_hi = vmovl_high_s16(cr16);
+
+				/* Exact match to drawYUV() full-range BT.601 tables: 359*Cr>>8, (88*Cb+183*Cr)>>8, 454*Cb>>8 */
+				const int32x4_t r_lo = vaddq_s32(y_lo, vshrq_n_s32(vmulq_n_s32(cr_lo, 359), 8));
+				const int32x4_t r_hi = vaddq_s32(y_hi, vshrq_n_s32(vmulq_n_s32(cr_hi, 359), 8));
+				const int32x4_t g_lo = vsubq_s32(y_lo, vshrq_n_s32(vaddq_s32(vmulq_n_s32(cb_lo, 88), vmulq_n_s32(cr_lo, 183)), 8));
+				const int32x4_t g_hi = vsubq_s32(y_hi, vshrq_n_s32(vaddq_s32(vmulq_n_s32(cb_hi, 88), vmulq_n_s32(cr_hi, 183)), 8));
+				const int32x4_t b_lo = vaddq_s32(y_lo, vshrq_n_s32(vmulq_n_s32(cb_lo, 454), 8));
+				const int32x4_t b_hi = vaddq_s32(y_hi, vshrq_n_s32(vmulq_n_s32(cb_hi, 454), 8));
+
+				uint8x8x4_t bgra;
+				bgra.val[0] = vqmovun_s16(vcombine_s16(vqmovn_s32(b_lo), vqmovn_s32(b_hi)));
+				bgra.val[1] = vqmovun_s16(vcombine_s16(vqmovn_s32(g_lo), vqmovn_s32(g_hi)));
+				bgra.val[2] = vqmovun_s16(vcombine_s16(vqmovn_s32(r_lo), vqmovn_s32(r_hi)));
+				bgra.val[3] = a255;
+				vst4_u8((uint8_t *) (to + x), bgra);
+			}
+		}
+		for (; x < job->cx1; x++) {
 			const uint32_t at = fColumn[x];
 			const uint8_t * c = cl + (at >> 16);
 			const int32_t yv = fYUVLuma[yl[at & 0xffff]];
@@ -1727,6 +1830,8 @@ IOMobileFramebuffer::drawYUVRows(const RowJob * job, int32_t y0, int32_t y1)
 			b = b < 0 ? 0 : b > 255 ? 255 : b;
 			to[x] = 0xff000000u | (uint32_t) r << 16 | (uint32_t) g << 8 | (uint32_t) b;
 		}
+		prevRow = row;
+		prevTo = to;
 	}
 	if (!timely || !scanInTime(y0 > 0 ? y0 : 0, job->target)) {
 		__atomic_fetch_add(&fScanLate, 1, __ATOMIC_RELAXED);
@@ -2164,6 +2269,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 	job.chroma = base + chroma->offset;
 	job.chromaStride = chroma->bytesPerRow;
 	job.chromaHeight = chroma->height;
+	job.yuvVideo = video;
 	job.sy = sy;
 	job.sh = sh;
 	job.py0 = py0;

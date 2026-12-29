@@ -1541,8 +1541,24 @@ static BOOL is_slot2_ctx(id context);
 @public
 	id real;
 	BOOL sync;           /* from a synchronous proxy getter: the caller waits for the completion inline */
+	void (^errHandler)(NSError *);
 }
 @end
+
+static void ct_error_seen(NSError *e);
+
+static NSError *
+ct_no_commcenter_error(void)
+{
+	static NSError *cached;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		cached = [[NSError alloc] initWithDomain:NSCocoaErrorDomain
+		                                    code:4099
+		                                userInfo:@{ @"NSDebugDescription": @"CommCenter disabled (hakios fast-fail)" }];
+	});
+	return cached;
+}
 
 @implementation HakiosFakeCommCenter
 
@@ -1726,16 +1742,39 @@ answer_error_only(NSInvocation *inv, BOOL sync)
 			say("CommCenter request %d: %s %.300s", told, request != nil ? object_getClassName(request) : "nil",
 			    [[request description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String ?: "");
 		}
+	} else if (strstr(name, "Selector") != NULL || strstr(name, "selector") != NULL ||
+	    strcmp(name, "ping:") == 0 || strstr(name, "registerForNotifications") != NULL) {
+		/* (2026-12-27) Fast-succeed selector/notification registration to stop 300+ Code=4099 reconnect storms */
+		answered = answer_error_only(inv, sync);
 	}
 	@synchronized (ct_seen) {
 		NSString *key = @(name);
 		if (![ct_seen containsObject:key]) {
 			[ct_seen addObject:key];
-			say("CommCenter asked %s (%s)%s", name, inv.methodSignature ? "signature" : "?", answered ? ": ANSWERED here" : "");
+			say("CommCenter asked %s (%s)%s", name, inv.methodSignature ? "signature" : "?",
+			    answered ? ": ANSWERED here" : ": fast-failed (no CommCenter)");
 		}
 	}
 	if (!answered) {
-		[inv invokeWithTarget:real];
+		/*
+		 * (2026-12-27) CommCenter does not run on this device. Forwarding unanswered calls to the real
+		 * NSXPCConnection proxy activates com.apple.commcenter.coretelephony.xpc, blocks synchronous callers
+		 * waiting for launchd invalidation, and triggers repeated selector re-registration storms (Code=4099).
+		 * Fast-fail directly through the caller's type-safe errorHandler(NSError *) instead.
+		 */
+		NSError *err = ct_no_commcenter_error();
+		ct_error_seen(err);
+		if (errHandler != nil) {
+			if (sync) {
+				errHandler(err);
+			} else {
+				void (^later)(NSError *) = [errHandler copy];
+				dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+					later(err);
+					[later release];
+				});
+			}
+		}
 	}
 }
 
@@ -1746,6 +1785,7 @@ answer_error_only(NSInvocation *inv, BOOL sync)
 
 - (void)dealloc
 {
+	[errHandler release];
 	[real release];
 	[super dealloc];
 }
@@ -1753,12 +1793,13 @@ answer_error_only(NSInvocation *inv, BOOL sync)
 @end
 
 static id
-wrap_proxy(id proxy, BOOL sync)
+wrap_proxy(id proxy, BOOL sync, id handler)
 {
 	if (proxy == nil) return nil;
 	HakiosFakeCommCenter *f = [HakiosFakeCommCenter alloc];
 	f->real = [proxy retain];
 	f->sync = sync;
+	f->errHandler = handler != nil ? [handler copy] : nil;
 	return [f autorelease];
 }
 
@@ -1799,15 +1840,39 @@ wrap_handler(id handler)
 }
 
 static id (*orig_proxy1)(id, SEL, id);
-static id my_proxy1(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy1(self, _cmd, wrap_handler(handler)), NO); }
+static id my_proxy1(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy1(self, _cmd, wrap_handler(handler)), NO, handler); }
 static id (*orig_proxy2)(id, SEL, id);
-static id my_proxy2(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy2(self, _cmd, wrap_handler(handler)), YES); }
+static id my_proxy2(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy2(self, _cmd, wrap_handler(handler)), YES, handler); }
 static id (*orig_proxy3)(id, SEL, id);
-static id my_proxy3(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy3(self, _cmd, wrap_handler(handler)), YES); }
+static id my_proxy3(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy3(self, _cmd, wrap_handler(handler)), YES, handler); }
 static id (*orig_proxy4)(id, SEL, id, id);
-static id my_proxy4(id self, SEL _cmd, id queue, id handler) { return wrap_proxy(orig_proxy4(self, _cmd, queue, wrap_handler(handler)), NO); }
+static id my_proxy4(id self, SEL _cmd, id queue, id handler) { return wrap_proxy(orig_proxy4(self, _cmd, queue, wrap_handler(handler)), NO, handler); }
 
-static BOOL done_ct;
+static id (*orig_mux_proxy1)(id, SEL, id);
+static id my_mux_proxy1(id self, SEL _cmd, id handler) { return wrap_proxy(orig_mux_proxy1(self, _cmd, wrap_handler(handler)), NO, handler); }
+static id (*orig_mux_proxy2)(id, SEL, id);
+static id my_mux_proxy2(id self, SEL _cmd, id handler) { return wrap_proxy(orig_mux_proxy2(self, _cmd, wrap_handler(handler)), YES, handler); }
+static id (*orig_mux_proxy3)(id, SEL, id);
+static id my_mux_proxy3(id self, SEL _cmd, id handler) { return wrap_proxy(orig_mux_proxy3(self, _cmd, wrap_handler(handler)), YES, handler); }
+static id (*orig_mux_proxy4)(id, SEL, id, id);
+static id my_mux_proxy4(id self, SEL _cmd, id queue, id handler) { return wrap_proxy(orig_mux_proxy4(self, _cmd, queue, wrap_handler(handler)), NO, handler); }
+
+static void
+my_carrier_space_caps(id self, SEL _cmd, void (^completion)(id, NSError *))
+{
+	(void)self;
+	(void)_cmd;
+	if (completion != nil) {
+		void (^later)(id, NSError *) = [completion copy];
+		NSError *err = ct_no_commcenter_error();
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(nil, err);
+			[later release];
+		});
+	}
+}
+
+static BOOL done_ct, done_ct_mux, done_carrier_space;
 
 static void
 hook_ct(Class cls)
@@ -1816,6 +1881,15 @@ hook_ct(Class cls)
 	hook_one(cls, "synchronousProxyWithErrorHandler:", "@24@0:8@?16", (IMP)my_proxy2, (IMP *)&orig_proxy2);
 	hook_one(cls, "proxyWithErrorHandler_sync:", "@24@0:8@?16", (IMP)my_proxy3, (IMP *)&orig_proxy3);
 	hook_one(cls, "proxyWithQueue:errorHandler:", "@32@0:8@16@?24", (IMP)my_proxy4, (IMP *)&orig_proxy4);
+}
+
+static void
+hook_ct_mux(Class cls)
+{
+	hook_one(cls, "proxyWithErrorHandler:", "@24@0:8@?16", (IMP)my_mux_proxy1, (IMP *)&orig_mux_proxy1);
+	hook_one(cls, "synchronousProxyWithErrorHandler:", "@24@0:8@?16", (IMP)my_mux_proxy2, (IMP *)&orig_mux_proxy2);
+	hook_one(cls, "proxyWithErrorHandler_sync:", "@24@0:8@?16", (IMP)my_mux_proxy3, (IMP *)&orig_mux_proxy3);
+	hook_one(cls, "proxyWithQueue:errorHandler:", "@32@0:8@16@?24", (IMP)my_mux_proxy4, (IMP *)&orig_mux_proxy4);
 }
 
 static BOOL done_tether, done_usage, done_cache, done_list, done_spec, done_detail, done_pref;
@@ -2754,6 +2828,20 @@ try_hooks(void)
 			hook_operator_name(cls);
 		}
 	}
+	if (!done_ct_mux) {
+		Class mux = objc_getClass("CoreTelephonyClientMux");
+		if (mux != Nil) {
+			done_ct_mux = YES;
+			hook_ct_mux(mux);
+		}
+	}
+	if (!done_carrier_space) {
+		Class csc = objc_getClass("CTCarrierSpaceClient");
+		if (csc != Nil) {
+			done_carrier_space = YES;
+			hook_one(csc, "getCapabilities:", "v24@0:8@?16", (IMP)my_carrier_space_caps, NULL);
+		}
+	}
 	if (!done_caps) {
 		Class cls = objc_getClass("PSCapabilityManager");
 		if (cls != Nil) {
@@ -3113,7 +3201,46 @@ statusbar_republish(void)
 		return;
 	}
 	sysctlbyname("kern.hakios.cellular_up", &up, &k, NULL, 0);
-	if (!up) {
+	if (up == 0) {
+		return;
+	}
+	if ((kernel_mode() & MODE_AIRPLANE) != 0) {
+		if (publisher == nil) {
+			publisher = [[pub_cls alloc] init];
+		}
+		if (publisher != nil) {
+			BOOL has_sec = class_respondsToSelector(objc_getClass("STStatusBarData"), sel_registerName("secondaryCellularEntry"));
+			id disabled = nil;
+			SEL dis_sel = sel_registerName("disabledEntry");
+			if ([entry_cls respondsToSelector:dis_sel]) {
+				disabled = ((id (*)(Class, SEL))objc_msgSend)(entry_cls, dis_sel);
+			} else {
+				disabled = orig_cell_entry(entry_cls, cell_entry_sel, 0, @"", nil, nil, NO, NO, NO, NO, NO, 0, NO, 0, 0, NO);
+			}
+			if (disabled != nil) [disabled retain];
+			id clear = [[^(id data) {
+				SEL set = sel_registerName("setEntry:forKey:");
+				SEL set_c = sel_registerName("setCellularEntry:");
+				SEL set_sc = sel_registerName("setSecondaryCellularEntry:");
+				if (data != nil) {
+					if ([data respondsToSelector:set]) {
+						((void (*)(id, SEL, id, id))objc_msgSend)(data, set, disabled, @"cellularEntry");
+						if (has_sec) {
+							((void (*)(id, SEL, id, id))objc_msgSend)(data, set, disabled, @"secondaryCellularEntry");
+						}
+					}
+					if ([data respondsToSelector:set_c]) {
+						((void (*)(id, SEL, id))objc_msgSend)(data, set_c, disabled);
+					}
+					if (has_sec && [data respondsToSelector:set_sc]) {
+						((void (*)(id, SEL, id))objc_msgSend)(data, set_sc, disabled);
+					}
+				}
+				if (disabled != nil) [disabled release];
+			} copy] autorelease];
+			((void (*)(id, SEL, id))objc_msgSend)(publisher, sel_registerName("updateDataWithBlock:"), clear);
+			say("status bar: airplane mode on -> disabled cellular/secondaryCellular entries (disabled=%p)", disabled);
+		}
 		return;
 	}
 	k = sizeof(int); sysctlbyname("kern.hakios.cellular_registered", &registered, &k, NULL, 0);

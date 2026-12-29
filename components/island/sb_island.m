@@ -30,22 +30,36 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <os/log.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+static os_log_t
+get_island_log(void)
+{
+	static os_log_t log;
+	if (log == NULL) {
+		log = os_log_create("com.hakios.island", "island");
+	}
+	return log;
+}
+
 static void
 say(const char *format, ...)
 {
-	char line[300];
+	char line[360];
 	int n = snprintf(line, sizeof(line), "hakios-island: ");
 	va_list ap;
 
 	va_start(ap, format);
 	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
 	va_end(ap);
+	if (n < 0) return;
 	if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
+	os_log(get_island_log(), "%{public}s", line);
 	line[n++] = '\n';
 	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	if (fd >= 0) {
@@ -78,8 +92,37 @@ static BOOL island_line_hidden = YES, island_curtain_hidden = NO;
 static CGFloat pill_width = 125.5, pill_height = 37.5, pill_y = 8.5; /* 2026-12-26: 8.5 pt (moved down 1.0 pt from 7.5) */
 static BOOL pill_hidden = NO, pill_fixed = NO;
 static BOOL island_in_captures = NO;
+static BOOL siri_active = NO;
+static CGFloat prominent_scale_cap = 2.00; /* ~251 pt width (compact yet keeps trailing charging bolt visible) */
 static UIView *pill_view;
 static UIWindow *pill_window;
+static NSHashTable *busy_islands;
+
+static void
+update_pill_visibility(const char *why, CGSize size)
+{
+	static int told;
+	if (pill_view == nil) {
+		return;
+	}
+	BOOL any = siri_active;
+	if (!any && busy_islands != nil) {
+		for (UIView *v in busy_islands.allObjects) {
+			if (v.window != nil && !v.hidden && (v.bounds.size.width > 130 || v.bounds.size.height > 39)) {
+				any = YES;
+			} else {
+				[busy_islands removeObject:v];
+			}
+		}
+	}
+	if (pill_view.hidden != any) {
+		pill_view.hidden = any;
+		if (told < 20) {
+			told++;
+			say("pill %s (%s, %.1f x %.1f)", any ? "hidden" : "back", why, size.width, size.height);
+		}
+	}
+}
 
 static void
 load_settings(void)
@@ -103,6 +146,9 @@ load_settings(void)
 	if (p[@"pillY"] != nil) { pill_y = [p[@"pillY"] floatValue]; pill_fixed = YES; }
 	if (p[@"pillHidden"] != nil) pill_hidden = [p[@"pillHidden"] boolValue];
 	if (p[@"shownInCaptures"] != nil) island_in_captures = [p[@"shownInCaptures"] boolValue];
+	if (p[@"prominentScale"] != nil && [p[@"prominentScale"] floatValue] >= 1.2) {
+		prominent_scale_cap = [p[@"prominentScale"] floatValue];
+	}
 	say("settings from com.ioshyper.island.plist");
 }
 
@@ -156,11 +202,39 @@ my_window_level(UIWindow *self, SEL cmd)
 }
 
 static void
+scan_wide_aperture_views(UIView *v, UIWindow *win, int depth, int *diag_left)
+{
+	if (*diag_left <= 0 || v.hidden || v.alpha <= 0.01) {
+		return;
+	}
+	CGRect sr = [v convertRect:v.bounds toCoordinateSpace:win.screen.coordinateSpace];
+	if (sr.origin.y > -20 && sr.origin.y < 110 && sr.size.width > 190.0 && sr.size.height > 18.0 && sr.size.height < 120.0) {
+		const char *cn = object_getClassName(v);
+		if (strncmp(cn, "UIWindow", 8) != 0 && strcmp(cn, "SBSystemApertureWindow") != 0 &&
+		    strstr(cn, "Root") == NULL && strstr(cn, "Passthrough") == NULL &&
+		    strstr(cn, "PassThrough") == NULL && strstr(cn, "HitTest") == NULL) {
+			(*diag_left)--;
+			say("wide view: %s %.1f x %.1f (bounds %.1f x %.1f) at %.1f,%.1f",
+			    cn, sr.size.width, sr.size.height, v.bounds.size.width, v.bounds.size.height, sr.origin.x, sr.origin.y);
+		}
+	}
+	if (depth < 8 && *diag_left > 0) {
+		for (UIView *sub in v.subviews) {
+			scan_wide_aperture_views(sub, win, depth + 1, diag_left);
+		}
+	}
+}
+
+static void
 my_window_layout(UIWindow *self, SEL cmd)
 {
 	self.transform = CGAffineTransformMakeScale(island_scale, island_scale);
 	((void (*)(id, SEL))orig_window_layout)(self, cmd);
 	leave_out_of_captures(self, "the island's window");
+	static int win_wide_diag = 16;
+	if (win_wide_diag > 0 && self.rootViewController.view != nil) {
+		scan_wide_aperture_views(self.rootViewController.view, self, 0, &win_wide_diag);
+	}
 	/*
 	 * (12-21) Under the LOWEST of SpringBoard's aperture windows: it has more than one, at different levels, and the pill
 	 * once took its level from whichever laid itself out last -- then it lay over the island and hid what the island showed
@@ -347,39 +421,168 @@ seen_alpha(UIView *v)
 static void
 pill_while_busy(UIView *self, CGSize size)
 {
-	static NSHashTable *busy;
-	static int told;
-	BOOL any = NO;
-
 	if (pill_view == nil || self.window == nil) {
 		return;
 	}
-	if (busy == nil) {
-		busy = [NSHashTable weakObjectsHashTable];
+	if (busy_islands == nil) {
+		busy_islands = [NSHashTable weakObjectsHashTable];
 	}
 	CGRect r = [self convertRect:self.bounds toCoordinateSpace:self.window.screen.coordinateSpace];
 	CGFloat W = self.window.screen.bounds.size.width;
-	BOOL at_top = r.origin.y > -18 && r.origin.y < 40 && fabs(CGRectGetMidX(r) - W / 2) < 40;
+	/* Widened vertical/horizontal tolerance so shifted islands (e.g. Siri / Apple Intelligence) also hide the static pill. */
+	BOOL at_top = r.origin.y > -32 && r.origin.y < 80 && fabs(CGRectGetMidX(r) - W / 2) < 80;
 
-	if (on_screen(self) && at_top && (size.width > 140 || size.height > 40)) {
-		[busy addObject:self];
+	if (on_screen(self) && at_top && (size.width > 130 || size.height > 39)) {
+		[busy_islands addObject:self];
 	} else {
-		[busy removeObject:self];
+		[busy_islands removeObject:self];
 	}
-	for (UIView *v in busy.allObjects) {
-		if (on_screen(v) && (v.bounds.size.width > 140 || v.bounds.size.height > 40)) {
-			any = YES;
-		} else {
-			[busy removeObject:v];
+	update_pill_visibility(siri_active ? "siri active" : "island busy", size);
+}
+
+static BOOL
+subtree_is_charging(UIView *v, int depth)
+{
+	const char *n = object_getClassName(v);
+	if (n != NULL && (strstr(n, "Battery") != NULL || strstr(n, "Charging") != NULL ||
+	    strstr(n, "Charge") != NULL || strstr(n, "Wireless") != NULL ||
+	    strstr(n, "MagSafe") != NULL || strstr(n, "PowerIndicator") != NULL ||
+	    strstr(n, "Power") != NULL || strstr(n, "Bolt") != NULL ||
+	    strstr(n, "Zap") != NULL || strstr(n, "Coil") != NULL)) {
+		return YES;
+	}
+	if (depth < 12) {
+		for (UIView *sub in v.subviews) {
+			if (!sub.hidden && sub.alpha > 0.01 && subtree_is_charging(sub, depth + 1)) {
+				return YES;
+			}
 		}
 	}
-	if (pill_view.hidden != any) {
-		pill_view.hidden = any;
-		if (told < 10) {
-			told++;
-			say("pill %s (island %.1f x %.1f)", any ? "hidden: the island shows something" : "back: the island at rest",
-			    size.width, size.height);
+	return NO;
+}
+
+static void
+collect_wide_pill_classes(UIView *v, int depth, NSMutableString *out)
+{
+	const char *n = object_getClassName(v);
+	if (n != NULL && out.length < 240) {
+		[out appendFormat:@" %s", n];
+	}
+	if (depth < 6 && out.length < 240) {
+		for (UIView *sub in v.subviews) {
+			if (!sub.hidden && sub.alpha > 0.01) {
+				collect_wide_pill_classes(sub, depth + 1, out);
+			}
 		}
+	}
+}
+
+static char kChargeShiftKey;
+static double charging_elem_until;
+static CGFloat
+charging_pill_target_width(void)
+{
+	return MAX(175.0, MIN(240.0, pill_width * prominent_scale_cap));
+}
+
+static void
+dump_charging_subtree(UIView *v, int depth, int *left)
+{
+	if (*left <= 0 || v == nil) {
+		return;
+	}
+	CGRect sf = v.frame;
+	if (depth > 0 && (sf.size.width > 0.5 || sf.size.height > 0.5)) {
+		(*left)--;
+		say("csub d%d %s %.0f,%.0f %.0fx%.0f h=%d a=%.1f sub=%lu",
+		    depth, object_getClassName(v), sf.origin.x, sf.origin.y, sf.size.width, sf.size.height,
+		    v.hidden ? 1 : 0, v.alpha, (unsigned long)v.subviews.count);
+	}
+	if (depth < 10 && *left > 0) {
+		for (UIView *sub in v.subviews) {
+			dump_charging_subtree(sub, depth + 1, left);
+		}
+	}
+}
+
+static CGFloat
+max_wide_child_width(UIView *v, int depth)
+{
+	CGFloat mx = v.bounds.size.width;
+	if (depth < 6) {
+		for (UIView *sub in v.subviews) {
+			CGFloat w = sub.frame.size.width;
+			if (w > mx && w < 420.0) mx = w;
+			if (sub.subviews.count > 0) {
+				CGFloat cw = max_wide_child_width(sub, depth + 1);
+				if (cw > mx && cw < 420.0) mx = cw;
+			}
+		}
+	}
+	return mx;
+}
+
+static void
+shift_charging_trailing_views(UIView *container, CGFloat oldW, CGFloat targetW, CGFloat delta, int depth)
+{
+	for (UIView *sub in container.subviews) {
+		CGRect sf = sub.frame;
+		NSNumber *prevObj = objc_getAssociatedObject(sub, &kChargeShiftKey);
+		CGFloat prevDelta = prevObj != nil ? (CGFloat)prevObj.doubleValue : 0.0;
+		CGFloat origX = sf.origin.x + prevDelta;
+		CGFloat origMaxX = origX + sf.size.width;
+
+		/* Recurse deeply through full-width wrapper views (Scaling/Rotating/SAUIElementView/UIView). */
+		if (depth < 8 && sf.size.width > oldW * 0.65 && sub.subviews.count > 0) {
+			if (prevDelta != 0.0) {
+				sf.origin.x = origX;
+				sub.frame = sf;
+				objc_setAssociatedObject(sub, &kChargeShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			}
+			shift_charging_trailing_views(sub, oldW, targetW, delta, depth + 1);
+			continue;
+		}
+		if (origX > oldW * 0.45 || origMaxX > oldW * 0.72) {
+			CGFloat newX = origX - delta;
+			if (newX < targetW * 0.48 && origX >= oldW * 0.55) {
+				newX = MAX(targetW - sf.size.width - 10.0, targetW * 0.48);
+			}
+			CGFloat applied = origX - newX;
+			if (fabs(applied - prevDelta) > 0.25 || fabs(sf.origin.x - newX) > 0.25) {
+				sf.origin.x = newX;
+				sub.frame = sf;
+			}
+			objc_setAssociatedObject(sub, &kChargeShiftKey, @(applied), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		}
+	}
+}
+
+static void
+clamp_charging_container_if_needed(UIView *self)
+{
+	CGSize sz = self.bounds.size;
+	CGFloat targetW = MAX(256.0, charging_pill_target_width());
+	BOOL elem_active = (CFAbsoluteTimeGetCurrent() < charging_elem_until);
+	if (sz.height < 20.0 || sz.height > 90.0 || sz.width <= targetW + 16.0) {
+		return;
+	}
+	if (!elem_active && !subtree_is_charging(self, 0)) {
+		return;
+	}
+	CGFloat oldW = sz.width;
+	CGFloat delta = oldW - targetW;
+	if (delta <= 8.0) {
+		return;
+	}
+	/* Only clamp outer pill width gently; let native SBChargingAlertElement animate inner alpha/views. */
+	CGRect f = self.frame;
+	f.origin.x += delta * 0.5;
+	f.size.width = targetW;
+	self.frame = f;
+	static int charge_told;
+	if (charge_told < 4) {
+		charge_told++;
+		say("charging pill clamped: %.1f -> %.1f pt (height %.1f)", oldW, targetW, sz.height);
 	}
 }
 
@@ -389,6 +592,7 @@ my_container_layout(UIView *self, SEL cmd)
 	static int told;
 
 	((void (*)(id, SEL))orig_container_layout)(self, cmd);
+	clamp_charging_container_if_needed(self);
 	CGSize size = self.bounds.size;
 	island_size_log(self);
 	pill_while_busy(self, size);
@@ -668,6 +872,220 @@ my_did_finish(UIApplication *self, SEL cmd, id application)
 	make_pill(self);
 }
 
+/* ---- hide static idle pill while Siri / Apple Intelligence is presenting ---- */
+
+static void
+set_siri_active(BOOL active)
+{
+	if ([NSThread isMainThread]) {
+		if (siri_active == active) {
+			return;
+		}
+		siri_active = active;
+		update_pill_visibility(active ? "siri shown" : "siri dismissed", CGSizeZero);
+	} else {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			set_siri_active(active);
+		});
+	}
+}
+
+static BOOL
+siri_types_match(Method m, const char *want)
+{
+	const char *t = m ? method_getTypeEncoding(m) : NULL;
+	char out[48];
+	size_t n = 0;
+
+	if (t == NULL) {
+		return NO;
+	}
+	for (; *t != '\0' && n + 1 < sizeof(out); t++) {
+		if ((*t < '0' || *t > '9') && strchr("rnNoORV", *t) == NULL) {
+			out[n++] = *t;
+		}
+	}
+	out[n] = '\0';
+	return strcmp(out, want) == 0;
+}
+
+static IMP orig_asst_did_present, orig_asst_did_dismiss, orig_asst_will_present;
+static IMP orig_ac_req_pres, orig_ac_req_dism;
+
+static void
+my_asst_will_present(id self, SEL cmd, id arg1)
+{
+	set_siri_active(YES);
+	((void (*)(id, SEL, id))orig_asst_will_present)(self, cmd, arg1);
+}
+
+static void
+my_asst_did_present(id self, SEL cmd, id arg1)
+{
+	set_siri_active(YES);
+	((void (*)(id, SEL, id))orig_asst_did_present)(self, cmd, arg1);
+}
+
+static void
+my_asst_did_dismiss(id self, SEL cmd, id arg1)
+{
+	((void (*)(id, SEL, id))orig_asst_did_dismiss)(self, cmd, arg1);
+	set_siri_active(NO);
+}
+
+static void
+my_ac_req_pres(id self, SEL cmd, id a1, id a2, id a3)
+{
+	set_siri_active(YES);
+	((void (*)(id, SEL, id, id, id))orig_ac_req_pres)(self, cmd, a1, a2, a3);
+}
+
+static void
+my_ac_req_dism(id self, SEL cmd, id a1, id a2, id a3)
+{
+	((void (*)(id, SEL, id, id, id))orig_ac_req_dism)(self, cmd, a1, a2, a3);
+	set_siri_active(NO);
+}
+
+static IMP orig_prominent_scale;
+static IMP orig_sa_reg_elem;
+
+static id
+my_sa_register_element(id self, SEL cmd, id elem)
+{
+	if (elem != nil) {
+		const char *cn = object_getClassName(elem);
+		if (cn && (strstr(cn, "ChargingAlert") || strstr(cn, "Charging"))) {
+			charging_elem_until = CFAbsoluteTimeGetCurrent() + 5.0;
+			say("charging element registered: %s (clamping wide pill to %.0f pt for 5s)", cn, charging_pill_target_width());
+		}
+	}
+	return ((id (*)(id, SEL, id))orig_sa_reg_elem)(self, cmd, elem);
+}
+
+static void
+hook_sa_charging_element(void)
+{
+	if (orig_sa_reg_elem != NULL) {
+		return;
+	}
+	Class cls = objc_getClass("SAUISystemApertureManager");
+	if (cls == Nil) {
+		cls = objc_getClass("SBSystemApertureController");
+	}
+	if (cls != Nil) {
+		SEL s = sel_registerName("registerElement:");
+		if (class_getInstanceMethod(cls, s) != NULL) {
+			if (replace(cls, s, (IMP)my_sa_register_element, &orig_sa_reg_elem)) {
+				say("charging pill hook: -[%s registerElement:] active", class_getName(cls));
+			}
+		}
+	}
+}
+static double
+my_prominent_scale(id self, SEL cmd)
+{
+	double s = ((double (*)(id, SEL))orig_prominent_scale)(self, cmd);
+	if (s > prominent_scale_cap) {
+		static int scale_told;
+		if (scale_told < 6) {
+			scale_told++;
+			say("prominentPillScale: %.3f -> %.3f (~%.0f pt)", s, prominent_scale_cap, pill_width * prominent_scale_cap);
+		}
+		return prominent_scale_cap;
+	}
+	return s;
+}
+
+static BOOL prominent_hooked;
+
+static void
+hook_prominent_pill_scale(void)
+{
+	if (prominent_hooked) {
+		return;
+	}
+	Class settingsCls = objc_getClass("SBSystemApertureSettings");
+	if (settingsCls == Nil) {
+		return;
+	}
+	SEL sel = sel_registerName("prominentPillScale");
+	Method m = class_getInstanceMethod(settingsCls, sel);
+	if (m != NULL && method_getTypeEncoding(m) != NULL && method_getTypeEncoding(m)[0] == 'd') {
+		if (replace(settingsCls, sel, (IMP)my_prominent_scale, &orig_prominent_scale)) {
+			prominent_hooked = YES;
+			say("charging pill hook: -[SBSystemApertureSettings prominentPillScale] capped at %.2f", prominent_scale_cap);
+		}
+	}
+}
+
+static void
+island_on_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
+{
+	(void)mh; (void)vmaddr_slide;
+	if (prominent_hooked) {
+		return;
+	}
+	dispatch_async(dispatch_get_main_queue(), ^{
+		hook_prominent_pill_scale();
+		hook_sa_charging_element();
+	});
+}
+
+static void
+hook_siri_visibility(void)
+{
+	unsigned got = 0;
+	Class cls = objc_getClass("SBAssistantController");
+	if (cls != Nil) {
+		const struct {
+			const char *sel;
+			const char *sig;
+			IMP mine, *orig;
+		} siri_hooks[] = {
+			{ "assistantSessionWillPresent:", "v@:@", (IMP)my_asst_will_present, &orig_asst_will_present },
+			{ "assistantSessionDidPresent:", "v@:@", (IMP)my_asst_did_present, &orig_asst_did_present },
+			{ "assistantSessionDidDismiss:", "v@:@", (IMP)my_asst_did_dismiss, &orig_asst_did_dismiss },
+			{ "siriPresentation:requestsPresentationWithOptions:withHandler:", "v@:@@@", (IMP)my_ac_req_pres, &orig_ac_req_pres },
+			{ "siriPresentation:requestsDismissalWithOptions:withHandler:", "v@:@@@", (IMP)my_ac_req_dism, &orig_ac_req_dism },
+		};
+		for (unsigned i = 0; i < sizeof(siri_hooks) / sizeof(siri_hooks[0]); i++) {
+			SEL s = sel_registerName(siri_hooks[i].sel);
+			Method m = class_getInstanceMethod(cls, s);
+			if (m == NULL) {
+				continue;
+			}
+			const char *enc = method_getTypeEncoding(m) ?: "?";
+			if (!siri_types_match(m, siri_hooks[i].sig)) {
+				say("siri pill guard SKIP %s (enc=%s want=%s)", siri_hooks[i].sel, enc, siri_hooks[i].sig);
+				continue;
+			}
+			if (replace(cls, s, siri_hooks[i].mine, siri_hooks[i].orig)) {
+				got++;
+				say("siri pill guard OK %s (enc=%s)", siri_hooks[i].sel, enc);
+			}
+		}
+	}
+	/* Log SBAssistantSession signatures for diagnostics only (do not hook unverified private selectors). */
+	Class scls = objc_getClass("SBAssistantSession");
+	if (scls != Nil) {
+		const char *names[] = {
+			"_siriPresentationViewControllerWillAppear:",
+			"_siriPresentationViewControllerDidAppear:",
+			"_siriPresentationViewControllerDidDisappear:",
+		};
+		for (unsigned i = 0; i < 3; i++) {
+			Method m = class_getInstanceMethod(scls, sel_registerName(names[i]));
+			if (m != NULL) {
+				say("siri session sig %s -> %s", names[i], method_getTypeEncoding(m) ?: "?");
+			}
+		}
+	}
+	if (got > 0) {
+		say("siri pill guard: %u verified hooks on SBAssistantController", got);
+	}
+}
+
 /* ---- start --------------------------------------------------------------------------------------------------------- */
 
 static BOOL
@@ -725,4 +1143,10 @@ hakios_island_init(void)
 		}
 	}
 	say("built in (libhakios-island): %u of %u hooks made%s%s", made, count, made < count ? "; not here:" : "", missing);
+	hook_prominent_pill_scale();
+	hook_sa_charging_element();
+	if (!prominent_hooked || orig_sa_reg_elem == NULL) {
+		_dyld_register_func_for_add_image(island_on_image_added);
+	}
+	hook_siri_visibility();
 }

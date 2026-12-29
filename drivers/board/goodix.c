@@ -1600,7 +1600,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				hakios_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (quiet ? looked - last_forced >= 1000000 : ++idle >= idle_looks) {
+		} else if (quiet ? looked - last_forced >= 250000 : ++idle >= idle_looks) {
 			uint32_t had = seen.reports;
 
 			idle = 0;
@@ -1636,7 +1636,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 				    rear_seen.moves);
 			}
 		}
-		sleep_us(quiet ? poll_us * 3 : poll_us);
+		sleep_us(quiet ? poll_us * 2 : poll_us);
 	}
 	thread_terminate(current_thread());     /* (the run's end has the chip) */
 }

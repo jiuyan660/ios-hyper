@@ -107,8 +107,10 @@ typedef IOHIDEventRef (*orientation_event_fn)(CFAllocatorRef allocator, uint32_t
 typedef IOHIDEventRef (*orientation_vendor_fn)(CFAllocatorRef allocator, uint64_t time, uint32_t page, uint32_t usage,
     uint32_t version, const uint8_t *data, CFIndex length, uint32_t options);
 
+#ifndef HAKIOS_CM_ORIENTATION
 static orientation_event_fn orientation_event_create;
 static orientation_vendor_fn orientation_vendor_create;
+#endif
 
 /* A number the kernel says (an int sysctl), or -1 when it says none. */
 static int
@@ -135,6 +137,7 @@ orientation_now_ms(void)
 	return mach_absolute_time() * base.numer / base.denom / 1000000;
 }
 
+#ifndef HAKIOS_CM_ORIENTATION
 /* One orientation (1..6) sent through SERVICE, carrying the time STAMP. False: an event could not be made. */
 static bool
 orientation_send(IOHIDServiceClientRef service, int orientation, uint64_t stamp)
@@ -162,6 +165,7 @@ orientation_send(IOHIDServiceClientRef service, int orientation, uint64_t stamp)
 	CFRelease(event);
 	return true;
 }
+#endif
 
 /* One look at the kernel's orientation at NOW_MS, and what it calls for sent through SERVICE. */
 static void
@@ -174,17 +178,27 @@ orientation_look(IOHIDServiceClientRef service, struct orientation_feed *f, uint
 	if (now == 0) {
 		return;
 	}
+#ifdef HAKIOS_CM_ORIENTATION
+	/*
+	 * (2026-12-02, inject.c: iOS 27's BackBoard turns the screen by CoreMotion's orientation, not this service's;
+	 * 2026-12-27: dispatching the iOS 16.7 HID orientation event on iOS 27 caused locationd/backboardd/SpringBoard
+	 * to decode orientation 0 and emit "Received invalid orientation 0" every ORIENTATION_AGAIN_MS.)
+	 */
+	(void)service;
+	if (now != before) {
+		say("hakios: orientation: %s (CoreMotion)\n", names[now]);
+	}
+	cm_orientation_send(now);
+#else
 	if (!orientation_send(service, now, orientation_feed_stamp(f, mach_absolute_time()))) {
 		say("hakios: orientation: no event could be made for %s\n", names[now]);
 	} else if (now != before) {
 		say("hakios: orientation: %s (usage %#x)\n", names[now], orientation_usage(now));
 	}
-#ifdef HAKIOS_CM_ORIENTATION
-	/* (2026-12-02, inject.c: iOS 27's BackBoard turns the screen by CoreMotion's orientation, not this service's) */
-	cm_orientation_send(now);
 #endif
 }
 
+#ifndef HAKIOS_CM_ORIENTATION
 /*
  * The service, once the two calls that make its events are found. NULL: they are not there (said), or the event
  * server would not take the service.
@@ -205,6 +219,7 @@ orientation_service_make(IOHIDEventSystemClientRef client)
 	say("hakios: orientation: service %p (page %#x, usage %#x)\n", (void *)service, HID_PAGE_SENSOR, HID_USAGE_DEVICE_ORIENTATION);
 	return service;
 }
+#endif
 
 /*
  * The orientation's own thread: waits for the kernel to say it follows the orientation for Darwin, makes the service,
@@ -226,9 +241,14 @@ orientation_thread(void *client)
 		}
 		sleep(1);
 	}
+#ifdef HAKIOS_CM_ORIENTATION
+	(void)client;
+	service = NULL;
+#else
 	if ((service = orientation_service_make((IOHIDEventSystemClientRef)client)) == NULL) {
 		return NULL;
 	}
+#endif
 	while (orientation_kernel_number("hw.sensors.hid") == 1) {
 		orientation_look(service, &feed, orientation_now_ms());
 		usleep(ORIENTATION_LOOK_MS * 1000);

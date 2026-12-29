@@ -30,6 +30,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -367,11 +368,111 @@ slider_to_panel(id self, SEL selector)
 	say(line);
 }
 
+/*
+ * (12-29, owner: "the brightness I set gets reverted when I open iOS again") Nothing kept the slider over a restart: the
+ * kernel starts at its own level and CoreBrightness at its default. backboardd writes the slider down once it has rested for
+ * a second, and sets it again two seconds after its BrightnessSystem is first used, unless the brightness is automatic.
+ * What is set before that is the start's own default and is not written down.
+ */
+#define KEPT_FILE "/var/mobile/Library/Preferences/com.ioshyper.brightness"
+static id kept_system;                  /* backboardd's BrightnessSystem; it lives as long as the process */
+static int kept_now = -1;               /* the slider x 10000, -1: not known yet */
+static unsigned kept_moves;             /* sets by hand (Commit) so far */
+static bool kept_ready;                 /* the old one has been set again: from here on it is written down */
+
+static void
+kept_write(void *moves)
+{
+	int now = __atomic_load_n(&kept_now, __ATOMIC_ACQUIRE);
+	char text[16];
+
+	if ((unsigned)(uintptr_t)moves != __atomic_load_n(&kept_moves, __ATOMIC_ACQUIRE) || now < 0) {
+		return;                 /* (moved again since: that move's own turn comes) */
+	}
+	int fd = open(KEPT_FILE ".new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	int n = snprintf(text, sizeof(text), "%d\n", now);
+
+	if (fd < 0) {
+		return;
+	}
+	bool whole = write(fd, text, (size_t)n) == n && fsync(fd) == 0;
+
+	close(fd);
+	bool kept = whole && rename(KEPT_FILE ".new", KEPT_FILE) == 0;
+	static bool told;
+
+	if (!told || !kept) {
+		char line[120];
+
+		told = true;
+		snprintf(line, sizeof(line), "hakios-brightness: %s: the slider at %.3f %s\n", process, now / 10000.0,
+		    kept ? "is written down (said once)" : "could NOT be written down");
+		say(line);
+	}
+}
+
+static void
+kept_restore(void *unused __attribute__((unused)))
+{
+	char text[16] = "", line[160];
+	int fd = open(KEPT_FILE, O_RDONLY | O_CLOEXEC), was = -1, automatic = 0;
+
+	if (fd >= 0) {
+		if (read(fd, text, sizeof(text) - 1) <= 0 || sscanf(text, "%d", &was) != 1 || was < 0 || was > 10000) {
+			was = -1;
+		}
+		close(fd);
+	}
+	(void)read_value("hw.backlight.auto", &automatic);
+	if (was >= 0 && !automatic) {
+		cb_set_slider(kept_system, sel_registerName("setProperty:forKey:"), was / 10000.0, true);
+		snprintf(line, sizeof(line), "hakios-brightness: %s: the slider is back at %.3f\n", process, was / 10000.0);
+	} else {
+		snprintf(line, sizeof(line), "hakios-brightness: %s: the slider is left as it is (kept %d, auto %d)\n",
+		    process, was, automatic);
+	}
+	say(line);
+	__atomic_store_n(&kept_ready, true, __ATOMIC_RELEASE);
+}
+
+/* a call of backboardd's BrightnessSystem: value NULL for a copy */
+static void
+kept_seen(id self, CFTypeRef key, CFTypeRef value)
+{
+	static bool begun;
+	double slider;
+
+	if (!__atomic_exchange_n(&begun, true, __ATOMIC_SEQ_CST)) {
+		kept_system = self;
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, kept_restore);
+	}
+	if (value == NULL || !key_is(key, CFSTR("DisplayBrightness")) || CFGetTypeID(value) != CFDictionaryGetTypeID() ||
+	    !brightness_of(value, &slider) || !(slider >= 0.0 && slider <= 1.0)) {
+		return;
+	}
+	CFTypeRef commit = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Commit"));
+	double committed = 0;
+
+	__atomic_store_n(&kept_now, (int)(slider * 10000.0 + 0.5), __ATOMIC_RELEASE);
+	if (!number_of(commit, &committed) || committed == 0) {
+		return;
+	}
+	if (__atomic_load_n(&kept_ready, __ATOMIC_ACQUIRE)) {
+		unsigned moves = __atomic_add_fetch(&kept_moves, 1, __ATOMIC_ACQ_REL);
+
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), (void *)(uintptr_t)moves,
+		    kept_write);
+	}
+}
+
 static signed char
 set_property(int which, id self, SEL selector, id value, id key)
 {
 	double number;
 
+	if (which == SERVER) {
+		kept_seen(self, (CFTypeRef)key, (CFTypeRef)value);
+	}
 	trace_key("set", which, (CFTypeRef)key, (CFTypeRef)value);
 	to_kernel((CFTypeRef)key, (CFTypeRef)value);
 	{
@@ -418,6 +519,9 @@ copy_property(int which, id self, SEL selector, id key)
 	CFTypeRef ours = from_kernel((CFTypeRef)key);
 	id theirs;
 
+	if (which == SERVER) {
+		kept_seen(self, (CFTypeRef)key, NULL);
+	}
 	if (ours != NULL) {
 		trace_key("copy (ours)", which, (CFTypeRef)key, ours);
 		return (id)ours;

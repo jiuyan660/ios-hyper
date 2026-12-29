@@ -156,6 +156,12 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 		} else if (op == 0xfce2) {
 			data = sub == 0x15 || sub == 0x36 ? 16 : 9;
 			first = 0;
+		} else if (op == 0xfe3b || op == 0xfe47) {
+			/* LowPowerCoreStats: bluetoothd's _BCM_LowPowerCoreStatsEventParser reads a ~0xc0-byte
+			 * statistics struct (asserts ByteStream_NumReadBytesAvail >= 4 at each field); 9 bytes
+			 * made it abort at bcm_vsc.c:1019 and crash bluetoothd at every start. */
+			data = 240;
+			first = 0;
 		}
 		return bt_command_complete(event, room, op, data, first);
 	}
@@ -576,6 +582,119 @@ bt_scan_late(struct bt_scan *s, uint8_t *event, unsigned room, uint8_t *command,
 	s->held_length = 0;
 	s->stage = BT_SCAN_IDLE;
 	return n;
+}
+
+/*
+ * A2DP air-time protection defaults (units: 0.625 ms HCI slots):
+ *   - 0x01e0 (480 slots = 300 ms) min interval / 0x0030 (48 slots = 30 ms) max window => <= 10% LE scan duty cycle.
+ *   - 280 slots (175 ms) default minimum non-zero ACL automatic flush timeout (bt_flush_min= tunable, 0 = off).
+ */
+#define BT_A2DP_SCAN_INTERVAL_MIN       0x01e0u
+#define BT_A2DP_SCAN_WINDOW_MAX         0x0030u
+#define BT_FLUSH_TIMEOUT_MIN_DEF        280u
+
+/*
+ * Clamp HCI_LE_Set_Extended_Scan_Parameters (0x2041) scan timing during active A2DP
+ * streaming so high-duty-cycle Continuity/Wiprox scans (e.g. 60ms/30ms = 50%) cannot
+ * starve ACL audio air-time on the shared 2.4 GHz radio.
+ *
+ * HCI layout (Core 5.x Vol 4 Part E 7.8.64):
+ *   [0]=0x01, [1..2]=0x2041, [3]=plen, [4]=Own_Addr_Type, [5]=Filter_Policy, [6]=Scanning_PHYs
+ *   followed by one 5-byte {Scan_Type(1), Scan_Interval(2 LE), Scan_Window(2 LE)} entry per
+ *   set bit in Scanning_PHYs (bit 0 = LE 1M, bit 2 = LE Coded).
+ *
+ * Returns true if any PHY entry was clamped (reporting the first clamped entry's original
+ * interval/window when the out pointers are non-NULL).
+ */
+static inline bool
+bt_clamp_le_ext_scan_params(uint8_t *c, unsigned n, uint16_t min_interval, uint16_t max_window,
+    uint16_t *orig_interval_out, uint16_t *orig_window_out)
+{
+	if (bt_opcode(c, n) != 0x2041u || n < 7u || c[3] < 3u) {
+		return false;
+	}
+	if (min_interval < max_window) {
+		min_interval = max_window;
+	}
+	uint8_t phys = c[6];
+	unsigned off = 7u;
+	unsigned end = 4u + (unsigned)c[3];
+	if (end > n) {
+		end = n;
+	}
+	bool changed = false;
+	for (unsigned bit = 0; bit < 8u; bit++) {
+		if ((phys & (1u << bit)) == 0u) {
+			continue;
+		}
+		if (off + 5u > end) {
+			break;
+		}
+		uint16_t interval = (uint16_t)(c[off + 1u] | ((uint16_t)c[off + 2u] << 8));
+		uint16_t window = (uint16_t)(c[off + 3u] | ((uint16_t)c[off + 4u] << 8));
+		uint16_t new_interval = interval < min_interval ? min_interval : interval;
+		uint16_t new_window = window > max_window ? max_window : window;
+		if (new_window > new_interval) {
+			new_window = new_interval;
+		}
+		if (new_interval != interval || new_window != window) {
+			if (!changed) {
+				if (orig_interval_out != NULL) {
+					*orig_interval_out = interval;
+				}
+				if (orig_window_out != NULL) {
+					*orig_window_out = window;
+				}
+			}
+			c[off + 1u] = (uint8_t)new_interval;
+			c[off + 2u] = (uint8_t)(new_interval >> 8);
+			c[off + 3u] = (uint8_t)new_window;
+			c[off + 4u] = (uint8_t)(new_window >> 8);
+			changed = true;
+		}
+		off += 5u;
+	}
+	return changed;
+}
+
+/*
+ * Observe and optionally raise non-zero HCI_Write_Automatic_Flush_Timeout (0x0c28) values
+ * so transient 2.4 GHz BLE/Wi-Fi/USB3 contention does not immediately trigger controller-side
+ * HCI Event 0x11 (Flush Occurred) and audible A2DP dropouts.
+ *
+ * HCI layout (Core 5.x Vol 4 Part E 7.3.30):
+ *   [0]=0x01, [1..2]=0x0c28, [3]=4, [4..5]=Connection_Handle(LE), [6..7]=Flush_Timeout(LE)
+ *   Flush_Timeout: 0 = infinite (untouched), 0x0001..0x07FF = slots (0.625 ms/slot).
+ *
+ * Returns true if C is a valid 0x0c28 command.
+ */
+static inline bool
+bt_clamp_flush_timeout(uint8_t *c, unsigned n, uint16_t min_slots,
+    uint16_t *handle_out, uint16_t *orig_out, uint16_t *new_out)
+{
+	if (bt_opcode(c, n) != 0x0c28u || n < 8u || c[3] < 4u) {
+		return false;
+	}
+	uint16_t handle = (uint16_t)(c[4] | ((uint16_t)c[5] << 8));
+	uint16_t orig = (uint16_t)(c[6] | ((uint16_t)c[7] << 8));
+	uint16_t target = orig;
+	uint16_t floor_slots = min_slots > 0x07ffu ? 0x07ffu : min_slots;
+
+	if (floor_slots != 0u && orig != 0u && orig < floor_slots) {
+		target = floor_slots;
+		c[6] = (uint8_t)target;
+		c[7] = (uint8_t)(target >> 8);
+	}
+	if (handle_out != NULL) {
+		*handle_out = handle;
+	}
+	if (orig_out != NULL) {
+		*orig_out = orig;
+	}
+	if (new_out != NULL) {
+		*new_out = target;
+	}
+	return true;
 }
 
 #endif /* BOARD_BT_HCI_H */

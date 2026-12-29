@@ -1,0 +1,49 @@
+GL_EXT_shader_framebuffer_fetch for OpenGL ES 2 (gl_LastFragData), by zink on Turnip.
+
+zink_descriptors.c: the push set is updated only for programs with uniforms, so a program without any was never given the
+colour buffer, and its shader read through an address that was not one (a crash in lavapipe, 25.0.7 and 26.0.8).
+
+--- a/src/gallium/drivers/zink/zink_descriptors.c
++++ b/src/gallium/drivers/zink/zink_descriptors.c
+@@ -488,6 +488,9 @@
+    if (!pg->is_compute && stages[MESA_SHADER_FRAGMENT]->info.fs.uses_fbfetch_output) {
+       push_count = 1;
+       pg->dd.fbfetch = true;
++      /* (hakios) the push set is only updated for programs that use it: without this, a program that has no uniforms was
++       * never given the colour buffer, and read it through an address that was not one */
++      pg->dd.push_usage |= BITFIELD64_BIT(MESA_SHADER_FRAGMENT);
+    }
+ 
+    unsigned entry_idx[ZINK_DESCRIPTOR_BASE_TYPES] = {0};
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -801,11 +801,8 @@
+          modes &= ~BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
+       caps->supported_prim_modes = modes;
+    }
+-#if defined(MVK_VERSION)
+-   caps->fbfetch = 0;
+-#else
++   /* (hakios) MoltenVK's headers are here, MoltenVK is not: the driver is Turnip, which has it */
+    caps->fbfetch = 1;
+-#endif
+    caps->fbfetch_coherent = screen->info.have_EXT_rasterization_order_attachment_access;
+ 
+    caps->memobj =
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1579,7 +1579,13 @@
+    if (screen->caps.blend_equation_advanced)
+       extensions->KHR_blend_equation_advanced = true;
+ 
+-   if (max_fb_fetch_rts > 0) {
++   /*
++    * (hakios) a driver that reads one colour buffer back (zink): all that OpenGL ES 2 has, and every iPhone lists the
++    * extension. OpenGL ES 3 contexts, with their several buffers, are not told of it (components/opengl/opengl_core.c).
++    */
++   if (max_fb_fetch_rts > 0 && max_fb_fetch_rts < screen->caps.max_render_targets) {
++      extensions->EXT_shader_framebuffer_fetch = coherent_fb_fetch;
++   } else if (max_fb_fetch_rts > 0) {
+       extensions->KHR_blend_equation_advanced = true;
+       extensions->KHR_blend_equation_advanced_coherent = coherent_fb_fetch;
+ 

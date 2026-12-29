@@ -18,6 +18,7 @@
  *
  * Lines on /dev/console: "hakios-calls: ...". Phone numbers are never logged (digit count only).
  */
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -1847,38 +1848,81 @@ mp_ensure_delete_button(id dialer)
 	if ([dialer respondsToSelector:sel_registerName("lcdView")]) {
 		mp_lcd_view = ((id (*)(id, SEL))objc_msgSend)(dialer, sel_registerName("lcdView"));
 	}
-	if ([dialer respondsToSelector:sel_registerName("deleteButton")]) {
-		id db = ((id (*)(id, SEL))objc_msgSend)(dialer, sel_registerName("deleteButton"));
-		Class uiViewCls = objc_getClass("UIView");
-		Class uiBtnCls = objc_getClass("UIButton");
-		if (uiViewCls && [db isKindOfClass:uiViewCls]) {
-			BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(db, sel_registerName("isHidden"));
-			double alpha = ((double (*)(id, SEL))objc_msgSend)(db, sel_registerName("alpha"));
-			if (hidden || alpha < 0.1) {
-				((void (*)(id, SEL, BOOL))objc_msgSend)(db, sel_registerName("setHidden:"), NO);
-				((void (*)(id, SEL, double))objc_msgSend)(db, sel_registerName("setAlpha:"), 1.0);
-			}
-			if (uiBtnCls && [db isKindOfClass:uiBtnCls]) {
-				((void (*)(id, SEL, BOOL))objc_msgSend)(db, sel_registerName("setEnabled:"), YES);
-				id curImg = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(db, sel_registerName("imageForState:"), 0);
-				NSString *curTitle = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(db, sel_registerName("titleForState:"), 0);
-				if (curImg == nil && curTitle.length == 0) {
-					Class uiImgCls = objc_getClass("UIImage");
-					Class uiColCls = objc_getClass("UIColor");
-					id img = (uiImgCls && [uiImgCls respondsToSelector:sel_registerName("systemImageNamed:")]) ?
-					    ((id (*)(id, SEL, id))objc_msgSend)(uiImgCls, sel_registerName("systemImageNamed:"), @"delete.left.fill") : nil;
-					id col = (uiColCls && [uiColCls respondsToSelector:sel_registerName("labelColor")]) ?
-					    ((id (*)(id, SEL))objc_msgSend)(uiColCls, sel_registerName("labelColor")) : nil;
-					if (img != nil) {
-						((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setImage:forState:"), img, 0);
-						if (col) ((void (*)(id, SEL, id))objc_msgSend)(db, sel_registerName("setTintColor:"), col);
-					} else {
-						((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setTitle:forState:"), @"⌫", 0);
-						if (col) ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setTitleColor:forState:"), col, 0);
+	id db = [dialer respondsToSelector:sel_registerName("deleteButton")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(dialer, sel_registerName("deleteButton")) : nil;
+	Class uiViewCls = objc_getClass("UIView");
+	Class uiBtnCls = objc_getClass("UIButton");
+	Class uiImgCls = objc_getClass("UIImage");
+	Class uiColCls = objc_getClass("UIColor");
+	if (db == nil || !uiViewCls || ![db isKindOfClass:uiViewCls]) {
+		static bool logged_missing;
+		if (!logged_missing) {
+			logged_missing = true;
+			say("mp-del: dialer %s has no UIView deleteButton (db=%p)", object_getClassName(dialer), db);
+		}
+		return;
+	}
+	BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(db, sel_registerName("isHidden"));
+	double alpha = ((double (*)(id, SEL))objc_msgSend)(db, sel_registerName("alpha"));
+	CGRect f = ((CGRect (*)(id, SEL))objc_msgSend)(db, sel_registerName("frame"));
+	id sv = ((id (*)(id, SEL))objc_msgSend)(db, sel_registerName("superview"));
+
+	/* Ensure visible, attached, non-zero frame beside callButton */
+	if (sv == nil && [dialer isKindOfClass:uiViewCls]) {
+		((void (*)(id, SEL, id))objc_msgSend)(dialer, sel_registerName("addSubview:"), db);
+		sv = dialer;
+	}
+	if (hidden || alpha < 0.1) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(db, sel_registerName("setHidden:"), NO);
+		((void (*)(id, SEL, double))objc_msgSend)(db, sel_registerName("setAlpha:"), 1.0);
+	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(db, sel_registerName("setUserInteractionEnabled:"), YES);
+	if (f.size.width < 12.0 || f.size.height < 12.0) {
+		if ([dialer respondsToSelector:sel_registerName("callButton")]) {
+			id cb = ((id (*)(id, SEL))objc_msgSend)(dialer, sel_registerName("callButton"));
+			if (cb != nil && [cb isKindOfClass:uiViewCls]) {
+				CGRect cf = ((CGRect (*)(id, SEL))objc_msgSend)(cb, sel_registerName("frame"));
+				CGRect dbBounds = ((CGRect (*)(id, SEL))objc_msgSend)(dialer, sel_registerName("bounds"));
+				if (cf.size.width > 10.0) {
+					CGFloat sz = 60.0;
+					CGFloat cx = cf.origin.x + cf.size.width + 24.0;
+					if (cx + sz > dbBounds.size.width - 8.0) {
+						cx = dbBounds.size.width - sz - 24.0;
 					}
+					CGFloat cy = cf.origin.y + (cf.size.height - sz) * 0.5;
+					((void (*)(id, SEL, CGRect))objc_msgSend)(db, sel_registerName("setFrame:"), CGRectMake(cx, cy, sz, sz));
+					f = CGRectMake(cx, cy, sz, sz);
 				}
 			}
 		}
+	}
+	if (sv != nil && [sv respondsToSelector:sel_registerName("bringSubviewToFront:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(sv, sel_registerName("bringSubviewToFront:"), db);
+	}
+	if (uiBtnCls && [db isKindOfClass:uiBtnCls]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(db, sel_registerName("setEnabled:"), YES);
+		id curImg = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(db, sel_registerName("imageForState:"), 0);
+		NSString *curTitle = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(db, sel_registerName("titleForState:"), 0);
+		if (curImg == nil && curTitle.length == 0) {
+			id img = (uiImgCls && [uiImgCls respondsToSelector:sel_registerName("systemImageNamed:")]) ?
+			    ((id (*)(id, SEL, id))objc_msgSend)(uiImgCls, sel_registerName("systemImageNamed:"), @"delete.left.fill") : nil;
+			id col = (uiColCls && [uiColCls respondsToSelector:sel_registerName("labelColor")]) ?
+			    ((id (*)(id, SEL))objc_msgSend)(uiColCls, sel_registerName("labelColor")) : nil;
+			if (img != nil) {
+				((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setImage:forState:"), img, 0);
+				if (col) ((void (*)(id, SEL, id))objc_msgSend)(db, sel_registerName("setTintColor:"), col);
+			} else {
+				((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setTitle:forState:"), @"⌫", 0);
+				if (col) ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(db, sel_registerName("setTitleColor:forState:"), col, 0);
+			}
+		}
+	}
+	static int logged_ok;
+	if (logged_ok < 4) {
+		logged_ok++;
+		say("mp-del: ensured %s deleteButton=%s frame=(%.0f,%.0f,%.0f,%.0f) wasHidden=%d wasAlpha=%.2f",
+		    object_getClassName(dialer), object_getClassName(db),
+		    f.origin.x, f.origin.y, f.size.width, f.size.height, hidden, alpha);
 	}
 }
 
@@ -2054,10 +2098,75 @@ mp_keypad_handle_si_fn(id self, SEL _cmd, id si)
 	}
 }
 
+static IMP dialer_layout_was;
+static IMP keypad_layout_was;
+static IMP dialer_vc_layout_was;
+
+static void
+mp_dialer_layout_fn(id self, SEL _cmd)
+{
+	if (dialer_layout_was) {
+		((void (*)(id, SEL))dialer_layout_was)(self, _cmd);
+	}
+	mp_ensure_delete_button(self);
+}
+
+static void
+mp_find_and_ensure_dialer(id root)
+{
+	if (root == nil) return;
+	const char *cls = object_getClassName(root);
+	if (strstr(cls, "DialerView") != NULL) {
+		mp_ensure_delete_button(root);
+		return;
+	}
+	if ([root respondsToSelector:sel_registerName("dialerView")]) {
+		id dv = ((id (*)(id, SEL))objc_msgSend)(root, sel_registerName("dialerView"));
+		if (dv != nil) {
+			mp_ensure_delete_button(dv);
+			return;
+		}
+	}
+	if ([root respondsToSelector:sel_registerName("subviews")]) {
+		NSArray *subs = ((id (*)(id, SEL))objc_msgSend)(root, sel_registerName("subviews"));
+		for (id sub in subs) {
+			mp_find_and_ensure_dialer(sub);
+		}
+	}
+}
+
+static void
+mp_keypad_layout_fn(id self, SEL _cmd)
+{
+	if (keypad_layout_was) {
+		((void (*)(id, SEL))keypad_layout_was)(self, _cmd);
+	}
+	if ([self respondsToSelector:sel_registerName("view")]) {
+		id v = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("view"));
+		mp_find_and_ensure_dialer(v);
+	}
+}
+
+static void
+mp_dialer_vc_layout_fn(id self, SEL _cmd)
+{
+	if (dialer_vc_layout_was) {
+		((void (*)(id, SEL))dialer_vc_layout_was)(self, _cmd);
+	}
+	if ([self respondsToSelector:sel_registerName("dialerView")]) {
+		id dv = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("dialerView"));
+		if (dv != nil) mp_ensure_delete_button(dv);
+	}
+	if ([self respondsToSelector:sel_registerName("view")]) {
+		id v = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("view"));
+		mp_find_and_ensure_dialer(v);
+	}
+}
+
 static void
 mp_ui_hooks_try(void)
 {
-	static bool did_dialer, did_keypad, did_app;
+	static bool did_dialer, did_dialer_view, did_keypad, did_app;
 	if (!did_dialer) {
 		Class c = objc_getClass("DialerController");
 		if (c != Nil) {
@@ -2071,21 +2180,35 @@ mp_ui_hooks_try(void)
 			if (m4) dialer_sel_si_was = method_setImplementation(m4, (IMP)mp_selected_sender_identity_fn);
 			Method m5 = class_getInstanceMethod(c, sel_registerName("shouldHideDeleteButtonWhenEmpty"));
 			if (m5) method_setImplementation(m5, (IMP)mp_hide_delete_no_fn);
+			Method m6 = class_getInstanceMethod(c, sel_registerName("viewDidLayoutSubviews"));
+			if (m6) dialer_vc_layout_was = method_setImplementation(m6, (IMP)mp_dialer_vc_layout_fn);
 			did_dialer = true;
-			say("mp-ui: hooked DialerController (dial=%d multi=%d menu=%d sel=%d)",
+			say("mp-ui: hooked DialerController (dial=%d multi=%d menu=%d sel=%d layout=%d)",
 			    dialer_dial_req_was != NULL, dialer_multi_sim_was != NULL,
-			    dialer_enable_sim_was != NULL, dialer_sel_si_was != NULL);
+			    dialer_enable_sim_was != NULL, dialer_sel_si_was != NULL,
+			    dialer_vc_layout_was != NULL);
+		}
+	}
+	if (!did_dialer_view) {
+		Class dv = objc_getClass("PHHandsetDialerView");
+		if (dv == Nil) dv = objc_getClass("PHAbstractDialerView");
+		if (dv != Nil) {
+			Method ml = class_getInstanceMethod(dv, sel_registerName("layoutSubviews"));
+			if (ml) dialer_layout_was = method_setImplementation(ml, (IMP)mp_dialer_layout_fn);
+			did_dialer_view = true;
+			say("mp-ui: hooked %s layoutSubviews (%d)", class_getName(dv), dialer_layout_was != NULL);
 		}
 	}
 	if (!did_keypad) {
 		Class c = objc_getClass("MPKeypadViewController");
 		if (c != Nil) {
 			Method m = class_getInstanceMethod(c, sel_registerName("handleSelectedSenderIdentity:"));
-			if (m) {
-				keypad_handle_si_was = method_setImplementation(m, (IMP)mp_keypad_handle_si_fn);
-				did_keypad = true;
-				say("mp-ui: hooked -[MPKeypadViewController handleSelectedSenderIdentity:]");
-			}
+			if (m) keypad_handle_si_was = method_setImplementation(m, (IMP)mp_keypad_handle_si_fn);
+			Method ml = class_getInstanceMethod(c, sel_registerName("viewDidLayoutSubviews"));
+			if (ml) keypad_layout_was = method_setImplementation(ml, (IMP)mp_keypad_layout_fn);
+			did_keypad = true;
+			say("mp-ui: hooked MPKeypadViewController (si=%d layout=%d)",
+			    keypad_handle_si_was != NULL, keypad_layout_was != NULL);
 		}
 	}
 	if (!did_app) {

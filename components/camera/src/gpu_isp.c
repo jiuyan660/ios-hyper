@@ -39,21 +39,32 @@ extern void objc_autoreleasePoolPop(void *);
 #define MSG(ret, ...)   ((ret (*)(__VA_ARGS__))objc_msgSend)
 
 #include <pthread.h>
+#ifdef __ARM_NEON__
+#include <arm_neon.h>
+#endif
 
 /* (gpu_isp_frame() and gpu_isp_render(): the worker's, and the self-test's once at the start) */
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 
+struct gisp_slot {
+	id              params, out, frame_buffer, cb;
+	size_t          out_len, frame_len;
+	uint8_t         *frame;
+	struct gisp_params P;
+	uint32_t        width, height, sensor;
+	bool            video_range, pending;
+	uint64_t        submit_t0, in_ticks;
+};
+
 static struct {
 	bool            tried, ok, off;
 	unsigned        failures;
-	id              device, pipeline, queue, params, out;
-	size_t          out_len;
-	/* the frame's memory, the GPU's view of it */
-	uint8_t         *frame;
-	size_t          frame_len;
-	id              frame_buffer;
-	uint64_t        frames, gpu_ns, copy_ns;
-} G;
+	id              device, pipeline, queue;
+	struct gisp_slot slot[2];
+	unsigned        head;
+	int             pending_idx;            /* -1 when no pipelined frame is in flight */
+	uint64_t        frames, wait_ns, copy_ns, in_ns, since, last_frames;
+} G = { .pending_idx = -1 };
 
 static void
 told(const char *format, ...)
@@ -102,6 +113,13 @@ setup(void)
 		told("/private/var/tmp/camera-cpu: the processor makes the picture");
 		return false;
 	}
+	if (access("/private/var/tmp/camera-gpu-wc", F_OK) != 0) {
+		setenv("TU_CACHED_MAP", "1", 0);
+		told("TU_CACHED_MAP=%s (cached readback; create /private/var/tmp/camera-gpu-wc to compare WC)",
+		    getenv("TU_CACHED_MAP") ? getenv("TU_CACHED_MAP") : "0");
+	} else {
+		told("TU_CACHED_MAP left off (camera-gpu-wc present)");
+	}
 	G.device = MTLCreateSystemDefaultDevice();
 	if (G.device == nil) {
 		told("no Metal device here: the processor makes the picture");
@@ -131,9 +149,11 @@ setup(void)
 		return false;
 	}
 	G.queue = MSG(id, id, SEL)(G.device, sel_registerName("newCommandQueue"));
-	G.params = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"),
+	G.slot[0].params = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"),
 	    sizeof(struct gisp_params), 0);
-	if (G.queue == nil || G.params == nil) {
+	G.slot[1].params = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"),
+	    sizeof(struct gisp_params), 0);
+	if (G.queue == nil || G.slot[0].params == nil || G.slot[1].params == nil) {
 		told("no command queue or buffer: the processor makes the picture");
 		return false;
 	}
@@ -153,6 +173,7 @@ ready(void)
 	return G.ok && !G.off;
 }
 
+static uint8_t *slot_frame_locked(struct gisp_slot *s, size_t bytes);
 static uint8_t *frame_locked(size_t bytes);
 
 uint8_t *
@@ -165,43 +186,78 @@ gpu_isp_frame(size_t bytes)
 }
 
 static uint8_t *
-frame_locked(size_t bytes)
+slot_frame_locked(struct gisp_slot *s, size_t bytes)
 {
 	size_t len = (bytes + PAGE - 1) / PAGE * PAGE;
 
 	if (!ready()) {
 		return NULL;
 	}
-	if (G.frame != NULL && G.frame_len >= len) {
-		return G.frame;
+	if (s->frame != NULL && s->frame_len >= len) {
+		return s->frame;
 	}
-	if (G.frame_buffer != nil) {
-		MSG(void, id, SEL)(G.frame_buffer, sel_registerName("release"));
-		G.frame_buffer = nil;
+	if (s->frame_buffer != nil) {
+		MSG(void, id, SEL)(s->frame_buffer, sel_registerName("release"));
+		s->frame_buffer = nil;
 	}
-	G.frame = NULL;
-	G.frame_len = 0;
+	s->frame = NULL;
+	s->frame_len = 0;
 	/* (MTLResourceStorageModeShared, the default: the processor and the GPU both see it) */
-	G.frame_buffer = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"),
+	s->frame_buffer = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"),
 	    len, 0);
-	G.frame = G.frame_buffer != nil ? MSG(uint8_t *, id, SEL)(G.frame_buffer, sel_registerName("contents")) : NULL;
-	if (G.frame == NULL) {
+	s->frame = s->frame_buffer != nil ? MSG(uint8_t *, id, SEL)(s->frame_buffer, sel_registerName("contents")) : NULL;
+	if (s->frame == NULL) {
 		told("no Metal buffer of %zu for the frame: the processor makes the picture", len);
-		if (G.frame_buffer != nil) {
-			MSG(void, id, SEL)(G.frame_buffer, sel_registerName("release"));
-			G.frame_buffer = nil;
+		if (s->frame_buffer != nil) {
+			MSG(void, id, SEL)(s->frame_buffer, sel_registerName("release"));
+			s->frame_buffer = nil;
 		}
 		G.off = true;
 		return NULL;
 	}
-	G.frame_len = len;
-	return G.frame;
+	s->frame_len = len;
+	return s->frame;
+}
+
+static uint8_t *
+frame_locked(size_t bytes)
+{
+	return slot_frame_locked(&G.slot[0], bytes);
 }
 
 bool
 gpu_isp_owns(const uint8_t *frame)
 {
-	return frame != NULL && frame == G.frame;
+	return frame != NULL && (frame == G.slot[0].frame || frame == G.slot[1].frame);
+}
+
+/*
+ * Batch 64 bytes of reads in registers per iteration when pulling from Turnip's
+ * kIOMapWriteCombineCache (Normal Non-Cacheable) staging buffer into cached CVPixelBuffer memory.
+ */
+static inline void
+copy_wc_bytes(uint8_t * __restrict dst, const uint8_t * __restrict src, size_t n)
+{
+#ifdef __ARM_NEON__
+	size_t i = 0;
+
+	for (; i + 64 <= n; i += 64) {
+		uint8x16_t a = vld1q_u8(src + i);
+		uint8x16_t b = vld1q_u8(src + i + 16);
+		uint8x16_t c = vld1q_u8(src + i + 32);
+		uint8x16_t d = vld1q_u8(src + i + 48);
+
+		vst1q_u8(dst + i, a);
+		vst1q_u8(dst + i + 16, b);
+		vst1q_u8(dst + i + 32, c);
+		vst1q_u8(dst + i + 48, d);
+	}
+	if (i < n) {
+		memcpy(dst + i, src + i, n - i);
+	}
+#else
+	memcpy(dst, src, n);
+#endif
 }
 
 static void
@@ -215,60 +271,88 @@ failed(const char *what)
 	}
 }
 
-static bool render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb,
-    uint32_t width, uint32_t height, bool video_range);
-
-bool
-gpu_isp_render(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb, uint32_t width,
-    uint32_t height, bool video_range)
+static long
+wait_cb_locked(id cb, uint64_t t0)
 {
-	pthread_mutex_lock(&gpu_lock);
-	bool done = render_locked(isp, f, frame, pb, width, height, video_range);
-	pthread_mutex_unlock(&gpu_lock);
-	return done;
+	SEL status_sel = sel_registerName("status");
+	long status = MSG(long, id, SEL)(cb, status_sel);     /* MTLCommandBufferStatusCompleted: 4, Error: 5 */
+	static mach_timebase_info_data_t wtb;
+
+	if (wtb.denom == 0) {
+		mach_timebase_info(&wtb);
+	}
+	useconds_t poll_us = 100;
+	while (status < 4 && (mach_absolute_time() - t0) * wtb.numer / wtb.denom < 250000000ull) {
+		usleep(poll_us);
+		if (poll_us < 500) {
+			poll_us *= 2;
+			if (poll_us > 500) {
+				poll_us = 500;
+			}
+		}
+		status = MSG(long, id, SEL)(cb, status_sel);
+	}
+	return status;
 }
 
 static bool
-render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb, uint32_t width,
-    uint32_t height, bool video_range)
+enqueue_slot_locked(struct gisp_slot *s, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame,
+    uint32_t width, uint32_t height, bool video_range)
 {
-	struct gisp_params P;
-	bool done = false;
-
 	if (!ready() || frame == NULL || (const uint8_t *)f != frame) {
 		return false;
 	}
-	/* (the worker's frame is in the processor's memory, cached for its own readers: copied into the GPU's) */
+	if (s->pending && s->cb != nil) {
+		(void)wait_cb_locked(s->cb, s->submit_t0);
+		MSG(void, id, SEL)(s->cb, sel_registerName("release"));
+		s->cb = nil;
+		s->pending = false;
+	}
+	struct gisp_params *P = &s->P;
+
+	isp_gpu_params(isp, f, width, height, video_range, P);
+
+	/* Copy only the active cropped RAW10 band into the GPU buffer (preserves byte offsets). */
 	size_t frame_bytes = (size_t)f->header_bytes + (size_t)f->stride * f->height;
 	uint64_t c0 = mach_absolute_time();
 
-	if (frame != G.frame) {
-		if (frame_locked(frame_bytes) == NULL) {
+	if (frame != s->frame) {
+		if (slot_frame_locked(s, frame_bytes) == NULL) {
 			return false;
 		}
-		memcpy(G.frame, frame, frame_bytes);
-	}
-	uint64_t in_ticks = mach_absolute_time() - c0;
-
-	isp_gpu_params(isp, f, width, height, video_range, &P);
-
-	size_t out_len = P.uv_off + (size_t)P.y_stride * ((height + 1) / 2);
-
-	if (G.out == nil || G.out_len < out_len) {
-		if (G.out != nil) {
-			MSG(void, id, SEL)(G.out, sel_registerName("release"));
+		uint32_t y_lo = P->y0 > 2 ? (P->y0 - 2) * 2 : 0;
+		uint32_t y_hi = (P->y0 + P->ch + 3) * 2;
+		if (y_hi > f->height) {
+			y_hi = f->height;
 		}
-		G.out = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"), out_len, 0);
-		G.out_len = G.out != nil ? out_len : 0;
-		if (G.out == nil) {
+		size_t start_off = (size_t)f->header_bytes + (size_t)y_lo * f->stride;
+		size_t end_off = (size_t)f->header_bytes + (size_t)y_hi * f->stride;
+		if (end_off > frame_bytes) {
+			end_off = frame_bytes;
+		}
+		if (start_off < end_off) {
+			memcpy(s->frame + start_off, frame + start_off, end_off - start_off);
+		}
+	}
+	s->in_ticks = mach_absolute_time() - c0;
+
+	size_t out_len = P->uv_off + (size_t)P->y_stride * ((height + 1) / 2);
+
+	if (s->out == nil || s->out_len < out_len) {
+		if (s->out != nil) {
+			MSG(void, id, SEL)(s->out, sel_registerName("release"));
+		}
+		s->out = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"), out_len, 0);
+		s->out_len = s->out != nil ? out_len : 0;
+		if (s->out == nil) {
 			failed("no staging buffer");
 			return false;
 		}
 	}
 	void *pool = objc_autoreleasePoolPush();
-	uint64_t t0 = mach_absolute_time();
+	s->submit_t0 = mach_absolute_time();
 
-	memcpy(MSG(void *, id, SEL)(G.params, sel_registerName("contents")), &P, sizeof(P));
+	memcpy(MSG(void *, id, SEL)(s->params, sel_registerName("contents")), P, sizeof(*P));
 
 	id cb = MSG(id, id, SEL)(G.queue, sel_registerName("commandBuffer"));
 	id enc = cb != nil ? MSG(id, id, SEL)(cb, sel_registerName("computeCommandEncoder")) : nil;
@@ -281,36 +365,46 @@ render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const 
 	SEL set = sel_registerName("setBuffer:offset:atIndex:");
 
 	MSG(void, id, SEL, id)(enc, sel_registerName("setComputePipelineState:"), G.pipeline);
-	MSG(void, id, SEL, id, unsigned long, unsigned long)(enc, set, G.params, 0, 0);
-	MSG(void, id, SEL, id, unsigned long, unsigned long)(enc, set, G.frame_buffer, 0, 1);
-	MSG(void, id, SEL, id, unsigned long, unsigned long)(enc, set, G.out, 0, 2);
-	mtl_size groups = { (P.n + GISP_THREADS - 1) / GISP_THREADS, 1, 1 }, threads = { GISP_THREADS, 1, 1 };
+	MSG(void, id, SEL, id, unsigned long, unsigned long)(enc, set, s->params, 0, 0);
+	MSG(void, id, SEL, id, unsigned long, unsigned long)(enc, set, s->frame_buffer, 0, 1);
+	MSG(void, id, SEL, id, unsigned long, unsigned long)(enc, set, s->out, 0, 2);
+	mtl_size groups = { (P->n + GISP_THREADS - 1) / GISP_THREADS, 1, 1 }, threads = { GISP_THREADS, 1, 1 };
 
 	MSG(void, id, SEL, mtl_size, mtl_size)(enc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), groups, threads);
 	MSG(void, id, SEL)(enc, sel_registerName("endEncoding"));
+	MSG(void, id, SEL)(cb, sel_registerName("retain"));
 	MSG(void, id, SEL)(cb, sel_registerName("commit"));
+	s->cb = cb;
+	s->width = width;
+	s->height = height;
+	s->sensor = f->sensor;
+	s->video_range = video_range;
+	s->pending = true;
+	objc_autoreleasePoolPop(pool);
+	return true;
+}
 
-	/*
-	 * (waited for 250 ms at most, not waitUntilCompleted: the worker blocked on a GPU that hangs holds the capture graph's
-	 * stop, and the graph kills the daemon -- BWGraph _timedOutWaitingForOperationToComplete, all63 12-01. Too late
-	 * once: the GPU is given up, its staging buffer may still be written)
-	 */
-	SEL status_sel = sel_registerName("status");
-	long status = MSG(long, id, SEL)(cb, status_sel);     /* MTLCommandBufferStatusCompleted: 4, Error: 5 */
-	static mach_timebase_info_data_t wtb;
-
-	if (wtb.denom == 0) {
-		mach_timebase_info(&wtb);
+static bool
+collect_slot_locked(struct gisp_slot *s, CVPixelBufferRef pb, uint32_t width, uint32_t height, bool video_range, uint32_t sensor)
+{
+	if (!s->pending || s->cb == nil) {
+		return false;
 	}
-	while (status < 4 && (mach_absolute_time() - t0) * wtb.numer / wtb.denom < 250000000ull) {
-		usleep(300);
-		status = MSG(long, id, SEL)(cb, status_sel);
-	}
+	void *pool = objc_autoreleasePoolPush();
+	uint64_t w0 = mach_absolute_time();
+	long status = wait_cb_locked(s->cb, s->submit_t0);
 	uint64_t t1 = mach_absolute_time();
+	id cb = s->cb;
+
+	s->cb = nil;
+	s->pending = false;
+
+	bool done = false;
 
 	if (status < 4) {
 		G.off = true;
 		told("the GPU took more than 250 ms for a frame: the processor makes the picture from now on");
+		MSG(void, id, SEL)(cb, sel_registerName("release"));
 		objc_autoreleasePoolPop(pool);
 		return false;
 	}
@@ -320,17 +414,27 @@ render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const 
 		error_text(MSG(id, id, SEL)(cb, sel_registerName("error")), text, sizeof(text));
 		told("the kernel's command buffer ended with status %ld (%s)", status, text);
 		failed("a frame the GPU did not make");
-	} else {
-		const uint8_t *o = MSG(void *, id, SEL)(G.out, sel_registerName("contents"));
+	} else if (pb != NULL && s->width == width && s->height == height && s->video_range == video_range && s->sensor == sensor) {
+		const struct gisp_params *P = &s->P;
+		const uint8_t *o = MSG(void *, id, SEL)(s->out, sel_registerName("contents"));
 		uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		size_t uv_row = ((size_t)width + 1) / 2 * 2;
+		uint32_t uvh = (height + 1) / 2;
 
-		for (uint32_t r = 0; r < height; r++) {
-			memcpy(y + r * ys, o + (size_t)r * P.y_stride, width);
+		if (ys == P->y_stride && width == ys) {
+			copy_wc_bytes(y, o, (size_t)height * ys);
+		} else {
+			for (uint32_t r = 0; r < height; r++) {
+				copy_wc_bytes(y + r * ys, o + (size_t)r * P->y_stride, width);
+			}
 		}
-		for (uint32_t r = 0; r < (height + 1) / 2; r++) {
-			memcpy(uv + r * uvs, o + P.uv_off + (size_t)r * P.y_stride, uv_row);
+		if (uvs == P->y_stride && uv_row == uvs) {
+			copy_wc_bytes(uv, o + P->uv_off, (size_t)uvh * uvs);
+		} else {
+			for (uint32_t r = 0; r < uvh; r++) {
+				copy_wc_bytes(uv + r * uvs, o + P->uv_off + (size_t)r * P->y_stride, uv_row);
+			}
 		}
 		done = true;
 		G.failures = 0;
@@ -341,31 +445,139 @@ render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const 
 		if (tb.denom == 0) {
 			mach_timebase_info(&tb);
 		}
-		static uint64_t in_ns, since, last_frames;
-
-		if (last_frames >= G.frames) {          /* (the self-test's count, set back to 0 after it) */
-			last_frames = 0;
-			since = 0;
+		if (G.last_frames >= G.frames) {          /* (the self-test's count, set back to 0 after it) */
+			G.last_frames = 0;
+			G.since = 0;
 		}
-
-		G.gpu_ns += (t1 - t0) * tb.numer / tb.denom;
+		G.wait_ns += (t1 - w0) * tb.numer / tb.denom;
 		G.copy_ns += (mach_absolute_time() - t1) * tb.numer / tb.denom;
-		in_ns += in_ticks * tb.numer / tb.denom;
-		if (G.frames == 1 || G.frames % 60 == 0) {
-			uint64_t now = mach_absolute_time(), n = G.frames - last_frames;
-			double secs = since != 0 ? (double)(now - since) * tb.numer / tb.denom / 1e9 : 0;
+		G.in_ns += s->in_ticks * tb.numer / tb.denom;
+		if (G.frames == 1 || G.frames == 5 || G.frames == 10 || G.frames == 20 || G.frames == 30 || G.frames % 60 == 0) {
+			uint64_t now = mach_absolute_time(), n = G.frames - G.last_frames;
+			double secs = G.since != 0 ? (double)(now - G.since) * tb.numer / tb.denom / 1e9 : 0;
 
 			n = n ? n : 1;
-			told("%llu frames %ux%u on the GPU: %.1f ms the frame in, %.1f ms the kernel, %.1f ms the copy out, a frame; "
-			    "%.1f frames a second", (unsigned long long)G.frames, width, height, in_ns / 1e6 / n, G.gpu_ns / 1e6 / n,
+			told("%llu frames %ux%u on the GPU: %.1f ms the frame in, %.1f ms wait, %.1f ms the copy out, a frame; "
+			    "%.1f frames a second", (unsigned long long)G.frames, width, height, G.in_ns / 1e6 / n, G.wait_ns / 1e6 / n,
 			    G.copy_ns / 1e6 / n, secs > 0 ? n / secs : 0);
-			G.gpu_ns = G.copy_ns = in_ns = 0;
-			since = now;
-			last_frames = G.frames;
+			G.wait_ns = G.copy_ns = G.in_ns = 0;
+			G.since = now;
+			G.last_frames = G.frames;
 		}
 	}
+	MSG(void, id, SEL)(cb, sel_registerName("release"));
 	objc_autoreleasePoolPop(pool);
 	return done;
+}
+
+static void
+flush_locked(void)
+{
+	for (int i = 0; i < 2; i++) {
+		struct gisp_slot *s = &G.slot[i];
+
+		if (s->pending && s->cb != nil) {
+			(void)wait_cb_locked(s->cb, s->submit_t0);
+			MSG(void, id, SEL)(s->cb, sel_registerName("release"));
+			s->cb = nil;
+			s->pending = false;
+		}
+	}
+	G.pending_idx = -1;
+}
+
+void
+gpu_isp_flush(void)
+{
+	pthread_mutex_lock(&gpu_lock);
+	flush_locked();
+	pthread_mutex_unlock(&gpu_lock);
+}
+
+static bool
+render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb,
+    uint32_t width, uint32_t height, bool video_range)
+{
+	/* Use a slot that is not carrying a pending pipelined preview frame. */
+	int idx = (G.pending_idx == 0) ? 1 : 0;
+	struct gisp_slot *s = &G.slot[idx];
+
+	if (!enqueue_slot_locked(s, isp, f, frame, width, height, video_range)) {
+		return false;
+	}
+	return collect_slot_locked(s, pb, width, height, video_range, f->sensor);
+}
+
+bool
+gpu_isp_render(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb, uint32_t width,
+    uint32_t height, bool video_range)
+{
+	pthread_mutex_lock(&gpu_lock);
+	bool done = render_locked(isp, f, frame, pb, width, height, video_range);
+	pthread_mutex_unlock(&gpu_lock);
+	return done;
+}
+
+int
+gpu_isp_pipeline_step(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb,
+    uint32_t width, uint32_t height, bool video_range)
+{
+	static int force_sync = -1;
+
+	if (force_sync < 0) {
+		force_sync = access("/private/var/tmp/camera-gpu-sync", F_OK) == 0 ? 1 : 0;
+	}
+	pthread_mutex_lock(&gpu_lock);
+	if (force_sync) {
+		if (G.pending_idx >= 0) {
+			flush_locked();
+		}
+		bool ok = render_locked(isp, f, frame, pb, width, height, video_range);
+		pthread_mutex_unlock(&gpu_lock);
+		return ok ? GISP_PIPE_OK : GISP_PIPE_FALLBACK;
+	}
+	if (!ready() || frame == NULL || (const uint8_t *)f != frame) {
+		pthread_mutex_unlock(&gpu_lock);
+		return GISP_PIPE_FALLBACK;
+	}
+	if (G.pending_idx < 0) {
+		if (!enqueue_slot_locked(&G.slot[0], isp, f, frame, width, height, video_range)) {
+			pthread_mutex_unlock(&gpu_lock);
+			return GISP_PIPE_FALLBACK;
+		}
+		G.pending_idx = 0;
+		G.head = 1;
+		pthread_mutex_unlock(&gpu_lock);
+		return GISP_PIPE_PRIMED;
+	}
+	int prev = G.pending_idx;
+	struct gisp_slot *ps = &G.slot[prev];
+
+	if (ps->width != width || ps->height != height || ps->video_range != video_range || ps->sensor != f->sensor) {
+		flush_locked();
+		if (!enqueue_slot_locked(&G.slot[0], isp, f, frame, width, height, video_range)) {
+			pthread_mutex_unlock(&gpu_lock);
+			return GISP_PIPE_FALLBACK;
+		}
+		G.pending_idx = 0;
+		G.head = 1;
+		pthread_mutex_unlock(&gpu_lock);
+		return GISP_PIPE_PRIMED;
+	}
+	/* 1. Collect frame N-1 (its GPU execution overlapped with read() + isp_measure() of frame N). */
+	bool ok = collect_slot_locked(ps, pb, width, height, video_range, f->sensor);
+
+	/* 2. Enqueue frame N immediately so GPU runs while CPU moves on to frame N+1. */
+	int cur = (int)(G.head & 1u);
+
+	if (enqueue_slot_locked(&G.slot[cur], isp, f, frame, width, height, video_range)) {
+		G.pending_idx = cur;
+		G.head = (G.head + 1u) & 1u;
+	} else {
+		G.pending_idx = -1;
+	}
+	pthread_mutex_unlock(&gpu_lock);
+	return ok ? GISP_PIPE_OK : GISP_PIPE_FALLBACK;
 }
 
 /*
@@ -394,7 +606,7 @@ self_test(void *unused)
 	CVPixelBufferRef pb = NULL;
 
 	pthread_mutex_lock(&gpu_lock);
-	if (G.frame != NULL) {
+	if (G.slot[0].frame != NULL || G.slot[1].frame != NULL) {
 		pthread_mutex_unlock(&gpu_lock);
 		told("self-test skipped: the camera is in use");
 		return NULL;
@@ -516,8 +728,9 @@ gpu_isp_init(void)
 	const char *name = getprogname();
 	pthread_t t;
 
+	/* (opt-in only: automatic boot+30s self-test allocated ~27 MB and compiled the Metal pipeline during app launches) */
 	if (name != NULL && strcmp(name, "cameracaptured") == 0 && access("/private/var/tmp/camera-cpu", F_OK) != 0 &&
-	    pthread_create(&t, NULL, self_test, NULL) == 0) {
+	    access("/private/var/tmp/camera-selftest", F_OK) == 0 && pthread_create(&t, NULL, self_test, NULL) == 0) {
 		pthread_detach(t);
 	}
 }

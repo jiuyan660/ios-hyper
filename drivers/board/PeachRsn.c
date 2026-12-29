@@ -116,8 +116,21 @@ static int key_data(PeachRsn *r, size_t bytes, unsigned group)
             if (group || rsn++ || n + 2 != r->ap_rsn_bytes ||
                 memcmp(p, r->ap_rsn, n + 2)) return PeachCeProtocol;
         } else if (p[0] == 221 && n >= 4 && !memcmp(p + 2, "\x00\x0f\xac\x01", 4)) {
-            if (gtk++ || n != 22 || (p[6] & ~7u) || p[7]) return PeachCeProtocol;
-            r->group_index = p[6] & 3; memcpy(r->gtk, p + 8, 16);
+            unsigned want_tkip = r->station && r->station->group_tkip;
+            unsigned want_len = want_tkip ? 38u : 22u;
+            if (gtk++ || n != want_len || (p[6] & ~7u) || p[7]) return PeachCeProtocol;
+            r->group_index = p[6] & 3;
+            if (want_tkip) {
+                /* EAPOL GTK KDE carries [0..15]=encr, [16..23]=AP TX MIC (STA RX MIC), [24..31]=AP RX MIC (STA TX MIC).
+                 * WMI expects [0..15]=encr, [16..23]=STA TX MIC, [24..31]=STA RX MIC. */
+                memcpy(r->gtk, p + 8, 16);
+                memcpy(r->gtk + 16, p + 32, 8);
+                memcpy(r->gtk + 24, p + 24, 8);
+                r->gtk_bytes = 32;
+            } else {
+                memcpy(r->gtk, p + 8, 16);
+                r->gtk_bytes = 16;
+            }
         }
         off += n + 2;
     }
@@ -206,14 +219,20 @@ static int receive_security(PeachRsn *r, const PeachRxInfo *info)
         !p || p->generation != s->peer_generation || p->peer != info->peer) return refuse(r, PeachRsnNoPeer);
     if (memcmp(info->transmitter, s->bssid, 6)) return refuse(r, PeachRsnOtherSender);
     if (!info->encrypted) return 1; /* only EAPOL is allowed clear below */
-    if (info->tid > 16 || info->cipher != 6 || !info->decrypted ||
-        (!info->multicast && info->key_index) || !info->pn || info->pn >= 0x1000000000000ull)
+    unsigned is_tkip_group = info->multicast && s->group_tkip;
+    unsigned cipher_ok = is_tkip_group ? (info->cipher == 4 || info->cipher == 2) : (info->cipher == 6 && info->pn != 0);
+    if (info->tid > 16 || !cipher_ok || !info->decrypted ||
+        (!info->multicast && info->key_index) || info->pn >= 0x1000000000000ull)
         return refuse(r, PeachRsnCipher);
     unsigned slot = info->multicast ? group_slot(r, info) : 0;
     const PeachWmiKey *key = &s->wmi->keys[slot];
     if (!key->installed) { r->refused_slot = slot; return refuse(r, PeachRsnNoKey); }
     if (r->pn_generation[slot] != key->generation) {
-        for (unsigned tid = 0; tid <= 16; tid++) { r->pn[slot][tid] = key->rsc; r->amsdu_open[slot][tid] = 0; }
+        for (unsigned tid = 0; tid <= 16; tid++) {
+            r->pn[slot][tid] = key->rsc;
+            r->amsdu_open[slot][tid] = 0;
+            r->pn_seen[slot][tid] = 0;
+        }
         r->pn_generation[slot] = key->generation;
     }
     /* (HakiOS 2026-12-08) a later MSDU of an A-MSDU carries its MPDU's PN: taken only right after that MPDU's first
@@ -224,12 +243,19 @@ static int receive_security(PeachRsn *r, const PeachRxInfo *info)
         if (info->amsdu == 3) r->amsdu_open[slot][info->tid] = 0;
         return 1;
     }
+    if (is_tkip_group && !r->pn_seen[slot][info->tid] && info->pn == r->pn[slot][info->tid]) {
+        r->pn_seen[slot][info->tid] = 1;
+        r->amsdu_open[slot][info->tid] = info->amsdu == 1;
+        return 1;
+    }
     if (info->pn <= r->pn[slot][info->tid]) {
         r->refused_slot = slot; r->refused_tid = info->tid;
         r->refused_pn = info->pn; r->refused_want = r->pn[slot][info->tid];
         return refuse(r, PeachRsnOldPn);
     }
-    r->pn[slot][info->tid] = info->pn; r->amsdu_open[slot][info->tid] = info->amsdu == 1; return 1;
+    r->pn[slot][info->tid] = info->pn;
+    r->pn_seen[slot][info->tid] = 1;
+    r->amsdu_open[slot][info->tid] = info->amsdu == 1; return 1;
 }
 int peach_rsn_receive(PeachRsn *r, const void *packet, size_t bytes, const PeachRxInfo *info)
 {
@@ -294,10 +320,12 @@ static int process(PeachRsn *r, unsigned char *e, size_t bytes)
     if (repeat_m3) {
         /* A lost M4 can cause a signed M3 with a newer counter. Answer it
          * only for the installed keys; never reinstall or reset any PN. */
+        unsigned gbytes = r->gtk_bytes ? r->gtk_bytes : 16u;
         const PeachWmiKey *t = &r->station->wmi->keys[0];
         const PeachWmiKey *g = &r->station->wmi->keys[r->group_index + 1];
         unsigned same = t->installed && g->installed &&
-            equal(t->bytes, r->ptk + 32, 16) && equal(g->bytes, r->gtk, 16);
+            (g->key_bytes ? g->key_bytes == gbytes : gbytes == 16u) &&
+            equal(t->bytes, r->ptk + 32, 16) && equal(g->bytes, r->gtk, gbytes);
         erase(r->gtk, sizeof(r->gtk));
         if (!same) return 0;
     }
@@ -316,7 +344,8 @@ static int install(PeachRsn *r, unsigned pair)
     const PeachHttPeer *p = peach_htt_peer(s->htt, 0, s->bssid);
     if (!p || p->generation != s->peer_generation) return PeachMhiDeviceError;
     PeachWmiKey *g = &s->wmi->keys[r->group_index + 1], *t = &s->wmi->keys[0];
-    unsigned group_changed = !g->installed || !equal(g->bytes, r->gtk, 16);
+    unsigned gbytes = r->gtk_bytes ? r->gtk_bytes : 16u;
+    unsigned group_changed = !g->installed || (g->key_bytes && g->key_bytes != gbytes) || !equal(g->bytes, r->gtk, gbytes);
     r->pair_changed = pair && (!t->installed || !equal(t->bytes, r->ptk + 32, 16));
     /* RX descriptors carry the key index, not its generation. Until the
      * old RX/TX queues can be demonstrably drained, replacing an occupied
@@ -334,7 +363,8 @@ static int install(PeachRsn *r, unsigned pair)
     if (s->wmi->htc->ops.log) s->wmi->htc->ops.log(s->wmi->htc->ops.context,
         "RSN expected WMI group/pair key generations", r->expected_keys[0], r->expected_keys[1]);
     if (pair) RTRY(r, peach_wmi_install_ccmp(s->wmi, s->htt, 0, 0, r->ptk + 32, 0));
-    RTRY(r, peach_wmi_install_ccmp(s->wmi, s->htt, 1, r->group_index, r->gtk, r->group_rsc));
+    if (gbytes == 32u) RTRY(r, peach_wmi_install_tkip_group(s->wmi, s->htt, r->group_index, r->gtk, r->group_rsc));
+    else RTRY(r, peach_wmi_install_ccmp(s->wmi, s->htt, 1, r->group_index, r->gtk, r->group_rsc));
     erase(r->gtk, sizeof(r->gtk));
     r->phase = PeachRsnKeys; r->deadline = now(r) + 10000000; return 0;
 }

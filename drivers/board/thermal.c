@@ -259,7 +259,7 @@ static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to
 static int poke;
 
 #define TH_GUARD_MOST           9
-#define TH_GUARD_PARK           2
+#define TH_GUARD_PARK           3 /* 2026-12-27: park prime cores at step 3 (was 2) to avoid transient 82-83C stutters; 45s hold & critical redlines unchanged */
 /*
  * trip, clear, critical: tenths of a degree. (perf 2026-12-10, owner's item 3) 85 / 77 C, were 80 / 70: in the robot benchmark
  * the hottest sensor sat at 76-80 C, so a step taken at 80 was never given back (70 never came) and the GPU ran the whole
@@ -269,7 +269,7 @@ static int poke;
 /* (2026-12-11, owner for the calls default kernel: "back to 80/70" -- 85/77 gave no gain in the bench; th_gtrip=850 th_gclear=770
  * still picks the 12-10 values) */
 /* (2026-12-18, local tuning) 82/74 C balanced guard: cooler than 85/77 while recovering cleanly without sticky 422 MHz lock; 100 C critical and hardware LMh intact. */
-static struct th_policy guard_policy = { 820, 740, 1000 };
+static struct th_policy guard_policy = { 860, 790, 980 }; /* 2026-12-28: prevent 69-75C lock at guard 3-8 while wireless charging; 98C critical & LMh intact */
 static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
 static bool guard_may_park, guard_parked;
@@ -318,7 +318,7 @@ guard_park(bool park)
  * cools within a second of their stopping, and given back at once they made it again as fast -- 66 -> 81 -> 101.5 C, parked,
  * back, again, through iOS's whole start-up (dd4-120). Looked at every look the guard is at 0 (guard_look_idle()).
  */
-#define TH_GUARD_PARK_S         20
+#define TH_GUARD_PARK_S         25 /* 2026-12-28: recover prime cores faster after brief app bursts while keeping 98C critical & LMh intact */
 static uint64_t guard_parked_at;
 
 static void
@@ -466,7 +466,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 
 			say("thermal: hottest sensor %s C (controller %u sensor %u; each controller's hottest:%s), guard %u%s\n",
 			    tenths_text(t, degrees, sizeof(degrees)), which / TH_SENSORS, which % TH_SENSORS,
-			    controllers_text(all, sizeof(all)), guard, mode >= 2 ? "" : " (thermal=1: looking only)");
+			    controllers_text(all, sizeof(all)), guard, mode >= 2 ? "" : " (thermal=1: passive, guard active)");
 		}
 		assert_wait_timeout(&poke, THREAD_UNINT, period_ms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);

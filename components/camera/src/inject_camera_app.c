@@ -626,12 +626,45 @@ triple_for(id zooms, double *most)
 {
 	long n = array_count(zooms);
 	double first = n > 0 ? array_double(zooms, 0) : 0;
+	bool has_wide = false, has_tele = false;
 
 	*most = n > 0 ? array_double(zooms, n - 1) : 0;
-	if (!label_fix || !back_open() || fabs(first - 1) > 1e-6 || *most <= 10) {
+	if (!label_fix || !back_open() || n < 2 || fabs(first - 1.0) > 0.05 || *most <= 10.0) {
 		return false;
 	}
-	return n == 2 || (n == 3 && fabs(array_double(zooms, 1) - 2) < 1e-6);
+	for (long i = 0; i < n; i++) {
+		double v = array_double(zooms, i);
+
+		if (fabs(v - 2.0) < 0.05) {
+			has_wide = true;
+		}
+		if (fabs(v - 10.0) < 0.25) {
+			has_tele = true;
+		}
+	}
+	return !has_wide || !has_tele;
+}
+
+static void
+log_zoom_list(const char *tag, id zooms, id labels, bool rewritten)
+{
+	static char seen[12][160];
+	static int nseen;
+	char z[64], d[64], key[160];
+
+	array_text(zooms, z, sizeof(z));
+	array_text(labels, d, sizeof(d));
+	snprintf(key, sizeof(key), "%s|%s|%s|%d", tag, z, d, rewritten ? 1 : 0);
+	for (int i = 0; i < nseen; i++) {
+		if (strcmp(seen[i], key) == 0) {
+			return;
+		}
+	}
+	if (nseen < 12) {
+		strlcpy(seen[nseen++], key, sizeof(seen[0]));
+		say("hakios: Camera: zoom list %s: [%s] / [%s]%s\n", tag, z, d,
+		    rewritten ? " -> [1 2 10 max] / [0.5 1 5 max/2]" : " (kept)");
+	}
 }
 
 static id
@@ -639,8 +672,10 @@ get_zoom_factors(id self, SEL sel)
 {
 	id zooms = original_get_zooms(self, sel);
 	double most;
+	bool rw = triple_for(zooms, &most);
 
-	if (triple_for(zooms, &most)) {
+	log_zoom_list("get_zoom", zooms, original_get_labels(self, sel_registerName("_displayZoomFactors")), rw);
+	if (rw) {
 		double tz[4] = { 1, 2, 10, most };
 
 		return number_array(tz, 4);

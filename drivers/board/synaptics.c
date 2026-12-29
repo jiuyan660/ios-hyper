@@ -34,6 +34,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
 #include "log.h"          /* (iOS 27 track) the loader's log at once: the kernel's ring is overwritten */
+#include "fp_goodix_us2.h" /* read-only popsicle goodix_us2 FOD target hitbox (opt-in fod_probe=1) */
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
@@ -1412,6 +1413,8 @@ tcm_talk(void)
 static uint32_t touch_max_x = 1200, touch_max_y = 2608;
 static bool touch_down[TOUCH_FINGERS];
 static uint32_t touch_x[TOUCH_FINGERS], touch_y[TOUCH_FINGERS];
+static bool fod_probe = false, fod_in[TOUCH_FINGERS];
+static uint32_t fod_logged = 0;
 
 static uint32_t
 touch_scale(uint32_t v, uint32_t max)
@@ -1432,6 +1435,27 @@ touch_report(const uint8_t *data, uint32_t length, uint32_t *logged)
 		if (o + TOUCH_OBJECT_SIZE > data + length || finger >= TOUCH_FINGERS || kind == 0) {
 			continue;
 		}
+		if (fod_probe) {
+			uint32_t raw_x = x, raw_y = y;
+			bool in_box = popsicle_fp_in_us_target(raw_x, raw_y);
+			if (in_box && !fod_in[finger]) {
+				fod_in[finger] = true;
+				if (fod_logged < 64) {
+					hakios_say("syna: fod-probe: ENTER f=%u %s raw=%u,%u z=%u w=%u,%u (target=%u,%u..%u,%u)\n",
+					    finger, touch_down[finger] ? "move" : "down", raw_x, raw_y,
+					    (uint32_t)(o[5] | o[6] << 8), o[7], o[8],
+					    POPSICLE_FP_US_TARGET_LEFT, POPSICLE_FP_US_TARGET_TOP,
+					    POPSICLE_FP_US_TARGET_RIGHT, POPSICLE_FP_US_TARGET_BOTTOM);
+					fod_logged++;
+				}
+			} else if (!in_box && fod_in[finger]) {
+				fod_in[finger] = false;
+				if (fod_logged < 64) {
+					hakios_say("syna: fod-probe: LEAVE f=%u raw=%u,%u\n", finger, raw_x, raw_y);
+					fod_logged++;
+				}
+			}
+		}
 		x = touch_scale(MIN(x, touch_max_x - 1), touch_max_x);
 		y = touch_scale(MIN(y, touch_max_y - 1), touch_max_y);
 		seen[finger] = true;
@@ -1449,6 +1473,13 @@ touch_report(const uint8_t *data, uint32_t length, uint32_t *logged)
 		if (touch_down[f] && !seen[f]) {
 			hakios_touch_post(HAKIOS_TOUCH_UP, f, touch_x[f], touch_y[f]);
 			touch_down[f] = false;
+			if (fod_probe && fod_in[f]) {
+				fod_in[f] = false;
+				if (fod_logged < 64) {
+					hakios_say("syna: fod-probe: UP f=%u\n", f);
+					fod_logged++;
+				}
+			}
 			if (*logged < 20) {
 				hakios_say("syna: touch: finger %u up\n", f);
 				(*logged)++;
@@ -1486,6 +1517,13 @@ touch_let_go(uint32_t *released)
 		if (touch_down[f]) {
 			hakios_touch_post(HAKIOS_TOUCH_UP, f, touch_x[f], touch_y[f]);
 			touch_down[f] = false;
+			if (fod_probe && fod_in[f]) {
+				fod_in[f] = false;
+				if (fod_logged < 64) {
+					hakios_say("syna: fod-probe: UP f=%u\n", f);
+					fod_logged++;
+				}
+			}
 			(*released)++;
 		}
 	}
@@ -1733,6 +1771,17 @@ hakios_synaptics_init(void)
 			return;
 		}
 		level = 3;
+	}
+	{
+		uint32_t fp_arg = 0;
+		if (PE_parse_boot_argn("fod_probe", &fp_arg, sizeof(fp_arg)) && fp_arg != 0) {
+			fod_probe = true;
+			hakios_say("syna: fod-probe: enabled read-only for %s (%s, %u,%u..%u,%u, delay=%ums)\n",
+			    POPSICLE_FP_VENDOR_NAME, POPSICLE_FP_QUP_SE,
+			    POPSICLE_FP_US_TARGET_LEFT, POPSICLE_FP_US_TARGET_TOP,
+			    POPSICLE_FP_US_TARGET_RIGHT, POPSICLE_FP_US_TARGET_BOTTOM,
+			    POPSICLE_FP_FOD_DELAY_MS);
+		}
 	}
 	syna_run(level);
 }

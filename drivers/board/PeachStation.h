@@ -13,7 +13,7 @@ typedef struct {
     PeachHtt *htt;
     PeachRx *rx;
     PeachTx *tx;
-    unsigned phase, security, sequence, on_air_status, requested_caps;
+    unsigned phase, security, group_tkip, sequence, on_air_status, requested_caps;
     uint32_t peer_generation;
     unsigned char bssid[6], rates[12], rsn[22], frame[512];
     unsigned rate_count, rsn_bytes;

@@ -55,7 +55,7 @@
  * SCMI_MAIN_KHZ by their busiest core's load (at SCMI_MAIN_JUMP percent busy straight to the top), less 200 MHz a step of
  * the thermal guard. Boot-arg scmi_main=0: left at the level found, as before; scmi_main=KHZ: another most.
  */
-#define SCMI_MAIN_KHZ     3033600
+#define SCMI_MAIN_KHZ     2600000 /* 2026-12-26: balanced thermal cap (was 3033600) */
 #define SCMI_MAIN_JUMP    60
 static uint32_t scmi_limit_top[SCMI_DOMAINS_MAX];       /* each domain's limits' top, as found */
 static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
@@ -66,7 +66,7 @@ static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
  * (the range's top; the floor its own): SCMI_PRIME_LIMIT_KHZ less 300 MHz a step of the thermal guard. Boot-arg
  * scmi_prime_max=KHZ another, 0: no limits sent (as before). At the run's end the range is given back whole.
  */
-#define SCMI_PRIME_LIMIT_KHZ    3800000
+#define SCMI_PRIME_LIMIT_KHZ    3000000 /* 2026-12-26: stop 3.8GHz spikes while listening to music (was 3800000) */
 static uint32_t scmi_prime_limit_khz = SCMI_PRIME_LIMIT_KHZ;
 static uint32_t scmi_limit_now[SCMI_DOMAINS_MAX];       /* the range's top as we last set it (0: never set) */
 static uint32_t scmi_limit_floor[SCMI_DOMAINS_MAX];     /* the range's bottom, as found */
@@ -528,7 +528,7 @@ hakios_scmi_perf_quiesce(void)
  * once (SCMI_MAIN_JUMP / 90 % busy) and come down only after GOV_DOWN_LOOKS quiet looks. Boot-args scmi_prime_least=KHZ,
  * scmi_main_least=KHZ (0: the floor as before).
  */
-#define GOV_PRIME_LEAST_KHZ     1977600
+#define GOV_PRIME_LEAST_KHZ     1000000 /* 2026-12-26: let prime cores idle at 1.0GHz instead of 1.98GHz */
 #define GOV_MAIN_LEAST_KHZ      1200000
 static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = GOV_MAIN_LEAST_KHZ;
 #define GOV_FAILURES    5
@@ -592,7 +592,8 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 	const bool prime = d == scmi_domains - 1;
 	/* the prime cores: 1 GHz..SCMI_PRIME_KHZ, to the top at 90 % busy; the others (12-07): the level found..scmi_main_khz, at 60 % */
 	const bool fc = scmi_fc_level[d] != NULL && (scmi_fc_mode == 2 || prime);
-	const uint32_t most_khz = prime ? (fc ? scmi_khz[d][scmi_top[d]] : SCMI_PRIME_KHZ) : scmi_main_khz;
+	const uint32_t fc_top = scmi_prime_limit_khz ? MIN(scmi_khz[d][scmi_top[d]], scmi_prime_limit_khz) : scmi_khz[d][scmi_top[d]];
+	const uint32_t most_khz = prime ? (fc ? fc_top : SCMI_PRIME_KHZ) : scmi_main_khz;
 	const uint32_t jump = prime ? 90 : SCMI_MAIN_JUMP;
 	const uint32_t least_khz = prime ? (fc && gov_prime_least_khz ? gov_prime_least_khz : GOV_LEAST_KHZ) :
 	    scmi_khz[d][scmi_floor[d]];

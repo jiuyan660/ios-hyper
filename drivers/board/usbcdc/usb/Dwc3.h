@@ -50,9 +50,8 @@ struct dwc3;
 #define DWC3_INIT_FLAG_NO_NCM     (1u << 0)
 #define DWC3_INIT_FLAG_NO_MTP     (1u << 1)
 #define DWC3_INIT_FLAG_SUPERSPEED (1u << 2)
-#define DWC3_INIT_FLAG_APPLE_MODE    (1u << 3)
-#define DWC3_INIT_FLAG_APPLE_NCM     (1u << 4)
-#define DWC3_INIT_FLAG_FORCE_RECOVER (1u << 5)
+#define DWC3_INIT_FLAG_APPLE_MODE (1u << 3)
+#define DWC3_INIT_FLAG_APPLE_NCM  (1u << 4)
 
 struct dwc3_init_diag {
     uint32_t snpsid;
@@ -248,10 +247,4 @@ uint8_t *dwc3_mux_tx_buffer(struct dwc3 *dev, uint32_t *cap_out);
 int dwc3_mux_tx_commit(struct dwc3 *dev, uint32_t bytes);
 int dwc3_mux_tx_queue_zlp(struct dwc3 *dev);
 void dwc3_mux_get_stats(const struct dwc3 *dev, struct dwc3_mux_stats *out);
-
-/* Wave-68 self-healing link health & enumeration progress telemetry (read-only). */
-int dwc3_configured(const struct dwc3 *dev);
-uint32_t dwc3_bus_resets(const struct dwc3 *dev);
-uint32_t dwc3_ep0_activity(const struct dwc3 *dev);
-uint32_t dwc3_com6_errors(const struct dwc3 *dev);
 #endif

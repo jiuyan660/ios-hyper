@@ -59,6 +59,7 @@
  * then the boot-args above do the same, and a board not described at all gets backend soft.
  */
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -68,6 +69,11 @@
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>       /* (popsicle: proc_selfname, for the write log) */
 #include <sys/sysctl.h>
+#ifndef FAKEKERNEL_H
+#include <miscfs/devfs/devfs.h>
+#include <sys/conf.h>
+#include <sys/uio.h>
+#endif
 #include <sys/systm.h>
 
 #include "kernel.h"
@@ -188,6 +194,25 @@ bl_choose(void)
 static volatile uint32_t user_level = 600;      /* the slider */
 static volatile uint32_t automatic;             /* automatic brightness */
 static volatile uint32_t power = 1;             /* the display: 0 off, 1 on, 2 dimmed (hw.backlight.power) */
+static volatile uint32_t aod_enabled = 0;       /* legacy mock /dev/hakios-aod overlay (default 0 so native iOS AOD shows) */
+static volatile uint32_t aod_hide;              /* pocket / face-down hide (hw.backlight.aod_hide) */
+static volatile uint32_t aod_level = 380;       /* soft AOD panel level 10..600 (hw.backlight.aod_level; ~12% linear light) */
+static volatile uint32_t aod_1hz_enabled;        /* opt-in only (default 0): clearing INTF_1 AUTOREFRESH stalled DPU CTL0 to 0 Hz on p2_42_0d_0b */
+static volatile uint32_t aod_1hz_cmd;           /* opt-in: also send p2_42_0d_0b 1Hz LTPO + doze DCS (hw.backlight.aod_1hz_cmd) */
+static volatile uint32_t aod_measured_hz;       /* last measured INTF_1 Hz during AOD transition (hw.backlight.aod_hz) */
+#ifndef FAKEKERNEL_H
+#define FRONT_AOD_W     600u
+#define FRONT_AOD_H     1304u
+#define FRONT_AOD_STRIDE (FRONT_AOD_W * 4u)
+#define FRONT_AOD_BYTES (FRONT_AOD_STRIDE * FRONT_AOD_H)
+static uint8_t *aod_buf;
+static volatile bool aod_ready;
+static volatile bool aod_showing;
+static volatile bool aod_1hz_active;
+static volatile bool aod_1hz_cmd_sent;
+static uint32_t aod_saved_autorefresh;
+static uint32_t aod_doze_dbv_sent;
+#endif
 static volatile uint32_t thermal_cap = BL_LEVEL_MAX;    /* the most the panel may show while the phone is hot */
 static volatile int32_t auto_offset;            /* the user's move of the curve */
 static volatile uint32_t ambient_mlx = 300000;  /* the light around, thousandths of a lux (an office until told) */
@@ -525,6 +550,59 @@ static const uint8_t panel_hz_60[] = {
 	0
 };
 static bool panel_at_120;
+
+/*
+ * (popsicle, 2026-12-28) Xiaomi 17 Pro Max main panel (qcom,mdss_dsi_p2_42_0d_0b_mp_prim_dsc_cmd)
+ * extracted read-only from the phone's live DT:
+ *   - timing@wqhd_idle_120_to_1hz_index_06/qcom,mdss-dsi-timing-switch-command (identical to auto_120_to_1hz_index_8)
+ *   - timing@wqhd_normal_120hz_index_00/qcom,mdss-dsi-timing-switch-command
+ *   - mi,mdss-dsi-doze-hbm-command (0x51 0x02 0x60), doze-lbm-command (0x51 0x00 0x2d), nolp-command (0x51 0x00 0x23)
+ * Only used during front-screen AOD when opt-in hw.backlight.aod_1hz_cmd=1; never touches normal boot 120 Hz path.
+ */
+static const uint8_t panel_p2_idle_1hz[] = {
+	2, 0x6c, 0x00,
+	3, 0x75, 0xc0, 0x04,
+	4, 0x71, 0x00, 0x00, 0x00,
+	3, 0xf0, 0xaa, 0x16,
+	2, 0xd0, 0x03,
+	2, 0x65, 0x01,
+	2, 0xd1, 0x01,
+	2, 0xd2, 0x01,
+	2, 0x65, 0x02,
+	4, 0xd2, 0x0a, 0x53, 0x0f,
+	2, 0x76, 0x01,
+	2, 0x77, 0x01,
+	3, 0xf0, 0xaa, 0x10,
+	2, 0xcf, 0x09,
+	3, 0xf0, 0xaa, 0x17,
+	2, 0xc2, 0x80,
+	3, 0xf0, 0xaa, 0x00,
+	0
+};
+static const uint8_t panel_p2_normal_120[] = {
+	2, 0x6c, 0x00,
+	3, 0x75, 0x00, 0x00,
+	4, 0x71, 0x00, 0x00, 0x00,
+	3, 0xf0, 0xaa, 0x16,
+	2, 0xd0, 0x00,
+	2, 0x65, 0x01,
+	2, 0xd1, 0x00,
+	2, 0xd2, 0x01,
+	2, 0x76, 0x00,
+	2, 0x77, 0x00,
+	3, 0xf0, 0xaa, 0x10,
+	2, 0xcf, 0x17,
+	3, 0xf0, 0xaa, 0x17,
+	2, 0xc2, 0x80,
+	3, 0xf0, 0xaa, 0x00,
+	0
+};
+static const uint8_t panel_p2_doze_hbm[] = { 0x51, 0x02, 0x60 };
+static const uint8_t panel_p2_doze_lbm[] = { 0x51, 0x00, 0x2d };
+static const uint8_t panel_p2_nolp[]     = { 0x51, 0x00, 0x23 };
+
+#define POPSICLE_INTF1_AUTOREFRESH 0x2b4u
+#define POPSICLE_INTF1_FRAME_CNT   0x0acu
 
 /*
  * The main panel's interface, INTF_1 (DSI 0): Android DT qcom,mdss_mdp@9800000 qcom,sde-intf-off 0x18f000 (= Linux
@@ -1122,6 +1200,16 @@ hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t str
 	bool shown;
 
 	lck_mtx_lock(&dd_lock);
+#ifndef FAKEKERNEL_H
+	if (power == 0 && aod_enabled && aod_ready && !aod_hide && aod_buf != NULL) {
+		/* Keep scanning out the front-screen AOD buffer instead of backboardd's final black frame. */
+		lck_mtx_unlock(&dd_lock);
+		return true;
+	}
+	if (power != 0) {
+		aod_showing = false;
+	}
+#endif
 	shown = dd_show(pixels, width, height, stride);
 	lck_mtx_unlock(&dd_lock);
 	return shown;
@@ -1279,6 +1367,98 @@ panel_switch(const uint8_t *list, const char *what)
 	say("backlight: panel: %s: %u of %u commands sent\n", what, sent, all);
 	return sent == all;
 }
+
+#ifndef FAKEKERNEL_H
+/* Route-A hardware 1Hz AOD: pause INTF_1 AUTOREFRESH (single-frame CTL_START updates), optional p2_42_0d_0b 1Hz LTPO DCS. */
+static void
+aod_1hz_kick_frame_locked(void)
+{
+	if (!aod_1hz_active || dd.mdp == 0) {
+		return;
+	}
+	wr(dd.mdp + DD_CTL0 + 0x1c, 1); /* CTL_START: push exactly one frame into panel GRAM */
+}
+
+static void
+aod_1hz_enter(uint32_t lv)
+{
+	if (aod_1hz_active || !aod_1hz_enabled || profile.backend != BL_DCS || profile.video_mode ||
+	    profile.board == NULL || strcmp(profile.board, "popsicle") != 0) {
+		return;
+	}
+	if (intf1 == 0) {
+		intf1 = ml_io_map(POPSICLE_INTF1, 0x1000);
+	}
+	if (intf1 == 0 || !dsi_reachable(true)) {
+		return;
+	}
+	uint32_t prev_ar = rd(intf1 + POPSICLE_INTF1_AUTOREFRESH);
+	aod_saved_autorefresh = (prev_ar != 0) ? prev_ar : 0x80000001u;
+	wr(intf1 + POPSICLE_INTF1_AUTOREFRESH, 0);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	/* Per refs/ios-mh2lm FRAMEBUFFER-POWER-F2: drain MDP busy on command-mode DSI without waiting on TE/row advance. */
+	if (dsi != 0 && dsi_reachable(true)) {
+		uint64_t until = now_us() + 200000;
+		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) && now_us() < until) {
+			delay(200);
+		}
+	}
+	aod_1hz_active = true;
+	aod_doze_dbv_sent = 0;
+	if (dd.mdp != 0) {
+		lck_mtx_lock(&dd_lock);
+		aod_1hz_kick_frame_locked();
+		lck_mtx_unlock(&dd_lock);
+	}
+	if (aod_1hz_cmd && !aod_1hz_cmd_sent) {
+		aod_1hz_cmd_sent = panel_switch(panel_p2_idle_1hz, "aod -> p2 idle 1Hz");
+		if (aod_1hz_cmd_sent) {
+			const uint8_t *cmd = (lv <= 200) ? panel_p2_doze_lbm : panel_p2_doze_hbm;
+			(void)dcs_send_bytes(cmd, 3);
+			aod_doze_dbv_sent = (lv <= 200) ? 1u : 2u;
+		}
+	}
+	uint32_t f0 = rd(intf1 + POPSICLE_INTF1_FRAME_CNT);
+	delay_for_interval(500, NSEC_PER_MSEC);
+	uint32_t hz = 0;
+	if (dsi_reachable(true)) {
+		uint32_t f1 = rd(intf1 + POPSICLE_INTF1_FRAME_CNT);
+		hz = (f1 - f0) * 2u;
+	}
+	aod_measured_hz = hz;
+	say("backlight: aod-1hz: enter (autorefresh %#x -> 0, cmd=%u/%d, intf %u Hz)\n",
+	    aod_saved_autorefresh, (unsigned)aod_1hz_cmd, (int)aod_1hz_cmd_sent, hz);
+}
+
+static void
+aod_1hz_exit(void)
+{
+	if (!aod_1hz_active) {
+		return;
+	}
+	bool restored_cmd = false;
+	if (aod_1hz_cmd_sent && dsi_reachable(true)) {
+		(void)dcs_send_bytes(panel_p2_nolp, sizeof(panel_p2_nolp));
+		restored_cmd = panel_switch(panel_p2_normal_120, "aod -> p2 normal 120Hz");
+		aod_1hz_cmd_sent = false;
+		aod_doze_dbv_sent = 0;
+		shown_raw = 0;
+	}
+	uint32_t ar = (aod_saved_autorefresh != 0) ? aod_saved_autorefresh : 0x80000001u;
+	if (intf1 != 0 && dsi_reachable(true)) {
+		wr(intf1 + POPSICLE_INTF1_AUTOREFRESH, ar);
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+	if (dd.mdp != 0) {
+		lck_mtx_lock(&dd_lock);
+		wr(dd.mdp + DD_CTL0 + 0x1c, 1);
+		lck_mtx_unlock(&dd_lock);
+	}
+	aod_1hz_active = false;
+	aod_measured_hz = 0;
+	say("backlight: aod-1hz: exit (autorefresh -> %#x, cmd_restored=%d)\n", ar, (int)restored_cmd);
+}
+#endif
 
 static bool
 dcs_send(uint32_t raw)
@@ -1447,8 +1627,10 @@ apply_dark(void)
 	return true;
 }
 
-/* dimmed (the idle timer's first step, or Darwin's dimmed display mode): at most this */
-#define BL_DIMMED_MAX   150
+/* dimmed (the idle timer's first step, or Darwin's dimmed / native Always-On display mode):
+ * gamma 2.2 means level 180 was only 2.3% linear light (wallpaper invisible); 320..480 is ~8..20%. */
+#define BL_AOD_MIN      320
+#define BL_DIMMED_MAX   480
 
 #define TICK_MS         50
 
@@ -1471,6 +1653,53 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
 		if (on == 0) {
+#ifndef FAKEKERNEL_H
+			if (aod_enabled && aod_ready && !aod_hide && aod_buf != NULL) {
+				uint32_t lv = aod_level;
+				if (lv < 10) lv = 10;
+				if (lv > 600) lv = 600;
+				if (lv > cap) lv = cap;
+				if (!aod_showing) {
+					lck_mtx_lock(&dd_lock);
+					if (dd_show(aod_buf, FRONT_AOD_W, FRONT_AOD_H, FRONT_AOD_STRIDE)) {
+						aod_showing = true;
+					}
+					lck_mtx_unlock(&dd_lock);
+				}
+				if (aod_showing) {
+					if (aod_1hz_enabled && !aod_1hz_active) {
+						aod_1hz_enter(lv);
+					} else if (!aod_1hz_enabled && aod_1hz_active) {
+						aod_1hz_exit();
+					} else if (aod_1hz_active && aod_1hz_cmd && !aod_1hz_cmd_sent) {
+						aod_1hz_cmd_sent = panel_switch(panel_p2_idle_1hz, "aod -> p2 idle 1Hz");
+					}
+					if (aod_1hz_cmd_sent) {
+						uint32_t want_band = (lv <= 200) ? 1u : 2u;
+						if (want_band != aod_doze_dbv_sent) {
+							const uint8_t *cmd = (want_band == 1u) ? panel_p2_doze_lbm : panel_p2_doze_hbm;
+							if (dcs_send_bytes(cmd, 3)) {
+								aod_doze_dbv_sent = want_band;
+								shown_level = lv;
+							}
+						}
+					} else {
+						(void)apply(lv);
+					}
+					dark = false;
+					behind = true;
+					assert_wait_timeout(&poke, THREAD_UNINT, 250, NSEC_PER_MSEC);
+					if (pokes != seen) {
+						clear_wait(current_thread(), THREAD_AWAKENED);
+						continue;
+					}
+					thread_block(THREAD_CONTINUE_NULL);
+					continue;
+				}
+			}
+			aod_1hz_exit();
+			aod_showing = false;
+#endif
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
 			if (!dark) {
 				dark = apply_dark();
@@ -1488,6 +1717,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
 		}
+#ifndef FAKEKERNEL_H
+		aod_1hz_exit();
+#endif
 		dark = false;
 
 		if (by_hand) {
@@ -1497,7 +1729,10 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			reference_mlx = lux;
 			target = want;
 		}
-		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
+		{
+			uint32_t aod_min = aod_level < 10 ? 10 : (aod_level > BL_DIMMED_MAX ? BL_DIMMED_MAX : aod_level);
+			goal = on == 2 ? (target > BL_DIMMED_MAX ? BL_DIMMED_MAX : (target < aod_min ? aod_min : target)) : target;
+		}
 		goal = goal > cap ? cap : goal;
 		if (now != goal << 10) {
 			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
@@ -1705,6 +1940,125 @@ SYSCTL_PROC(_hw_backlight, OID_AUTO, backend, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 SYSCTL_PROC(_hw_backlight, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_names, "A",
     "where the light readings come from");
 
+static int
+sysctl_aod_u32 SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg2)
+	volatile uint32_t *slot = (volatile uint32_t *)arg1;
+	uint32_t value = *slot;
+	int changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (slot == &aod_level) {
+		if (value < 10) value = 10;
+		if (value > 600) value = 600;
+	} else {
+		value = value != 0 ? 1 : 0;
+	}
+	*slot = value;
+	if (slot == &aod_1hz_enabled || slot == &aod_1hz_cmd) {
+		say("backlight: aod-1hz: %s = %u\n", slot == &aod_1hz_enabled ? "aod_1hz" : "aod_1hz_cmd", value);
+	}
+	bl_poke();
+	return 0;
+}
+
+SYSCTL_PROC(_hw_backlight, OID_AUTO, aod, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &aod_enabled), 0, sysctl_aod_u32, "IU", "front-screen AOD enabled");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_hide, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &aod_hide), 0, sysctl_aod_u32, "IU", "front-screen AOD hidden (pocket/face-down)");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &aod_level), 0, sysctl_aod_u32, "IU", "front-screen AOD brightness level (10..600)");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_1hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &aod_1hz_enabled), 0, sysctl_aod_u32, "IU", "stop INTF_1 AUTOREFRESH during AOD (1Hz single-frame updates)");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_1hz_cmd, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &aod_1hz_cmd), 0, sysctl_aod_u32, "IU", "opt-in: send p2_42_0d_0b 1Hz LTPO + doze DCS during AOD");
+SYSCTL_UINT(_hw_backlight, OID_AUTO, aod_hz, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &aod_measured_hz), 0,
+    "last measured INTF_1 Hz during AOD");
+
+#ifndef FAKEKERNEL_H
+static int
+aod_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	return 0;
+}
+
+static int
+aod_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	return 0;
+}
+
+static int
+aod_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	off_t off = uio_offset(uio);
+	user_ssize_t resid = uio_resid(uio);
+
+	if (off < 0 || (uint64_t)off >= FRONT_AOD_BYTES || resid <= 0) {
+		return off < 0 ? EINVAL : 0;
+	}
+	if (aod_buf == NULL) {
+		lck_mtx_lock(&dd_lock);
+		if (aod_buf == NULL) {
+			aod_buf = (uint8_t *)kalloc_data(FRONT_AOD_BYTES, Z_WAITOK | Z_ZERO);
+		}
+		lck_mtx_unlock(&dd_lock);
+		if (aod_buf == NULL) {
+			return ENOMEM;
+		}
+	}
+	size_t avail = FRONT_AOD_BYTES - (size_t)off;
+	int take = (size_t)resid < avail ? (int)resid : (int)avail;
+	int error = uiomove((caddr_t)(aod_buf + off), take, uio);
+	if (error != 0) {
+		return error;
+	}
+	dd_clean(aod_buf + off, (size_t)take);
+	if ((size_t)off + (size_t)take >= FRONT_AOD_BYTES / 2 || aod_ready) {
+		aod_ready = true;
+		if (power == 0 && aod_enabled && !aod_hide) {
+			lck_mtx_lock(&dd_lock);
+			if (dd_show(aod_buf, FRONT_AOD_W, FRONT_AOD_H, FRONT_AOD_STRIDE)) {
+				aod_showing = true;
+				aod_1hz_kick_frame_locked();
+			}
+			lck_mtx_unlock(&dd_lock);
+			bl_poke();
+		}
+	}
+	return 0;
+}
+
+static const struct cdevsw aod_cdevsw = {
+	.d_open = aod_dev_open,
+	.d_close = aod_dev_close,
+	.d_read = eno_rdwrt,
+	.d_write = aod_dev_write,
+	.d_ioctl = eno_ioctl,
+	.d_stop = eno_stop,
+	.d_reset = eno_reset,
+	.d_select = eno_select,
+	.d_mmap = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type = 0,
+};
+
+static void
+aod_dev_init(void)
+{
+	int major = cdevsw_add(-1, &aod_cdevsw);
+	if (major >= 0) {
+		void *node = devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-aod");
+		say("backlight: /dev/hakios-aod %s (major %d, %ux%u BGRA)\n",
+		    node != NULL ? "ready" : "FAILED", major, FRONT_AOD_W, FRONT_AOD_H);
+	}
+}
+#endif
+
 /* ---- start and end ------------------------------------------------------------------------------- */
 
 void
@@ -1722,6 +2076,12 @@ hakios_backlight_init(void)
 	}
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
+	}
+	if (PE_parse_boot_argn("aod_1hz", &value, sizeof(value))) {
+		aod_1hz_enabled = value != 0;
+	}
+	if (PE_parse_boot_argn("aod_1hz_cmd", &value, sizeof(value))) {
+		aod_1hz_cmd = value != 0;
 	}
 	say("backlight: board %s, backend %s%s, level %u%s\n", profile.board, bl_backend_names[profile.backend],
 	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "");
@@ -1782,6 +2142,9 @@ hakios_backlight_init(void)
 	if (profile.backend == BL_NONE) {
 		return;
 	}
+#ifndef FAKEKERNEL_H
+	aod_dev_init();
+#endif
 	if (kernel_thread_start(bl_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "backlight");
 		thread_deallocate(thread);
@@ -1799,6 +2162,9 @@ hakios_backlight_quiesce(void)
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}
+#ifndef FAKEKERNEL_H
+	aod_1hz_exit();
+#endif
 	if (panel_at_120) {
 		panel_at_120 = !panel_switch(panel_hz_60, "at the run's end, back to 60 Hz");
 	}

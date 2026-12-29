@@ -34,8 +34,10 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <os/log.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -52,18 +54,31 @@ typedef CFStringRef (*mode_name_fn)(long long);
 static transition_fn original_transition;
 static mode_name_fn mode_name;
 static bool trace;
+static bool mode_legacy;
 static timeout_fn original_timeout;
 static SEL complete_sel;
 
 static void
 say(const char *text)
 {
-	/* (12-01) /dev/console, where the other libraries' lines go and the PC's log reads them (was standard error) */
+	/* (12-01) /dev/console, where the other libraries' lines go and the PC's log reads them (was standard error).
+	 * (12-29) Also emit via os_log so Wi-Fi syslog captures exact display mode transitions. */
 	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	size_t len = strlen(text);
 
-	write(fd >= 0 ? fd : 2, text, strlen(text));
+	write(fd >= 0 ? fd : 2, text, len);
 	if (fd >= 0) {
 		close(fd);
+	}
+	if (len > 0) {
+		char buf[256];
+		size_t copy = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+		memcpy(buf, text, copy);
+		buf[copy] = '\0';
+		while (copy > 0 && buf[copy - 1] == '\n') {
+			buf[--copy] = '\0';
+		}
+		os_log(OS_LOG_DEFAULT, "%{public}s", buf);
 	}
 }
 
@@ -101,26 +116,92 @@ static void
 set_power(int power)
 {
 	sysctlbyname("hw.backlight.power", NULL, NULL, &power, sizeof(power));
+	notify_post("com.ioshyper.backlight.changed");
 }
 
-/* what a display mode means for the panel, by Darwin's name for it: -1 when it cannot be told */
+/* what a display mode means for the panel:
+ * r20 live log proved BLSHOSDisplayInterface passes CoreBrightness CBDisplayMode, NOT BLSBacklightDisplayMode:
+ *   CB 0 = Off -> power 0 (dark)
+ *   CB 1 = AlwaysOn (Active On -> Always On, useAlwaysOnBrightnessCurve:YES) -> power 2 (soft native AOD)
+ *   CB 2 = HighLuminanceAlwaysOn -> power 2 (AOD high-luminance / transition)
+ *   CB 3 = ActiveOn (Always On -> Active On, useAlwaysOnBrightnessCurve:NO) -> power 1 (full lit brightness)
+ *   CB 4 = Dimmed -> power 2 (dimmed)
+ * Calling NSStringFromBLSBacklightDisplayMode shifted the enum (1->"Off", 3->"ActiveDimmed"), turning AOD black
+ * after 0.8s and clamping normal ActiveOn brightness to BL_DIMMED_MAX.
+ * Boot-arg bl_mode_legacy=1 restores the old string-based lookup. */
 static int
 power_for(long long mode)
 {
 	char name[64] = "";
 	CFStringRef text = mode_name ? mode_name(mode) : NULL;
 	int power = -1;
+	const char *cb_label = "Unknown";
 
 	if (text != NULL && CFGetTypeID(text) == CFStringGetTypeID()) {
 		CFStringGetCString(text, name, sizeof(name), kCFStringEncodingUTF8);
-		power = strstr(name, "Off") != NULL ? 0 : strstr(name, "Dim") != NULL ? 2 : 1;
 	}
-	if (trace) {
-		char line[128];
+	if (!mode_legacy) {
+		switch (mode) {
+		case 0:
+			cb_label = "Off";
+			power = 0;
+			break;
+		case 1:
+			cb_label = "AlwaysOn";
+			power = 2;
+			break;
+		case 2:
+			cb_label = "HighLuminanceAlwaysOn";
+			power = 2;
+			break;
+		case 3:
+			cb_label = "ActiveOn";
+			power = 1;
+			break;
+		case 4:
+			cb_label = "Dimmed";
+			power = 2;
+			break;
+		default:
+			cb_label = "Other";
+			power = 1;
+			break;
+		}
+	} else if (name[0] != '\0') {
+		cb_label = name;
+		if (strstr(name, "Off") != NULL || strstr(name, "Blank") != NULL ||
+		    strstr(name, "Sleep") != NULL || strstr(name, "None") != NULL) {
+			power = 0;
+		} else if (strstr(name, "AlwaysOn") != NULL || strstr(name, "Flipbook") != NULL ||
+		           strstr(name, "Dim") != NULL || strstr(name, "InactiveOn") != NULL) {
+			power = 2;
+		} else if (strstr(name, "Active") != NULL || strstr(name, "On") != NULL) {
+			power = 1;
+		} else {
+			power = 0;
+		}
+	}
+	{
+		static long long seen_modes[16];
+		static unsigned nseen;
+		bool is_new = false;
+		bool found = false;
+		for (unsigned i = 0; i < nseen; i++) {
+			if (seen_modes[i] == mode) { found = true; break; }
+		}
+		if (!found && nseen < 16) {
+			seen_modes[nseen++] = mode;
+			is_new = true;
+		}
+		if (trace || is_new) {
+			char line[192];
 
-		snprintf(line, sizeof(line), "hakios: SpringBoard: display mode %lld (%s): panel %s\n", mode, name[0] ? name : "?",
-		    power == 0 ? "dark" : power == 2 ? "dimmed" : power == 1 ? "lit" : "left alone");
-		say(line);
+			snprintf(line, sizeof(line),
+			    "hakios: SpringBoard: display mode %lld (cb=%s bls=%s legacy=%d): panel %s\n",
+			    mode, cb_label, name[0] ? name : "?", mode_legacy ? 1 : 0,
+			    power == 0 ? "dark" : power == 2 ? "dimmed" : power == 1 ? "lit" : "left alone");
+			say(line);
+		}
 	}
 	return power;
 }
@@ -222,6 +303,7 @@ mode_name_init(void)
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		arguments[sizeof(arguments) - 1] = '\0';
 		trace = strstr(arguments, "bl_trace=1") != NULL;
+		mode_legacy = strstr(arguments, "bl_mode_legacy=1") != NULL;
 	}
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]) && mode_name == NULL; i++) {
 		mode_name = (mode_name_fn)dlsym(RTLD_DEFAULT, names[i]);
@@ -425,6 +507,243 @@ reset_after_grace(void)
 	}
 }
 
+/*
+ * ---- (2026-12-29) Lock Screen double-tap to sleep / enter AOD ----
+ * Hooks -[UIApplication sendEvent:] directly so it never misses CSCoverSheetViewController's
+ * load timing and is never swallowed by Lock Screen scroll/poster gesture recognizers.
+ * Only triggers when SBLockScreenManager reports locked (and Control Center is closed),
+ * ignores top 70 pt / bottom 120 pt and interactive controls, and invokes the side-button
+ * sleep path (-[SpringBoard _simulateLockButtonPress], falling back to SBLockScreenManager).
+ */
+typedef struct { double x, y; } hk_cgpoint_t;
+typedef struct { double width, height; } hk_cgsize_t;
+typedef struct { hk_cgpoint_t origin; hk_cgsize_t size; } hk_cgrect_t;
+
+static double hk_last_dt_sleep;
+static double hk_touch_began_ts;
+static hk_cgpoint_t hk_touch_began_pt;
+static bool hk_touch_candidate;
+static double hk_prev_tap_ts;
+static hk_cgpoint_t hk_prev_tap_pt;
+static void (*orig_app_send_event)(id, SEL, id);
+
+static bool
+hk_is_ui_locked(void)
+{
+	Class lsm_cls = objc_getClass("SBLockScreenManager");
+	if (lsm_cls == Nil) return false;
+	SEL shared = sel_registerName("sharedInstance");
+	if (!class_respondsToSelector(object_getClass((id)lsm_cls), shared)) return false;
+	id lsm = ((id (*)(id, SEL))objc_msgSend)((id)lsm_cls, shared);
+	if (lsm == nil) return false;
+	bool locked = false;
+	SEL is_locked = sel_registerName("isUILocked");
+	if (class_respondsToSelector(object_getClass(lsm), is_locked) &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(lsm, is_locked)) {
+		locked = true;
+	} else {
+		SEL is_vis = sel_registerName("isLockScreenVisible");
+		if (class_respondsToSelector(object_getClass(lsm), is_vis) &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(lsm, is_vis)) {
+			locked = true;
+		}
+	}
+	if (!locked) return false;
+	/* Do not trigger while Control Center is presented over the Lock Screen. */
+	Class cc_cls = objc_getClass("SBControlCenterController");
+	if (cc_cls != Nil && class_respondsToSelector(object_getClass((id)cc_cls), shared)) {
+		id cc = ((id (*)(id, SEL))objc_msgSend)((id)cc_cls, shared);
+		if (cc != nil) {
+			SEL vis = sel_registerName("isVisible");
+			SEL pres = sel_registerName("isPresented");
+			if ((class_respondsToSelector(object_getClass(cc), vis) && ((BOOL (*)(id, SEL))objc_msgSend)(cc, vis)) ||
+			    (class_respondsToSelector(object_getClass(cc), pres) && ((BOOL (*)(id, SEL))objc_msgSend)(cc, pres))) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static bool
+hk_view_is_interactive(id view)
+{
+	Class ctrl_cls = objc_getClass("UIControl");
+	Class tf_cls = objc_getClass("UITextField");
+	Class tv_cls = objc_getClass("UITextView");
+	id cur = view;
+	for (int depth = 0; cur != nil && depth < 10; depth++) {
+		Class c = object_getClass(cur);
+		if (c == Nil) break;
+		if ((ctrl_cls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(cur, sel_registerName("isKindOfClass:"), ctrl_cls)) ||
+		    (tf_cls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(cur, sel_registerName("isKindOfClass:"), tf_cls)) ||
+		    (tv_cls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(cur, sel_registerName("isKindOfClass:"), tv_cls))) {
+			return true;
+		}
+		const char *cname = class_getName(c);
+		if (cname != NULL &&
+		    (strstr(cname, "Button") != NULL || strstr(cname, "Passcode") != NULL ||
+		     strstr(cname, "QuickAction") != NULL || strstr(cname, "Slider") != NULL ||
+		     strstr(cname, "Platter") != NULL || strstr(cname, "Widget") != NULL ||
+		     strstr(cname, "Media") != NULL || strstr(cname, "NowPlaying") != NULL ||
+		     strstr(cname, "Complication") != NULL || strstr(cname, "Timer") != NULL ||
+		     strstr(cname, "CollectionViewCell") != NULL || strstr(cname, "TableViewCell") != NULL)) {
+			return true;
+		}
+		SEL sup_sel = sel_registerName("superview");
+		cur = class_respondsToSelector(c, sup_sel) ? ((id (*)(id, SEL))objc_msgSend)(cur, sup_sel) : nil;
+	}
+	return false;
+}
+
+static void
+hk_trigger_lock_sleep(void)
+{
+	Class app_cls = objc_getClass("UIApplication");
+	id app = (app_cls && class_respondsToSelector(object_getClass((id)app_cls), sel_registerName("sharedApplication"))) ?
+	    ((id (*)(id, SEL))objc_msgSend)((id)app_cls, sel_registerName("sharedApplication")) : nil;
+	SEL sim_lock = sel_registerName("_simulateLockButtonPress");
+	if (app != nil && class_respondsToSelector(object_getClass(app), sim_lock)) {
+		say("hakios: SpringBoard: lockscreen double-tap -> _simulateLockButtonPress\n");
+		((void (*)(id, SEL))objc_msgSend)(app, sim_lock);
+		return;
+	}
+	SEL lock_sel = sel_registerName("lockButtonPress");
+	if (app != nil && class_respondsToSelector(object_getClass(app), lock_sel)) {
+		say("hakios: SpringBoard: lockscreen double-tap -> lockButtonPress\n");
+		((void (*)(id, SEL))objc_msgSend)(app, lock_sel);
+		return;
+	}
+	Class lsm_cls = objc_getClass("SBLockScreenManager");
+	if (lsm_cls != Nil && class_respondsToSelector(object_getClass((id)lsm_cls), sel_registerName("sharedInstance"))) {
+		id lsm = ((id (*)(id, SEL))objc_msgSend)((id)lsm_cls, sel_registerName("sharedInstance"));
+		SEL lock_ui = sel_registerName("lockUIFromSource:withOptions:");
+		if (lsm != nil && class_respondsToSelector(object_getClass(lsm), lock_ui)) {
+			say("hakios: SpringBoard: lockscreen double-tap -> lockUIFromSource:1\n");
+			((void (*)(id, SEL, int, id))objc_msgSend)(lsm, lock_ui, 1, nil);
+			return;
+		}
+	}
+	say("hakios: SpringBoard: lockscreen double-tap fired, but no lock-button selector found\n");
+}
+
+/* Settings > Xiaomi > Accessibility > Double tap to turn off screen when device is locked: off unless switched on (an iPhone does not do this) */
+static bool
+double_tap_wanted(void)
+{
+	static int token = -1;
+	static bool on;
+	int changed = 0;
+
+	if (token == -1 && notify_register_check("com.redwood.edgetools/reload", &token) != NOTIFY_STATUS_OK) {
+		token = -1;
+		return false;
+	}
+	if (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed) {     /* (the first time as well) */
+		static UInt8 file[8192];
+		int fd = open("/var/mobile/Library/Preferences/com.redwood.edgetools.plist", O_RDONLY | O_CLOEXEC);
+		ssize_t n = fd >= 0 ? read(fd, file, sizeof(file)) : 0;
+
+		on = false;
+		if (fd >= 0) {
+			close(fd);
+		}
+		CFDataRef data = n > 0 ? CFDataCreate(NULL, file, n) : NULL;
+		CFPropertyListRef d = data != NULL ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+		if (d != NULL && CFGetTypeID(d) == CFDictionaryGetTypeID()) {
+			CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)d, CFSTR("doubleTapSleep"));
+			on = v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v);
+		}
+		if (d != NULL) {
+			CFRelease(d);
+		}
+		if (data != NULL) {
+			CFRelease(data);
+		}
+	}
+	return on;
+}
+
+static void
+my_app_send_event(id self, SEL _cmd, id event)
+{
+	if (orig_app_send_event != NULL) {
+		orig_app_send_event(self, _cmd, event);
+	}
+	if (event == nil || !double_tap_wanted() || !hk_is_ui_locked()) return;
+	/* UIEventTypeTouches == 0 */
+	SEL type_sel = sel_registerName("type");
+	if (!class_respondsToSelector(object_getClass(event), type_sel)) return;
+	if (((long (*)(id, SEL))objc_msgSend)(event, type_sel) != 0) return;
+
+	SEL all_sel = sel_registerName("allTouches");
+	if (!class_respondsToSelector(object_getClass(event), all_sel)) return;
+	id touches = ((id (*)(id, SEL))objc_msgSend)(event, all_sel);
+	if (touches == nil) return;
+	unsigned long count = ((unsigned long (*)(id, SEL))objc_msgSend)(touches, sel_registerName("count"));
+	if (count != 1) {
+		hk_touch_candidate = false;
+		return;
+	}
+	id touch = ((id (*)(id, SEL))objc_msgSend)(touches, sel_registerName("anyObject"));
+	if (touch == nil) return;
+	long phase = ((long (*)(id, SEL))objc_msgSend)(touch, sel_registerName("phase"));
+	id win = ((id (*)(id, SEL))objc_msgSend)(touch, sel_registerName("window"));
+	if (win == nil) return;
+	hk_cgpoint_t pt = ((hk_cgpoint_t (*)(id, SEL, id))objc_msgSend)(touch, sel_registerName("locationInView:"), win);
+	hk_cgrect_t b = ((hk_cgrect_t (*)(id, SEL))objc_msgSend)(win, sel_registerName("bounds"));
+	double now = CFAbsoluteTimeGetCurrent();
+
+	if (phase == 0) { /* UITouchPhaseBegan */
+		hk_touch_candidate = false;
+		if (b.size.height > 300.0 && (pt.y < 70.0 || pt.y > b.size.height - 120.0)) {
+			return;
+		}
+		id hit_view = ((id (*)(id, SEL))objc_msgSend)(touch, sel_registerName("view"));
+		if (hit_view != nil && hk_view_is_interactive(hit_view)) {
+			return;
+		}
+		hk_touch_candidate = true;
+		hk_touch_began_ts = now;
+		hk_touch_began_pt = pt;
+	} else if (phase == 1) { /* UITouchPhaseMoved */
+		if (hk_touch_candidate) {
+			double dx = pt.x - hk_touch_began_pt.x;
+			double dy = pt.y - hk_touch_began_pt.y;
+			if (dx * dx + dy * dy > 400.0) { /* > 20 pt */
+				hk_touch_candidate = false;
+			}
+		}
+	} else if (phase == 3) { /* UITouchPhaseEnded */
+		if (!hk_touch_candidate) return;
+		hk_touch_candidate = false;
+		if (now - hk_touch_began_ts > 0.28) return;
+		double dx = pt.x - hk_prev_tap_pt.x;
+		double dy = pt.y - hk_prev_tap_pt.y;
+		if (hk_prev_tap_ts > 0.0 && (now - hk_prev_tap_ts) < 0.38 && (dx * dx + dy * dy) < 2500.0) {
+			hk_prev_tap_ts = 0.0;
+			if (now - hk_last_dt_sleep >= 0.8) {
+				hk_last_dt_sleep = now;
+				hk_trigger_lock_sleep();
+			}
+		} else {
+			hk_prev_tap_ts = now;
+			hk_prev_tap_pt = pt;
+		}
+	} else if (phase == 4) { /* UITouchPhaseCancelled */
+		hk_touch_candidate = false;
+	}
+}
+
+static void
+double_tap_sleep_init(void)
+{
+	hook_typed("UIApplication", "sendEvent:", "v@:@", (IMP)my_app_send_event, (IMP *)&orig_app_send_event);
+	if (orig_app_send_event != NULL) {
+		say("hakios: SpringBoard: lockscreen double-tap-to-sleep hook installed (UIApplication sendEvent:)\n");
+	}
+}
+
 __attribute__((constructor)) static void
 backlight_init(void)
 {
@@ -436,6 +755,7 @@ backlight_init(void)
 
 	idle_timer_init();
 	idle_resets_init();
+	double_tap_sleep_init();
 	mode_name_init();
 	complete_sel = sel_registerName("didCompleteTransitionToDisplayMode:withError:");
 	done = interface ? class_getInstanceMethod(interface, complete_sel) : NULL;

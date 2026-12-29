@@ -67,6 +67,7 @@ void hakios_gpu_mapped(void);
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
+void hakios_gpu_submission_dropped(void);
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
@@ -661,7 +662,9 @@ struct gpu_kept {
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
-static TUNABLE(uint32_t, gGPULedger, "gpu_ledger", 1);  /* Wave-67: account GPU private BOs to task graphics ledger */
+/* boot-arg gpu_ledger=1 (a test): GPU memory counts for the application that asked for it. Off: a big game then reaches its
+ * memory limit and is ended by iOS, though there is memory left */
+static TUNABLE(uint32_t, gGPULedger, "gpu_ledger", 0);
 static uint64_t gGPULedgerOk, gGPULedgerErr, gGPUJetsamCalls, gGPUJetsamBytes;
 
 #define GPU_MAX_CLIENTS 64
@@ -1990,7 +1993,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		 * (a buffer named again in the same submission is not pushed out again: one 256 MB buffer of the program's own named
 		 * 8192 times would be 2 TB pushed out of the cache, with the lock every program's GPU work waits for held all along)
 		 */
-		if (b == NULL || b->flushed == fFlushes) {
+		if (b == NULL || (bos[i].flags & GPU_SUBMIT_BO_TRACK) || b->flushed == fFlushes) {
 			continue;
 		}
 		b->flushed = fFlushes;
@@ -2084,6 +2087,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (!gGPUReported) {
 			request->fence = hakios_gpu_submit(addresses, words, count);
 		}
+	}
+	if (request->fence == 0) {
+		/* a well-formed submission the GPU was never given, after the reset and the second try too: its work is not done */
+		hakios_gpu_submission_dropped();
 	}
 	gpuOwnerNote(request->fence, proc_selfpid());
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */

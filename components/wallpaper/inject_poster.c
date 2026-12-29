@@ -859,12 +859,33 @@ static void
 descriptors_changed(id self, SEL selector, id descriptors, id completion)
 {
 	static unsigned said_count;
-	char line[160];
+	char line[512];
 
 	if (said_count++ < 12) {
 		long n = descriptors != nil && CFGetTypeID((CFTypeRef)descriptors) == CFDictionaryGetTypeID() ?
 		    (long)CFDictionaryGetCount((CFDictionaryRef)descriptors) : -1;
-		snprintf(line, sizeof(line), "hakios: PosterBoard: gallery: descriptors of %ld poster extension(s) given to the layout\n", n);
+		int pos = snprintf(line, sizeof(line),
+		    "hakios: PosterBoard: gallery: descriptors of %ld poster extension(s) given to the layout", n);
+		if (n > 0 && n <= 32 && pos > 0 && (size_t)pos < sizeof(line) - 16) {
+			CFTypeRef keys[32], vals[32];
+			CFDictionaryGetKeysAndValues((CFDictionaryRef)descriptors, keys, vals);
+			pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " [");
+			for (long i = 0; i < n && (size_t)pos < sizeof(line) - 24; i++) {
+				char kbuf[80] = "?";
+				if (keys[i] != NULL && CFGetTypeID(keys[i]) == CFStringGetTypeID()) {
+					CFStringGetCString((CFStringRef)keys[i], kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
+				}
+				const char *short_k = strrchr(kbuf, '.');
+				short_k = short_k ? short_k + 1 : kbuf;
+				long cnt = (vals[i] != NULL && CFGetTypeID(vals[i]) == CFArrayGetTypeID())
+				    ? (long)CFArrayGetCount((CFArrayRef)vals[i]) : -1;
+				pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s%s=%ld",
+				    i > 0 ? "," : "", short_k, cnt);
+			}
+			snprintf(line + pos, sizeof(line) - (size_t)pos, "]\n");
+		} else {
+			snprintf(line + (pos > 0 ? pos : 0), sizeof(line) - (size_t)(pos > 0 ? pos : 0), "\n");
+		}
 		say(line);
 	}
 	original_descriptors_changed(self, selector, descriptors, completion);

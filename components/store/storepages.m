@@ -2101,19 +2101,30 @@ glyph_bar(CGFloat cx, CGFloat cy, CGFloat w)
 	return box;
 }
 
+static BOOL
+sp_is_zh(void)
+{
+	NSString *first = NSLocale.preferredLanguages.firstObject ?: @"";
+	return [first hasPrefix:@"zh"];
+}
+
 /* (12-04, 11.png) the Information section's values */
 - (NSString *)compatibilityValue
 {
+	BOOL zh = sp_is_zh();
 	NSString *os = self.app.minimumOS;
 	BOOL fits = os.length == 0 || [os compare:UIDevice.currentDevice.systemVersion options:NSNumericSearch] != NSOrderedDescending;
 	if (!self.app.forIPhone && self.app.forIPad) {
-		return @"iPad only";
+		return zh ? @"仅限 iPad" : @"iPad only";
 	}
-	return fits ? @"Works on this iPhone" : [NSString stringWithFormat:@"Requires iOS %@", os];
+	return fits
+	    ? (zh ? @"适用于此 iPhone" : @"Works on this iPhone")
+	    : [NSString stringWithFormat:zh ? @"需要 iOS %@" : @"Requires iOS %@", os];
 }
 
 - (NSAttributedString *)compatibilityDetail
 {
+	BOOL zh = sp_is_zh();
 	NSMutableAttributedString *s = [NSMutableAttributedString new];
 	NSString *os = self.app.minimumOS.length > 0 ? self.app.minimumOS : nil;
 	NSArray *devices = self.app.forIPad ? (self.app.forIPhone ? @[ @"iPhone", @"iPad" ] : @[ @"iPad" ]) : @[ @"iPhone" ];
@@ -2123,28 +2134,32 @@ glyph_bar(CGFloat cx, CGFloat cy, CGFloat w)
 		}
 		[s appendAttributedString:[[NSAttributedString alloc] initWithString:[d stringByAppendingString:@"\n"] attributes:@{
 			NSFontAttributeName: [UIFont systemFontOfSize:15], NSForegroundColorAttributeName: UIColor.labelColor }]];
-		NSString *req = os ? [NSString stringWithFormat:@"Requires %@ %@ or later.", [d isEqualToString:@"iPad"] ? @"iPadOS" : @"iOS", os]
-		                   : @"Works on this device.";
+		NSString *req = os ? (zh
+		    ? [NSString stringWithFormat:@"需要 %@ %@ 或更高版本。", [d isEqualToString:@"iPad"] ? @"iPadOS" : @"iOS", os]
+		    : [NSString stringWithFormat:@"Requires %@ %@ or later.", [d isEqualToString:@"iPad"] ? @"iPadOS" : @"iOS", os])
+		    : (zh ? @"适用于此设备。" : @"Works on this device.");
 		[s appendAttributedString:[[NSAttributedString alloc] initWithString:req attributes:@{
 			NSFontAttributeName: [UIFont systemFontOfSize:15], NSForegroundColorAttributeName: UIColor.secondaryLabelColor }]];
 	}
 	return s;
 }
 
-/* "English", "English and 12 more" (English first when the app has it); the full list for the expanded row */
+/* "English", "English and 12 more" (or localized in Chinese when phone is zh) */
 - (NSArray<NSString *> *)languageNames
 {
-	NSLocale *en = [NSLocale localeWithLocaleIdentifier:@"en_US"];
+	BOOL zh = sp_is_zh();
+	NSLocale *loc = [NSLocale localeWithLocaleIdentifier:zh ? @"zh_CN" : @"en_US"];
+	NSString *firstPref = zh ? @"简体中文" : @"English";
 	NSMutableArray<NSString *> *names = [NSMutableArray array];
 	for (NSString *code in self.app.languages) {
-		NSString *n = [en localizedStringForLanguageCode:code.lowercaseString] ?: code;
+		NSString *n = [loc localizedStringForLanguageCode:code.lowercaseString] ?: code;
 		if (![names containsObject:n]) {
 			[names addObject:n];
 		}
 	}
-	if ([names containsObject:@"English"]) {
-		[names removeObject:@"English"];
-		[names insertObject:@"English" atIndex:0];
+	if ([names containsObject:firstPref]) {
+		[names removeObject:firstPref];
+		[names insertObject:firstPref atIndex:0];
 	}
 	return names;
 }
@@ -2317,30 +2332,34 @@ glyph_bar(CGFloat cx, CGFloat cy, CGFloat w)
 	NSMutableArray<NSArray *> *cols = [NSMutableArray array];
 	/* (all96) an app from a repo source has no ratings, age rating or languages: DEVELOPER / VERSION / SIZE only */
 	BOOL apple = [a.source isEqualToString:@"apple"];
+	BOOL zh = sp_is_zh();
 	BOOL rated = a.ratingCount > 0;
 	if (apple) {
-		[cols addObject:@[ rated ? [NSString stringWithFormat:@"%@ %@", short_count(a.ratingCount), a.ratingCount == 1 ? @"RATING" : @"RATINGS"] : @"RATINGS",
+		[cols addObject:@[ rated ? [NSString stringWithFormat:zh ? @"%@ 个评分" : @"%@ %@", short_count(a.ratingCount), a.ratingCount == 1 ? @"RATING" : @"RATINGS"] : (zh ? @"评分" : @"RATINGS"),
 			rated ? [NSString stringWithFormat:@"%.1f", a.rating] : @"--", stars_view(rated ? a.rating : 0, grey) ]];
-		[cols addObject:@[ @"AGE RATING", a.ageRating.length > 0 ? a.ageRating : @"4+", @"In-App Controls" ]];
+		[cols addObject:@[ zh ? @"年龄分级" : @"AGE RATING", a.ageRating.length > 0 ? a.ageRating : @"4+", zh ? @"App 内控制" : @"In-App Controls" ]];
 		/* (all96, owner) CATEGORY (replaces Get.png's CHART): the category's icon + its name */
 		NSString *catName = a.category.length > 0 ? a.category : @"App";
-		[cols addObject:@[ @"CATEGORY", strip_glyph(category_symbol(a.category), 25, 33), catName ]];
+		[cols addObject:@[ zh ? @"类别" : @"CATEGORY", strip_glyph(category_symbol(a.category), 25, 33), catName ]];
 	}
 	/* the developer glyph: a person in a square, enlarged (owner 12-02: the old 24-pt one looked too small) */
 	UIImageView *dev = strip_glyph(@"person.crop.square", 30, 34);
-	[cols addObject:@[ @"DEVELOPER", dev, a.developer.length > 0 ? a.developer : @"--" ]];
+	[cols addObject:@[ zh ? @"开发者" : @"DEVELOPER", dev, a.developer.length > 0 ? a.developer : @"--" ]];
 	if (apple) {
 		NSArray<NSString *> *langs = a.languages ?: @[];
-		NSString *lang = [langs containsObject:@"EN"] || langs.count == 0 ? @"EN" : langs.firstObject;
-		NSString *langLine = langs.count > 1 ? [NSString stringWithFormat:@"+ %lu More", (unsigned long)(langs.count - 1)] :
-		    ([[NSLocale localeWithLocaleIdentifier:@"en_US"] localizedStringForLanguageCode:lang.lowercaseString] ?: @"English");
-		[cols addObject:@[ @"LANGUAGE", lang, langLine ]];
+		NSString *lang = zh
+		    ? (([langs containsObject:@"ZH"] || [langs containsObject:@"zh-Hans"]) ? @"ZH" : (langs.firstObject ?: @"ZH"))
+		    : ([langs containsObject:@"EN"] || langs.count == 0 ? @"EN" : langs.firstObject);
+		NSString *langLine = langs.count > 1
+		    ? [NSString stringWithFormat:zh ? @"+ %lu 种语言" : @"+ %lu More", (unsigned long)(langs.count - 1)]
+		    : ([[NSLocale localeWithLocaleIdentifier:zh ? @"zh_CN" : @"en_US"] localizedStringForLanguageCode:lang.lowercaseString] ?: (zh ? @"中文" : @"English"));
+		[cols addObject:@[ zh ? @"语言" : @"LANGUAGE", lang, langLine ]];
 	} else {
-		NSString *repo = [SPCatalog shared].sourceNames[a.source] ?: [NSURL URLWithString:a.source].host ?: @"Source";
-		[cols addObject:@[ @"VERSION", a.version.length > 0 ? a.version : @"--", repo ]];
+		NSString *repo = [SPCatalog shared].sourceNames[a.source] ?: [NSURL URLWithString:a.source].host ?: (zh ? @"软件源" : @"Source");
+		[cols addObject:@[ zh ? @"版本" : @"VERSION", a.version.length > 0 ? a.version : @"--", repo ]];
 	}
 	NSArray<NSString *> *size = size_parts(a.size);
-	[cols addObject:@[ @"SIZE", size[0], size[1] ]];
+	[cols addObject:@[ zh ? @"大小" : @"SIZE", size[0], size[1] ]];
 
 	NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray array];
 	CGFloat x = 20, hair = 1.0 / UIScreen.mainScreen.scale;
@@ -2572,15 +2591,16 @@ glyph_bar(CGFloat cx, CGFloat cy, CGFloat w)
 	UIView *title = padded([self label:@"Information" size:22 weight:UIFontWeightBold color:UIColor.labelColor], 20, 20);
 	[col addArrangedSubview:title];
 	[col setCustomSpacing:3.3 afterView:title];
+	BOOL zh = sp_is_zh();
 	BOOL apple = [self.app.source isEqualToString:@"apple"];
 	UIStackView *rows = [UIStackView new];
 	rows.axis = UILayoutConstraintAxisVertical;
 	rows.translatesAutoresizingMaskIntoConstraints = NO;
 	NSString *provider = self.app.seller.length > 0 ? self.app.seller : (self.app.developer.length ? self.app.developer : @"--");
-	[rows addArrangedSubview:[self infoRow:@"Provider" value:provider detail:nil valueLabel:NULL]];
-	[rows addArrangedSubview:[self infoRow:@"Size" value:size detail:nil valueLabel:NULL]];
-	[rows addArrangedSubview:[self infoRow:@"Category" value:[self categoryValue] detail:nil valueLabel:NULL]];
-	[rows addArrangedSubview:[self infoRow:@"Compatibility" value:[self compatibilityValue] detail:[self compatibilityDetail] valueLabel:NULL]];
+	[rows addArrangedSubview:[self infoRow:zh ? @"供应商" : @"Provider" value:provider detail:nil valueLabel:NULL]];
+	[rows addArrangedSubview:[self infoRow:zh ? @"大小" : @"Size" value:size detail:nil valueLabel:NULL]];
+	[rows addArrangedSubview:[self infoRow:zh ? @"类别" : @"Category" value:[self categoryValue] detail:nil valueLabel:NULL]];
+	[rows addArrangedSubview:[self infoRow:zh ? @"兼容性" : @"Compatibility" value:[self compatibilityValue] detail:[self compatibilityDetail] valueLabel:NULL]];
 	NSAttributedString *(^grey)(NSString *) = ^NSAttributedString *(NSString *t) {
 		return [[NSAttributedString alloc] initWithString:t attributes:@{
 			NSFontAttributeName: [UIFont systemFontOfSize:15], NSForegroundColorAttributeName: UIColor.secondaryLabelColor }];
@@ -2588,24 +2608,24 @@ glyph_bar(CGFloat cx, CGFloat cy, CGFloat w)
 	if (apple) {
 		NSArray<NSString *> *langs = [self languageNames];
 		NSString *lv = langs.count == 0 ? @"--" : (langs.count == 1 ? langs[0] :
-		    [NSString stringWithFormat:@"%@ and %lu more", langs[0], (unsigned long)(langs.count - 1)]);
-		[rows addArrangedSubview:[self infoRow:@"Languages" value:lv
-		    detail:langs.count > 1 ? grey([langs componentsJoinedByString:@", "]) : nil valueLabel:NULL]];
+		    [NSString stringWithFormat:zh ? @"%@ 以及其他 %lu 种" : @"%@ and %lu more", langs[0], (unsigned long)(langs.count - 1)]);
+		[rows addArrangedSubview:[self infoRow:zh ? @"语言" : @"Languages" value:lv
+		    detail:langs.count > 1 ? grey([langs componentsJoinedByString:zh ? @"、" : @", "]) : nil valueLabel:NULL]];
 	}
 	NSString *age = self.app.ageRating.length ? self.app.ageRating : @"--";
-	[rows addArrangedSubview:[self infoRow:@"Age Rating" value:age
+	[rows addArrangedSubview:[self infoRow:zh ? @"年龄分级" : @"Age Rating" value:age
 	    detail:self.app.advisories.count > 0 ? grey([self.app.advisories componentsJoinedByString:@"\n"]) : nil valueLabel:NULL]];
 	if (apple) {
 		UILabel *v = nil;
-		[rows addArrangedSubview:[self infoRow:@"In-App Purchases" value:@"" detail:nil valueLabel:&v]];
+		[rows addArrangedSubview:[self infoRow:zh ? @"App 内购买" : @"In-App Purchases" value:@"" detail:nil valueLabel:&v]];
 		_infoIAP = v;
-		[rows addArrangedSubview:[self infoRow:@"Copyright" value:@"" detail:nil valueLabel:&v]];
+		[rows addArrangedSubview:[self infoRow:zh ? @"版权" : @"Copyright" value:@"" detail:nil valueLabel:&v]];
 		_infoCopyright = v;
 		[self iapChanged];      /* (fills both when known; asks the public page otherwise) */
 	} else {
 		NSString *src = [SPCatalog shared].sourceNames[self.app.source] ?: [NSURL URLWithString:self.app.source].host ?: @"--";
-		[rows addArrangedSubview:[self infoRow:@"Version" value:self.app.version.length ? self.app.version : @"--" detail:nil valueLabel:NULL]];
-		[rows addArrangedSubview:[self infoRow:@"Source" value:src detail:nil valueLabel:NULL]];
+		[rows addArrangedSubview:[self infoRow:zh ? @"版本" : @"Version" value:self.app.version.length ? self.app.version : @"--" detail:nil valueLabel:NULL]];
+		[rows addArrangedSubview:[self infoRow:zh ? @"来源" : @"Source" value:src detail:nil valueLabel:NULL]];
 	}
 	[col addArrangedSubview:padded(rows, 20, 20)];
 }

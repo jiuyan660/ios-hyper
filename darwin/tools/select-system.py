@@ -47,13 +47,15 @@ WHOLE = ('usr/libexec/', 'usr/sbin/', 'usr/bin/', 'usr/lib/', 'usr/share/', 'sbi
 # application and its daemon are made of: both stop with a fatal error when the directory is not there.
 # Of Health only the pictures and films of the activity awards are left out, see SKIP_PREFIX and HEALTH)
 SKIP_SYSTEM_LIBRARY = ('PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
-                       'Assistant', 'AccessibilityBundles',
+                       'AccessibilityBundles',
                        'VideoProcessors', 'ScreenReader', 'Photos', 'NanoPreferenceBundles',
                        'ImagingNetworks', 'ProductDocuments', 'AppPlaceholders',
                        'Caches')
 # ('UserNotifications' taken again 2026-11-26, 41 MB: the system's notification bundles, Bundles/<bundle id>.bundle, whose
 # Info.plist UNDefaultSettings grant Apple's own senders their notifications without asking -- without them "Wallet would
 # like to send you notifications" (com.apple.Passbook, from passd) came at every boot, Allow or not)
+# ('Assistant' taken again 2026-12-28, about 90 MB in 76,000 small files: Siri's plug-ins. Without them Siri answers
+# questions but can't do anything on the phone: no timer, no alarm, no opening an application)
 # ('Carrier Bundles' taken again 2026-11-24, 42 MB: Settings > About's carrier is the bundle of the network the modem is on
 # -- name and version, e.g. Swisscom_ch.bundle "Swisscom" 72.0.1 for 22801 -- found the way CommCenter finds it,
 # components/cellular/cellular.m)
@@ -84,6 +86,7 @@ FACE_MODELS = re.compile(r'^[^/]*(anod|face|landmark|fingerprint_144|goldilocks_
 WHOLE_MODELS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_root.bundle/',
                 'System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_en.bundle/',
                 'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/',
+                'System/Library/Frameworks/CoreImage.framework/',
                 # (2026-12-01) the tones' catalog and its own tones (.caf/.m4r, left out by SKIP_EXT): with Library/Ringtones
                 'System/Library/PrivateFrameworks/ToneLibrary.framework/',
                 # Siri's spoken answers without Apple's servers: the shared tables, English (Samantha) and Chinese (~13 MB)
@@ -152,6 +155,8 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 # bluetoothd's com.apple.BTAudioHALPlugin.xpc): without it headphones connect and nothing plays, on 16.5 (2026-11-08) as here.
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
          'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/',
+         'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/',
+         'System/Library/Audio/Plug-Ins/HAL/CarPlayHalogen.driver/',
          'System/Library/Audio/UISounds/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 # (ios-hyper, 2026-12-14) The languages the image has: LANGUAGES, codes separated by spaces or commas ("en zh ja"), each

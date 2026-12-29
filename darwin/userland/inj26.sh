@@ -82,13 +82,15 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-sileotrace.dylib -o "$O/lib
 # Installer 1.0; its daemon /hakios/bin/installerd is built by root26-darwin.sh)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib -framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc -o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
 # tweaks' settings panes in Settings: a "Tweaks" row under iOS 27's SwiftUI root list (components/settings/tweak_prefs.m, 11-24)
-$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/power/battery_health.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -I"$RN/../include" -I"$RN/../components/ir" -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/settings/ir_remote_vc.m" "$RN/../components/settings/diag_vc.m" "$RN/../components/power/battery_health.m"
 # iOS 27's Apple Intelligence look around today's Siri, on unless siri_look=0 (components/siri/siri_look.m, siri_look_settings.m). The
 # second one names two functions that only Settings has, so they are looked up when it loads
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirilook.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook.dylib" "$RN/../components/siri/siri_look.m"
 $DYN -fobjc-arc -dynamiclib -Wl,-undefined,dynamic_lookup -install_name /hakios/lib/libhakios-sirilook-settings.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook-settings.dylib" "$RN/../components/siri/siri_look_settings.m"
+# Experimental Apple Intelligence / ChatGPT eligibility unlock (eligibilityd/modelcatalogd/Preferences, opt-out apple_intel=0)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-eligibility.dylib -framework Foundation -lobjc -Wl,-U,_MGGetBoolAnswer -o "$O/libhakios-eligibility.dylib" "$RN/../components/siri/inject_eligibility.m"
 # the card of AirPods opened beside the phone, and Settings > General > iPhone Storage
-$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-airpods.dylib -framework Foundation -lobjc -o "$O/libhakios-airpods.dylib" "$RN/../components/bluetooth/airpods_card.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-airpods.dylib -F"$SDK/System/Library/PrivateFrameworks" -framework Foundation -framework CoreUtils -lobjc -o "$O/libhakios-airpods.dylib" "$RN/../components/bluetooth/airpods_card.m"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storagepage.dylib -framework Foundation -lobjc -o "$O/libhakios-storagepage.dylib" "$RN/../components/storage/storage_page.m"
 # the device passcode, built in (components/passcode/passcode.m, 11-24 -- was the tweak Enable Passcode 1.5): iOS 27's
 # LocalAuthentication passcode path answered from /var/mobile/Library/Preferences/com.hakios.passcode.plist
@@ -157,6 +159,12 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-weather-xr.dylib -framework
 # (2026-12-17) a wallpaper made from a photo is saved: HEIC (no HEVC encoder here) written as PNG in PosterBoard and the
 # Photos wallpaper maker (components/wallpaper/inject_heicpng.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-heicpng.dylib -framework CoreFoundation -framework ImageIO -lobjc -o "$O/libhakios-heicpng.dylib" "$RN/../components/wallpaper/inject_heicpng.c"
+# CoreImage .scube 3D LUT photo filter fallback (/hakios/share/coreimage-scube) without reflashing system27.apfs
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-photoluts.dylib -framework Foundation -lobjc -o "$O/libhakios-photoluts.dylib" "$RN/../components/wallpaper/inject_photoluts.m"
+# Home Screen Customize sheet weather icon CGImage fallback (SpringBoard, from jiuyan660)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sbstyle.dylib \
+	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-sbstyle.dylib" "$RN/../components/wallpaper/sb_style_weather_fix.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-posterhost.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-posterhost.dylib" "$RN/../components/wallpaper/inject_posterhost.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-backlight.dylib" "$RN/../components/brightness/inject_backlight.c"
@@ -226,10 +234,6 @@ xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O
 	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
 	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/hakios_key.m" "$RN/../components/store/appstore_corner_fix.c"
-# Home Screen Customize sheet weather icon CGImage fallback (SpringBoard)
-$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sbstyle.dylib \
-	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
-	-o "$O/libhakios-sbstyle.dylib" "$RN/../components/wallpaper/sb_style_weather_fix.m"
 # lockdownd pairing & USB service routing fix (for Apple USB Mode 1 / iTunes / 3uTools)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -I"$RN/../components/usb" \
 	-framework Foundation -framework CoreFoundation -framework Security -lobjc \
@@ -245,7 +249,7 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-spaceidle.dylib 
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-powerlog.dylib \
 	-framework Foundation -framework CoreFoundation -lobjc \
 	-o "$O/libhakios-powerlog.dylib" "$RN/../components/power/inject_powerlog.m"
-# sirittsd: offline voice remap (if DSU lacks voice) + Osprey skip + valid audio session fallback
+# sirittsd: the voice of the system image instead of Apple's online ones, a valid audio session
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
 	-o "$O/libhakios-sirittsd.dylib" "$RN/../components/siri/inject_sirittsd.m"

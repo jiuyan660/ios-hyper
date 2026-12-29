@@ -302,6 +302,18 @@ hakios_net_link_state_unit(unsigned unit, bool up)
 	n->up = up;
 	printf("net: en%u's link (%s) is %s\n", n->unit, n->link->name, up ? "up" : "down");
 	net_link_event(n->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+	/*
+	 * When Wi-Fi (en0) drops while cellular (en1) is already attached and up, remind
+	 * configd/routing daemons to re-evaluate primary service selection & default route
+	 * without bouncing en1's link state.
+	 */
+	if (unit == 0 && !up) {
+		struct net_if *cell = net_if_unit(1);
+		if (cell != NULL && cell->ifp != NULL && cell->up) {
+			printf("net: en0 down while en1 is up: re-announcing en1 link for handover\n");
+			net_link_event(cell->ifp, KEV_DL_LINK_ON);
+		}
+	}
 }
 
 void

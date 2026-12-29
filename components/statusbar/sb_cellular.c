@@ -95,7 +95,57 @@ cellular_look(void)
 		}
 		return;
 	}
-	if (kint("kern.hakios.cellular_up") == 0) {
+	int cell_up = kint("kern.hakios.cellular_up");
+	bool airplane_on = (kint("kern.hakios.cellular_mode") & 2) != 0;
+	if (airplane_on || cell_up == 0) {
+		const char *want_key = airplane_on ? "airplane" : "down";
+		if (strcmp(last_published, want_key) != 0) {
+			if (publisher == nil) {
+				publisher = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(pub_cls, sel_registerName("alloc")),
+				    sel_registerName("init"));
+			}
+			if (publisher != nil) {
+				Class data_cls = objc_getClass("STStatusBarData");
+				bool has_sec = data_cls != Nil && class_respondsToSelector(data_cls, sel_registerName("secondaryCellularEntry"));
+				id disabled = nil;
+				SEL dis_sel = sel_registerName("disabledEntry");
+				if (class_respondsToSelector(object_getClass((id)entry_cls), dis_sel)) {
+					disabled = ((id (*)(Class, SEL))objc_msgSend)(entry_cls, dis_sel);
+				} else {
+					disabled = ((entry_fn)objc_msgSend)(entry_cls, make, 0, (id)CFSTR(""), nil, nil, NO, NO, NO, NO, NO, 0, NO, 0, 0, NO);
+				}
+				if (disabled != nil) {
+					((id (*)(id, SEL))objc_msgSend)(disabled, sel_registerName("retain"));
+				}
+				strlcpy(last_published, want_key, sizeof(last_published));
+				void (^clear)(id) = Block_copy(^(id data) {
+					SEL set = sel_registerName("setEntry:forKey:");
+					SEL set_c = sel_registerName("setCellularEntry:");
+					SEL set_sc = sel_registerName("setSecondaryCellularEntry:");
+					if (data != nil) {
+						Class dc = object_getClass(data);
+						if (class_respondsToSelector(dc, set)) {
+							((void (*)(id, SEL, id, id))objc_msgSend)(data, set, disabled, (id)CFSTR("cellularEntry"));
+							if (has_sec) {
+								((void (*)(id, SEL, id, id))objc_msgSend)(data, set, disabled, (id)CFSTR("secondaryCellularEntry"));
+							}
+						}
+						if (class_respondsToSelector(dc, set_c)) {
+							((void (*)(id, SEL, id))objc_msgSend)(data, set_c, disabled);
+						}
+						if (has_sec && class_respondsToSelector(dc, set_sc)) {
+							((void (*)(id, SEL, id))objc_msgSend)(data, set_sc, disabled);
+						}
+					}
+					if (disabled != nil) {
+						((id (*)(id, SEL))objc_msgSend)(disabled, sel_registerName("release"));
+					}
+				});
+				((void (*)(id, SEL, id))objc_msgSend)(publisher, sel_registerName("updateDataWithBlock:"), (id)(void *)clear);
+				sc_say("%s: disabled cellular/secondaryCellular entries (disabled=%p)",
+				    airplane_on ? "airplane mode on" : "cellular_up=0", disabled);
+			}
+		}
 		return;
 	}
 	int registered = kint("kern.hakios.cellular_registered"), bars = kint("kern.hakios.cellular_bars");

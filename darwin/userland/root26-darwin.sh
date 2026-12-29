@@ -108,10 +108,22 @@ pac_strip "$OBJ/hakios-reboot-hyperos"
 $DYN -o "$OBJ/hakios-usbmuxd" "$RN/../components/usb/hakios_usbmuxd.c"
 pac_strip "$OBJ/hakios-usbmuxd"
 "$LDID" -S "$OBJ/hakios-usbmuxd"
+# (popsicle) SM8850 QUP1 SE0 infrared CLI (/dev/hakios-ir); signed unsandboxed so Settings > Xiaomi can spawn it
+$DYN -o "$OBJ/irtool" "$RN/../components/ir/irtool.c"
+pac_strip "$OBJ/irtool"
+"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/irtool"
+# (popsicle) setuid-root on-device diagnostic collector (Fingerprint / IR / 2FA / AWDL / CarPlay)
+$DYN -I"$RN/../include" -o "$OBJ/hakios-diag" "$RN/../components/debug/hakios_diag.c"
+pac_strip "$OBJ/hakios-diag"
+"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/hakios-diag"
 # ... and Control Center's Rear Display button (components/rear/rear_module.m), a module bundle
 $DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
 	-framework ControlCenterUIKit -o "$OBJ/RearDisplayModule" "$RN/../components/rear/rear_module.m"
 pac_strip "$OBJ/RearDisplayModule"
+# ... and Control Center's one-tap Switch to HyperOS button (components/switch-os/ios/hyperos_cc_module.m)
+$DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
+	-framework ControlCenterUIKit -o "$OBJ/HyperOSModule" "$RN/../components/switch-os/ios/hyperos_cc_module.m"
+pac_strip "$OBJ/HyperOSModule"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -142,6 +154,10 @@ chmod 4755 "$T/bin/hakios-reboot-hyperos"
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
 cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
 chmod 755 "$T/bin/hakios-usbmuxd"
+cp "$OBJ/irtool" "$T/bin/irtool"
+chmod 755 "$T/bin/irtool"
+cp "$OBJ/hakios-diag" "$T/bin/hakios-diag"
+chmod 4755 "$T/bin/hakios-diag"
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
 [ -f "$OBJ/redwood_nacd" ] && cp "$OBJ/redwood_nacd" "$T/bin/redwood_nacd" && chmod 755 "$T/bin/redwood_nacd"
@@ -150,9 +166,18 @@ cat > "$T/bin/nacd-keepalive.sh" <<'NACDSH'
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
 sleep 4
 tries=0
+BIN=/hakios/bin/redwood_nacd
+[ -x "$BIN" ] || BIN=/private/var/hakios_sapd/redwood_nacd
+[ -x "$BIN" ] || BIN=/private/var/tmp/redwood_nacd
 while [ $tries -lt 10 ]; do
 	echo "[nacd] starting (try $tries)" > /dev/console 2>/dev/null || true
-	/hakios/bin/redwood_nacd >> /var/nacd.log 2>&1
+	if [ ! -x "$BIN" ]; then
+		echo "[nacd] $BIN missing" > /dev/console 2>/dev/null || true
+		tries=$((tries + 1))
+		sleep 8
+		continue
+	fi
+	"$BIN" >> /var/nacd.log 2>&1
 	rc=$?
 	echo "[nacd] exited rc=$rc" > /dev/console 2>/dev/null || true
 	tries=$((tries + 1))
@@ -178,6 +203,9 @@ chmod 755 "$T/bin/anisetted-keepalive.sh"
 mkdir -p "$T/lib/RearDisplayModule.bundle"
 cp "$OBJ/RearDisplayModule" "$T/lib/RearDisplayModule.bundle/RearDisplayModule"
 python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.rear','CFBundleName':'RearDisplayModule','CFBundleDisplayName':'Rear Display','CFBundleExecutable':'RearDisplayModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKRearModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/RearDisplayModule.bundle/Info.plist"
+mkdir -p "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle"
+cp "$OBJ/HyperOSModule" "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle/HyperOSModule"
+python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.hyperos','CFBundleName':'HyperOSModule','CFBundleDisplayName':'澎湃 OS','CFBundleExecutable':'HyperOSModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKHyperOSModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle/Info.plist"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -208,7 +236,6 @@ cp "$OBJ"/*.dylib "$T/lib/"
 [ -d "$OBJ/arm64-apps" ] && cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
 # (11-28) ldid for the installer (external/procursus/build.sh; installerd signs an IPA's Mach-Os: dyld refuses unsigned frameworks)
 [ -f "$OBJ/arm64-bin/ldid" ] && mkdir -p "$T/bin" && cp "$OBJ/arm64-bin/ldid" "$T/bin/ldid" && chmod 755 "$T/bin/ldid"
-[ -f "$OBJ/rw-edgebackctl" ] && mkdir -p "$T/bin" && cp "$OBJ/rw-edgebackctl" "$T/bin/rw-edgebackctl" && chmod 755 "$T/bin/rw-edgebackctl"
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
@@ -262,6 +289,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweakprefs.dylib Preferences
 /hakios/lib/libhakios-sirilook.dylib SpringBoard Preferences Siri SystemVoiceAssistant
 /hakios/lib/libhakios-sirilook-settings.dylib Preferences
+/hakios/lib/libhakios-eligibility.dylib eligibilityd modelcatalogd generativeexperiencesd intelligenceflowd Preferences
 /hakios/lib/libhakios-storagepage.dylib Preferences
 /hakios/lib/libhakios-airpods.dylib sharingd HeadphoneProxService SharingViewService
 /hakios/lib/libhakios-passcode.dylib SpringBoard Preferences
@@ -276,6 +304,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
 /hakios/lib/libhakios-opengl.dylib GeometryJump minecraftpe jetpack SystemCheck
+/hakios/lib/libhakios-followup.dylib SpringBoard Preferences appleaccountd accountsd akd
 CONF
 # (12-01) libhakios-followup: no "Update Apple Account Settings" follow-up (Settings' main list, its icon's badge), refused
 # in the daemons that may post it, filtered in Settings, cleared by SpringBoard (components/apple-id/src/followup.m)
@@ -705,6 +734,11 @@ echo "/hakios/lib/libhakios-weather-xr.dylib Weather" >> $T/etc/inject.conf
 # (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:
 # components/wallpaper/inject_heicpng.c)
 echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider PhotosPicker com.apple.photos.ImageConversionService PhotosFileProvider" >> $T/etc/inject.conf
+# CoreImage .scube 3D LUT + Photo/Video .metallib are now kept natively in system27.apfs
+# (select-system.py WHOLE_MODELS + mkimage26.py PortraitFilters). Keep lightweight
+# libhakios-photoluts.dylib as a zero-overhead fallback/diagnostic safety net without
+# duplicating ~1.5 MB of .scube/.metallib assets inside boot_b.img.
+echo "/hakios/lib/libhakios-photoluts.dylib Photos Camera PhotosPosterProvider PhotosFileProvider com.apple.photos.ImageConversionService" >> $T/etc/inject.conf
 [ "${POSTERHOST:-1}" = 0 ] || echo "/hakios/lib/libhakios-posterhost.dylib Preferences SpringBoard PosterBoard" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
@@ -788,9 +822,9 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
+/hakios/lib/libhakios-powerlog.dylib PerfPowerServices PerfPowerServicesExtended powerlogHelperd
 /hakios/lib/libhakios-sirittsd.dylib sirittsd
 /hakios/lib/libhakios-screentime.dylib ScreenTimeAgent UsageTrackingAgent
-/hakios/lib/libhakios-powerlog.dylib PerfPowerServices PerfPowerServicesExtended powerlogHelperd
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
@@ -802,7 +836,6 @@ if [ -f "$OBJ/libhakios-icloud.dylib" ] || [ -f "$T/lib/libhakios-icloud.dylib" 
 	echo "/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> $T/etc/inject.conf
 else
 	echo "/hakios/lib/libhakios-appleaccount.dylib appleaccountd" >> $T/etc/inject.conf
-	echo "/hakios/lib/libhakios-followup.dylib SpringBoard Preferences appleaccountd accountsd akd" >> $T/etc/inject.conf
 fi
 # (libhakios-oslog in wifid: without its own log wifid dropped the network after 60 s, 12-08; libstdc++.6: the old GNU
 # C++ names PUBG Mobile binds, components/compat/stdcxx)
@@ -916,8 +949,10 @@ exec /hakios/bin/hakios-usbmuxd
 USBEOF
 chmod 755 "$T/bin/usb-autostart.sh"
 { echo "/var/jb/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# (local, 2026-12-27) SSH over Wi-Fi for syslog: start dropbear and announce en0 when the small image carries our key.
+# SHARE="" puts this machine's private host key into the image, so this must never be used for an image for somebody else.
 if [ -x "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ]; then
-	{ echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	{ echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; echo "/hakios/bin/net_test announce en0 5 &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 fi
 # (AirDrop, 2026-12-18) wifip2pd, the daemon of AirDrop's Wi-Fi link (drivers/board/awdl0.c): Apple's own job, kept apart from
 # the system image's because without the radio it would end and be started again every 10 s. "jbsetup job" hands it to
@@ -993,24 +1028,6 @@ with open(sys.argv[2], 'wb') as f:
 PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.PerfPowerServices.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  Powerlog: com.apple.PerfPowerServices registered via jbsetup job (with libhakios-powerlog.dylib)"
-fi
-# bird (iCloud Drive daemon): temporarily disabled on ramfs because FileProvider root creation returns
-# ENOTSUP (45), causing bird to abort in a reconnect loop with sharingd and blocking ShareSheet.
-if false && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.bird.plist" ]; then
-	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.bird.plist" "$T/LaunchDaemons/com.apple.bird.plist" <<'PY'
-import plistlib, sys
-with open(sys.argv[1], 'rb') as f:
-    job = plistlib.load(f)
-if isinstance(job.get('MachServices'), dict):
-    job['MachServices'] = {name: True for name in job['MachServices']}
-job.pop('LaunchEvents', None)
-job.pop('EnablePressuredExit', None)
-job['ThrottleInterval'] = 20
-with open(sys.argv[2], 'wb') as f:
-    plistlib.dump(job, f)
-PY
-	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.bird.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
-	echo "  iCloud Drive: com.apple.bird registered via jbsetup job"
 fi
 # Runtime Settings > Apps fix & ScreenTime fallback (works without reflashing the read-only DSU system volume):
 # com.apple.managedappdistributiond hangs at startup and blocks InstalledApps.settings'
@@ -1160,6 +1177,26 @@ done
 echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResourceBundles caches (accounts untouched)" > /dev/console 2>/dev/null || true
 SLRST
 chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
+cat > "$T/bin/siri-plugin-list.sh" <<'SIRIPL'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+# Siri keeps lists of its plug-ins and makes them again only when iOS's version changes. Lists made while the system
+# had no plug-ins stay that way for good: Siri then answers questions but can't set a timer or open an app. A list that
+# lacks a plug-in the system has is removed here, before Siri starts, and Siri makes it again.
+P=/System/Library/Assistant
+C=/private/var/mobile/Library/Caches
+check() { # the list, the plug-in's file in the system, its name in the list
+	[ -d "$P/$2" ] && [ -f "$C/$1" ] || return 0
+	grep -q "$3" "$C/$1"
+	[ $? -eq 1 ] || return 0
+	rm -f "$C/$1" && echo "hakios: siri: an outdated plug-in list was removed: $1" > /dev/console 2>/dev/null
+}
+check com.apple.siri.conversationhandlercache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.transformationplugincache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.bundleservicecache.plist Plugins/Applications.assistantBundle Applications.assistantBundle
+exit 0
+SIRIPL
+chmod 755 "$T/bin/siri-plugin-list.sh"
 cat > "$T/bin/fpdec-scan.sh" <<'FPDECSH'
 #!/hakios/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -1173,7 +1210,7 @@ if [ -c /dev/hakios_fp ] && [ -x /hakios/bin/redwood_fpdec ]; then
 fi
 FPDECSH
 chmod 755 "$T/bin/fpdec-scan.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/hakios/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/var/jb/bin/sh /hakios/bin/siri-plugin-list.sh"; echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/var/jb/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then

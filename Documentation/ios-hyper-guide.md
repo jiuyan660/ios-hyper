@@ -203,6 +203,8 @@ button while the cable is in shows this dark screen first; press **Power** once 
   your own decryption key, `enrollment.snapshot`, made once on an Apple-silicon Mac and added on the same page under **Decryption
   Key**. Both are described in [the Apple ID guide](appleid-setup-guide.md); please read its warning before signing in. The key is
   personal: never share it, nor an image built with it.
+- **Your Apple Account is at risk:** see the warning in the [README](../README.md). A download can use one of the account's five
+  computer authorizations.
 - **App Store region:** the build uses the United States store. Another country: `STORE_COUNTRY=<number>` in
   `ios-hyper.conf` (Apple's storefront number of your Apple ID's country).
 - **Your own wallpaper:** `WALLPAPER_IMAGE=/path/to/picture.png` in `ios-hyper.conf`; or one of Apple's colour stripes:

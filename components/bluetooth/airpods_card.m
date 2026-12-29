@@ -5,6 +5,9 @@
  * 1. sharingd judges how near they are with the U1/U2 chip where these two features are on, and there is no such chip
  *    here: with both off it goes by the strength of the Bluetooth signal, as iPhones without the chip do.
  *    Found by chashaochang (NX789J port, inject_sharing26.c, MPL-2.0; see NOTICE.md).
+ *    That signal arrives weaker here than on an iPhone: -33 dB with the case against the back of the phone, -57 dB at most
+ *    beside it (2026-12-28), and the card asks for -45. So sharingd's own settings for it, where they are not set, are
+ *    answered with a lower limit (see NEAR).
  * 2. The card's pictures are a download of Apple's (SharingDeviceAssets), found through mobileassetd, which does not run
  *    here. A question for them (MAAssetQuery) is answered from the download's folder instead, where it is on the phone.
  *    Both askers go through it: Sharing (SFDeviceAssetManager) and ProductKit, which draws the card on iOS 27.
@@ -22,7 +25,12 @@
 #define ASSETS   @"/private/var/MobileAsset/AssetsV2/com_apple_MobileAsset_SharingDeviceAssets"
 #define INSTALLED 2     /* MAAsset's state */
 
+/* dB: the card comes up from here (more, and the AirPods of people nearby would bring it up), and goes below FAR */
+#define NEAR    (-55)
+#define FAR     (-70)
+
 extern bool _os_feature_enabled_impl(const char *domain, const char *feature);
+extern int64_t CFPrefs_GetInt64(CFStringRef domain, CFStringRef key, int32_t *error);
 
 @interface NSObject (HakiosCard)
 - (NSString *)assetType;
@@ -59,9 +67,39 @@ feature_enabled(const char *domain, const char *feature)
 	return _os_feature_enabled_impl(domain, feature);
 }
 
+/* sharingd's settings, read as it starts and as they change: ppPairRSSI (new AirPods), ppStatusRSSI (known ones), ppExitRSSI */
+static int64_t
+prefs_int64(CFStringRef domain, CFStringRef key, int32_t *error)
+{
+	int32_t failed = 0;
+	int64_t value = CFPrefs_GetInt64(domain, key, &failed);
+
+	if ((failed != 0 || value == 0) && key != NULL && CFGetTypeID(key) == CFStringGetTypeID()) {
+		bool near = CFEqual(key, CFSTR("ppPairRSSI")) || CFEqual(key, CFSTR("ppStatusRSSI"));
+
+		if (near || CFEqual(key, CFSTR("ppExitRSSI"))) {
+			static bool said;
+
+			if (!said) {
+				said = true;
+				say("hakios-airpods: the card comes up from %d dB\n", NEAR);
+			}
+			failed = 0;
+			value = near ? NEAR : FAR;
+		}
+	}
+	if (error != NULL) {
+		*error = failed;
+	}
+	return value;
+}
+
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	const void *ours, *theirs;
-} interpose = { (const void *)feature_enabled, (const void *)_os_feature_enabled_impl };
+} interpose[] = {
+	{ (const void *)feature_enabled, (const void *)_os_feature_enabled_impl },
+	{ (const void *)prefs_int64, (const void *)CFPrefs_GetInt64 },
+};
 
 /* every text in the question's list of conditions, however it is nested */
 static void

@@ -33,9 +33,8 @@
 #define MUX_VER_LEN         8u
 #define TCP_HDR_LEN         20u
 #define MAX_CONNS           32
-#define MAX_USB_FRAME       65536u
+#define MAX_USB_FRAME       16384u
 #define MAX_TCP_PAYLOAD     14000u
-#define DEFAULT_HOST_WIN    131072u
 
 #define TH_FIN  0x01u
 #define TH_SYN  0x02u
@@ -51,7 +50,6 @@ struct mux_conn {
 	uint32_t tx_seq;
 	uint32_t rx_seq;
 	uint32_t host_ack;
-	uint32_t host_win;
 };
 
 static int console_fd = -1;
@@ -112,19 +110,14 @@ static bool
 usb_write_all(int fd, const uint8_t *buf, size_t len)
 {
 	size_t off = 0;
-	int retries = 0;
 
 	while (off < len) {
 		ssize_t w = write(fd, buf + off, len - off);
 		if (w > 0) {
 			off += (size_t)w;
-			retries = 0;
 			continue;
 		}
 		if (w < 0 && (errno == EINTR || errno == EAGAIN)) {
-			if (++retries > 500) {
-				return false;
-			}
 			usleep(1000);
 			continue;
 		}
@@ -136,7 +129,7 @@ usb_write_all(int fd, const uint8_t *buf, size_t len)
 static void
 send_mux_frame(int usb_fd, uint32_t proto, const uint8_t *body, size_t body_len)
 {
-	static uint8_t frame[MAX_USB_FRAME];
+	uint8_t frame[MAX_USB_FRAME];
 	size_t hdr_len = (mux_proto_ver >= 2) ? MUX_HDR_LEN : 8u;
 	size_t total = hdr_len + body_len;
 
@@ -245,10 +238,6 @@ handle_tcp(int usb_fd, const uint8_t *pkt, size_t len)
 	uint32_t ack = rd32be(pkt + 8);
 	size_t doff = ((size_t)(pkt[12] >> 4)) * 4u;
 	uint8_t flags = pkt[13];
-	uint32_t win = (uint32_t)rd16be(pkt + 14) << 8;
-	if (win == 0u) {
-		win = DEFAULT_HOST_WIN;
-	}
 
 	if (doff < TCP_HDR_LEN || doff > len) {
 		return;
@@ -285,7 +274,6 @@ handle_tcp(int usb_fd, const uint8_t *pkt, size_t len)
 		c->tx_seq = 0;
 		c->rx_seq = seq + 1;
 		c->host_ack = 1;
-		c->host_win = win;
 		send_tcp_pkt(usb_fd, dev_port, host_port, c->tx_seq, c->rx_seq, TH_SYN | TH_ACK, NULL, 0);
 		c->tx_seq = 1;
 		say("connect host:%u -> 127.0.0.1:%u (fd=%d)", (unsigned)host_port, (unsigned)dev_port, lfd);
@@ -297,10 +285,7 @@ handle_tcp(int usb_fd, const uint8_t *pkt, size_t len)
 		}
 		return;
 	}
-	if (flags & TH_ACK) {
-		c->host_ack = ack;
-	}
-	c->host_win = win;
+	c->host_ack = ack;
 	if (plen > 0) {
 		size_t off = 0;
 		while (off < plen) {
@@ -355,7 +340,6 @@ handle_mux_frame(int usb_fd, const uint8_t *frame, size_t len)
 
 		wr32be(reply + 0, major >= 2 ? 2u : 1u);
 		wr32be(reply + 4, 0u);
-		close_all_conns();
 		usb_tx_seq = 0;
 		send_mux_frame(usb_fd, MUX_PROTO_VERSION, reply, sizeof(reply));
 		say("host version handshake v%u.%u -> ack v%u.0", major, minor, major >= 2 ? 2u : 1u);
@@ -373,11 +357,6 @@ pump_local_sockets(int usb_fd)
 
 	for (int i = 0; i < MAX_CONNS; i++) {
 		if (conns[i].used && conns[i].fd >= 0) {
-			uint32_t in_flight = conns[i].tx_seq - conns[i].host_ack;
-			uint32_t win = conns[i].host_win ? conns[i].host_win : DEFAULT_HOST_WIN;
-			if (in_flight >= win) {
-				continue;
-			}
 			pfds[nfds].fd = conns[i].fd;
 			pfds[nfds].events = POLLIN;
 			pfds[nfds].revents = 0;
@@ -394,16 +373,7 @@ pump_local_sockets(int usb_fd)
 			continue;
 		}
 		struct mux_conn *c = &conns[map[k]];
-		uint32_t in_flight = c->tx_seq - c->host_ack;
-		uint32_t win = c->host_win ? c->host_win : DEFAULT_HOST_WIN;
-		if (in_flight >= win) {
-			continue;
-		}
-		size_t cap = (size_t)(win - in_flight);
-		if (cap > sizeof(buf)) {
-			cap = sizeof(buf);
-		}
-		ssize_t n = read(c->fd, buf, cap);
+		ssize_t n = read(c->fd, buf, sizeof(buf));
 		if (n > 0) {
 			send_tcp_pkt(usb_fd, c->dev_port, c->host_port, c->tx_seq, c->rx_seq,
 			    TH_ACK, buf, (size_t)n);
@@ -454,7 +424,7 @@ int
 main(void)
 {
 	unsigned quiet = 0;
-	static uint8_t rxbuf[MAX_USB_FRAME * 2];
+	uint8_t rxbuf[MAX_USB_FRAME * 2];
 	size_t rxlen = 0;
 
 	signal(SIGPIPE, SIG_IGN);

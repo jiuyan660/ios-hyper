@@ -301,32 +301,6 @@ int qcom_usb_set_apple_serial(const char *serial);
 int qcom_usb_mode_switch_begin(void);
 int qcom_usb_mode_switch_finish(uint32_t mode);
 
-/* Wave-68 self-healing DWC3 device recovery & enumeration stall watchdog. */
-#define QCOM_USB_RECOVER_REASON_NONE   0u
-#define QCOM_USB_RECOVER_REASON_IOFAIL 1u
-#define QCOM_USB_RECOVER_REASON_STALL  2u
-#define QCOM_USB_RECOVER_REASON_MANUAL 3u
-
-struct qcom_usb_recover_stats {
-    uint32_t configured;
-    uint32_t bus_resets;
-    uint32_t ep0_activity;
-    uint32_t com6_errors;
-    uint32_t recovering;
-    uint32_t recoveries;
-    uint32_t recover_ok;
-    uint32_t recover_err;
-    uint32_t iofail_recoveries;
-    uint32_t stall_recoveries;
-    uint32_t manual_recoveries;
-};
-
-int qcom_usb_debug_is_recovering(void);
-void qcom_usb_debug_note_recover_reason(uint32_t reason);
-void qcom_usb_debug_get_recover_stats(struct qcom_usb_recover_stats *out);
-int qcom_usb_debug_recover_begin(void);
-int qcom_usb_debug_recover_finish(void);
-
 #ifdef __cplusplus
 }
 #endif

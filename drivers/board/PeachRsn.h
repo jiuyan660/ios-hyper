@@ -26,7 +26,9 @@ typedef struct {
     uint32_t expected_keys[2], pn_generation[5]; /* confirmed WMI GTK/PTK epochs */
     uint64_t pn[5][17]; /* separate key generations and QoS/non-QoS replay spaces */
     unsigned char amsdu_open[5][17]; /* (12-08) the last MPDU taken here was an A-MSDU's first MSDU, its PN in pn[][] */
-    unsigned char pmk[32], ptk[48], snonce[32], anonce[32], gtk[16];
+    unsigned char pn_seen[5][17];
+    unsigned char pmk[32], ptk[48], snonce[32], anonce[32], gtk[32];
+    unsigned gtk_bytes;
     unsigned char ap_bssid[6], ap_rsn[257], response_digest[20];
     unsigned ap_rsn_bytes, reply_bytes, packet_bytes[PEACH_RSN_QUEUE];
     unsigned char reply[PEACH_RSN_PACKET], packets[PEACH_RSN_QUEUE][PEACH_RSN_PACKET];

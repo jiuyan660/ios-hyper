@@ -49,7 +49,7 @@ ANDROID_JAR="${ANDROID_JAR:-$ANDROID_SDK_ROOT/platforms/android-34/android.jar}"
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT_DIR/res.zip"
 "$BT/aapt2" link -I "$ANDROID_JAR" --manifest "$APP/AndroidManifest.xml" -o "$OUT_DIR/base.apk" "$OUT_DIR/res.zip"
 
-javac --release 11 -cp "$ANDROID_JAR" -d "$OUT_DIR/classes" \
+javac -encoding UTF-8 --release 11 -cp "$ANDROID_JAR" -d "$OUT_DIR/classes" \
     "$APP/src/com/ioshyper/switchios/MainActivity.java" \
     "$APP/src/com/ioshyper/switchios/SwitchIosTileService.java" \
     "$APP/src/com/ioshyper/switchios/ShareProvider.java" \
