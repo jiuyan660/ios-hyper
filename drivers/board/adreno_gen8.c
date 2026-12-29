@@ -4060,10 +4060,10 @@ static TUNABLE(uint32_t, gov_wake_mhz, "gpu8_wake_mhz", 902);
 #define GOV_LOOK_MS             (gov_look_ms >= 4 && gov_look_ms <= 200 ? gov_look_ms : 16)
 #define GOV_IDLE_LOOKS          ((300 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
 #define GOV_REST                2               /* 222 MHz, the memory at 5.3 GB/s */
-#define GOV_LEAST               5               /* 422 MHz: the least while something is drawn */
+#define GOV_LEAST               6               /* 500 MHz (was 5 = 422 MHz): keep 120 Hz scrolling crisp while drawing */
 #define GOV_LOAD                50
 #define GOV_JUMP                85
-#define GOV_DOWN_LOOKS          ((200 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
+#define GOV_DOWN_LOOKS          ((350 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
 #define GOV_STUCK_LOOKS         (5000 / GOV_LOOK_MS)            /* 5 s (the service resets a core after 3: BoardGPU.cpp GPU_STUCK_MS) */
 
 /* the first speed at least gpu8_wake_mhz (646 MHz, as before, if none is) */
@@ -4084,7 +4084,7 @@ gov_wake_index(void)
  * frame. Now also: the speed at which the longest submission since the last look would have taken gpu8_frame_us
  * (default 4 ms; 0 = by load alone, as before) -- up at once, down as before (after GOV_DOWN_LOOKS).
  */
-static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 4000);
+static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 2500);
 static uint32_t frame_raised;           /* looks that went higher for a frame's time than load would have (the 30 s line) */
 
 static bool
@@ -4147,7 +4147,8 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 		longest_ticks = 0;
 		submitted_now = gov_submissions;
 		guard = hakios_thermal_guard();
-		cap = top > guard ? top - guard : 1;
+		uint32_t gpu_guard = guard / 2; /* 2026-12-30: shed CPU turbo first, halve GPU step penalty (nx789j Wave-66/73 strategy) */
+		cap = top > gpu_guard ? top - gpu_guard : 1;
 		cap = MAX(cap, MIN(top, GOV_LEAST));
 		done_now = scratch_word(RING_FENCE_AT(0)) + scratch_word(RING_FENCE_AT(1));
 		if (done_now != done || took != 0 || all_done()) {

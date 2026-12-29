@@ -269,9 +269,10 @@ static int poke;
 /* (2026-12-11, owner for the calls default kernel: "back to 80/70" -- 85/77 gave no gain in the bench; th_gtrip=850 th_gclear=770
  * still picks the 12-10 values) */
 /* (2026-12-18, local tuning) 82/74 C balanced guard: cooler than 85/77 while recovering cleanly without sticky 422 MHz lock; 100 C critical and hardware LMh intact. */
-static struct th_policy guard_policy = { 860, 790, 980 }; /* 2026-12-28: prevent 69-75C lock at guard 3-8 while wireless charging; 98C critical & LMh intact */
+static struct th_policy guard_policy = { 860, 790, 1000 }; /* 2026-12-30: restore upstream 100C critical with 2-look debounce & fast cool-down; hardware LMh intact */
 static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
+static uint32_t guard_crit_streak;              /* consecutive looks at/above guard_policy.critical */
 static bool guard_may_park, guard_parked;
 
 /*
@@ -363,7 +364,21 @@ guard_look(int32_t t, unsigned silent)
 	if (!guard_on) {
 		return;
 	}
-	next = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
+	if (t != TH_NONE && t >= guard_policy.critical) {
+		guard_crit_streak++;
+	} else {
+		guard_crit_streak = 0;
+	}
+	if (guard_crit_streak == 1) {
+		/* Single-look junction spike (e.g. brief CPU burst): step normally rather than jumping straight to step 9 */
+		next = guard < TH_GUARD_MOST ? guard + 1 : TH_GUARD_MOST;
+	} else {
+		next = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
+		/* Fast recovery once clearly cool (>= 7 C below clear) so a transient spike does not hold clocks for 10 s */
+		if (silent == 0 && t != TH_NONE && t <= guard_policy.clear - 70 && guard > 1 && next == guard - 1) {
+			next = guard - 2;
+		}
+	}
 	if (next == 0 && guard == 0) {
 		guard_unpark_when_due();        /* (parked, the guard back at 0 earlier than TH_GUARD_PARK_S after) */
 	}

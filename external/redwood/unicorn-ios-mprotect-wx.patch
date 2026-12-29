@@ -11,6 +11,13 @@
  
 --- a/qemu/accel/tcg/translate-all.c
 +++ b/qemu/accel/tcg/translate-all.c
+@@ -768,5 +768,5 @@
+ #endif
+ 
+-#if TCG_TARGET_REG_BITS == 32
++#if TCG_TARGET_REG_BITS == 32 || (defined(__APPLE__) && (defined(__arm__) || defined(__aarch64__)))
+ #define DEFAULT_CODE_GEN_BUFFER_SIZE_1 (32 * MiB)
+ #else /* TCG_TARGET_REG_BITS == 64 */
 @@ -1019,13 +1019,19 @@ void free_code_gen_buffer(struct uc_struct *uc)
  static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
  {
@@ -42,13 +49,12 @@
      tb_exec_unlock(cpu->uc);
  #endif
      phys_pc = get_page_addr_code(env, pc);
-@@ -2189,6 +2195,27 @@ static void tb_exec_change(struct uc_struct *uc, bool executable)
+@@ -2189,6 +2195,25 @@ static void tb_exec_change(struct uc_struct *uc, bool executable)
          );
      }
  }
 +#elif defined(__APPLE__) && (defined(__arm__) || defined(__aarch64__))
 +#include <sys/mman.h>
-+#include <libkern/OSCacheControl.h>
 +static bool tb_exec_is_locked(struct uc_struct *uc)
 +{
 +    return uc->current_executable;
@@ -58,10 +64,9 @@
 +{
 +    if (uc->current_executable != executable && uc->tcg_ctx != NULL &&
 +        uc->tcg_ctx->initial_buffer != NULL && uc->tcg_ctx->initial_buffer_size > 0) {
++        /* Unicorn's aarch64 flush_icache_range() already invalidates each generated TB/jmp;
++         * flushing initial_buffer_size here faulted in the entire code_gen_buffer on every TB. */
 +        int prot = executable ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
-+        if (executable) {
-+            sys_icache_invalidate(uc->tcg_ctx->initial_buffer, uc->tcg_ctx->initial_buffer_size);
-+        }
 +        if (mprotect(uc->tcg_ctx->initial_buffer, uc->tcg_ctx->initial_buffer_size, prot) == 0) {
 +            uc->current_executable = executable;
 +        }
