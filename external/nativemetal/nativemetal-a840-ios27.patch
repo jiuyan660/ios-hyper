@@ -11,10 +11,64 @@ index 1b8aa61..cdccd99 100644
      nir_opt_find_array_copies(nir);
      nir_opt_copy_prop_vars(nir);
      nir_opt_dead_write_vars(nir);
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index 5f2633f..92551a4 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -688,9 +688,12 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
+             break;
+         case NM_FMT_GBGR422:
+         case NM_FMT_BGRG422:
+-            // Match Mesa fd6_view.cc:44-68 & Metal GBGR422/BGRG422 spec:
+-            // Adreno TPL1 decodes 4:2:2 into (X=Y, Y=Cb/U, Z=Cr/V) with WZYX swap;
+-            // swizzle to Metal (.r=Cr/V, .g=Y, .b=Cb/U, .a=1.0).
++        case NM_FMT_YCBCR_420V:
++        case NM_FMT_YCBCR_420F:
++        case NM_FMT_YCBCR_P010:
++            // Match Mesa fd6_view.cc:44-68 & Metal YCbCr spec:
++            // Adreno TPL1 decodes 4:2:2 & 2-plane 4:2:0 (NV12/P010) into (X=Y, Y=Cb/U, Z=Cr/V)
++            // with WZYX swap; swizzle to Metal (.r=Cr/V, .g=Y, .b=Cb/U, .a=1.0).
+             base[0] = A6XX_TEX_Z;
+             base[1] = A6XX_TEX_X;
+             base[2] = A6XX_TEX_Y;
+@@ -1074,7 +1077,7 @@ static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+ 
+-    const uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
++    uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
+     if (mips > 15u || (is_ycbcr_2plane && mips > 1u)) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+@@ -1122,9 +1125,14 @@ static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *
+     } else if (is_tiled63) {
+         if (params->tex_type == NM_A740_TEX_1D ||
+             params->tex_type == NM_A740_TEX_3D ||
+-            params->tex_type == NM_A740_TEX_BUFFER || mips > 1u) {
++            params->tex_type == NM_A740_TEX_BUFFER) {
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
++        // Tiled 6_3 depth/stencil allocations store mip 0; clamp TPL1 sampling to mip 0
++        // so Weather/VFX placeholder mipmapped depth textures bind without rejecting.
++        if (mips > 1u) {
++            mips = 1u;
++        }
+         NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+             params->gpu_va, 0u, 0u /* check_size=0 */,
+             params->width, params->height, params->stride_bytes,
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 926121e..dfb5e30 100644
+index 926121e..4f5a16e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -349,7 +349,7 @@ static BOOL nm_v2_use_realtime_executors(void) {
+         if (env[0] == '0') return NO;
+     }
+     const char *prog = getprogname();
+-    return (prog && strcmp(prog, "WindowServer") == 0) ? YES : NO;
++    return (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0)) ? YES : NO;
+ }
+ 
+ // Adreno 750 shares a single FIFO CP ring across WindowServer and background Metal compute apps
 @@ -1494,9 +1494,14 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
      uint64_t _ubwcCompLinVa;
      uint32_t _ubwcCompLinSz;
@@ -30,7 +84,26 @@ index 926121e..dfb5e30 100644
  static bool nm_v2_dpu_ubwc_ws_enabled(void);
  static int nm_v2_dpu_ubwc_ws_reg(uint64_t linVa, uint32_t linSz, uint64_t compVa, uint32_t compSz);
  
-@@ -6061,9 +6066,13 @@ nmv2_ios_root_unlocked:
+@@ -1991,7 +1996,7 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
+     static dispatch_once_t sOnce;
+     dispatch_once(&sOnce, ^{
+         const char *prog = getprogname();
+-        sIsWs = (prog != nullptr && strcmp(prog, "WindowServer") == 0);
++        sIsWs = (prog != nullptr && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
+     });
+     return sIsWs;
+ }
+@@ -2210,9 +2215,7 @@ static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 10
+ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+     if (nm_v2_is_window_server_proc()) {
+         if (nm_v2_is_large_uma_macos()) return 384ULL * 1024ULL * 1024ULL;
+-#if TARGET_OS_OSX
+         return 128ULL * 1024ULL * 1024ULL;
+-#endif
+     }
+     return 64ULL * 1024ULL * 1024ULL;
+ }
+@@ -6061,9 +6064,13 @@ nmv2_ios_root_unlocked:
      // fence waits (`nm_v2_wait_fence`) can never invert lock ordering with `_releaseIoSurfaceRoot:`.
      NmV2ResourceInfo rootInfo{};
      uint32_t effGpuAccess = effWantRo ? 1u : 3u;
@@ -44,7 +117,7 @@ index 926121e..dfb5e30 100644
      if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
          (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN)) {
          // Recover ONCE from hidden physical-page aliases (different VA/ID) or BO/IOVA/resident
-@@ -6076,9 +6085,13 @@ nmv2_ios_root_unlocked:
+@@ -6076,9 +6083,13 @@ nmv2_ios_root_unlocked:
              [_ioSurfaceRootCond unlock];
              effGpuAccess = effWantRo ? 1u : 3u;
              rootInfo = NmV2ResourceInfo{};
@@ -58,7 +131,7 @@ index 926121e..dfb5e30 100644
          }
      }
      if (rc != NM_V2_OK) {
-@@ -6131,6 +6144,8 @@ nmv2_ios_root_unlocked:
+@@ -6131,6 +6142,8 @@ nmv2_ios_root_unlocked:
  
      [_ioSurfaceRootCond lock];
      pending->_res = rootInfo;
@@ -67,7 +140,7 @@ index 926121e..dfb5e30 100644
      pending->_gpuAccessMask = effGpuAccess ? effGpuAccess : 3u;
      pending->_lastSyncedSeed = initSyncedSeed;
      pending->_cacheEpoch = importEpoch;
-@@ -15438,7 +15453,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -15438,7 +15451,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                  strcmp(prog, "SystemUIServer") == 0 ||
                  strcmp(prog, "WindowManager") == 0 ||
                  strcmp(prog, "WindowManagerControlsExtension") == 0 ||
@@ -77,7 +150,40 @@ index 926121e..dfb5e30 100644
      }();
      static const BOOL sDisableHeapCsOnlyUbwc = []() {
          const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
-@@ -34806,10 +34822,24 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -15552,7 +15566,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         align = 4096ULL;
+         hasMip = YES;
+     } else if (isDepthStencil) {
+-        if (mips > 1 || is3D) return nil;
++        if (is3D) return nil;
+         NmA740Tiled63Layout tiled{};
+         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+@@ -33396,6 +33410,8 @@ static inline Class nm_v2_device_superclass(void) {
+ - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+ - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+     switch (gpuFamily) {
++        case MTLGPUFamilyApple1:
++        case MTLGPUFamilyApple2:
+         case MTLGPUFamilyCommon1:
+         case MTLGPUFamilyCommon2:
+         case MTLGPUFamilyCommon3:
+@@ -34110,9 +34126,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     }
+ 
+     if (isDepthStencil) {
+-        // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+-        if (mips > 1 || is3D) {
+-            nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
++        // Allow 2D depth/stencil textures with mips > 1 (e.g. Weather/VFX 16x16 Depth32Float_Stencil8
++        // placeholder textures) to allocate mip 0 as TILED_6_3 so render-pass validation succeeds
++        // and TPL1 sampling clamps safely to mip 0.
++        if (is3D) {
++            nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_3d_unsupported", desc, fmt, 0);
+             return nil;
+         }
+         NmA740Tiled63Layout tiled{};
+@@ -34806,10 +34824,24 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                  usedUbwcComp = YES;
              }
          }
@@ -103,7 +209,7 @@ index 926121e..dfb5e30 100644
                                         fmt, (uint32_t)desc.width, (uint32_t)desc.height,
                                         (uint32_t)bpr, &activeInfo);
          if (viewRc != NM_V2_OK) {
-@@ -34822,7 +34852,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -34822,7 +34854,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          if (bindBiPlanarYCbCr) {
              if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
                                             root->_res.token_kind, root->_res.token_flags,
@@ -112,7 +218,7 @@ index 926121e..dfb5e30 100644
                                             plane1Fmt, uvW, effUvH, (uint32_t)plane1Bpr,
                                             &plane1Info) != NM_V2_OK ||
                  plane1Info.token_id == 0 || plane1Info.gpu_va == 0ULL) {
-@@ -40394,3 +40424,13 @@ void nm_v2_maybe_install_uncap_present_hook(void) {
+@@ -40394,3 +40426,13 @@ void nm_v2_maybe_install_uncap_present_hook(void) {
  }
  
  #pragma clang diagnostic pop
