@@ -4,7 +4,7 @@
 - **系统版本**：iOS 27.0 (`24A437`)
 - **图形架构**：UniXNU / NativeMetal V2（零 Vulkan/Turnip 翻译层，直出 Adreno PM4，`metal_nm=1`）
 - **仓库基线**：同步 `melvincarroz/ios-hyper` (`afe4844`) 与 `lakemonth/ios-hyper` (`67c7bf7`)，并对照吸收 `UniXNU/NativeMetal`、红魔 10 Pro (`GIT-LINCC/nx789j-hakios-ios26` `3eb1d04`) 与 Redmi K90 社区方案
-- **当前最新镜像基线**：commit `3dcdc6d`（`boot_b-avb.img` SHA-256 `1cfd8f334baf86565c027ef42c59e8a63290bf72e2ab3f6768fe98b2daec6816`，永久保留 `dropbear` 无线 SSH）
+- **当前最新镜像基线**：已回退至已真机实测可稳定进桌面的 `9ec7a1e` 代码状态（含 NativeMetal V2、沙盒扁平缓存、YCbCr CSC 复用、Unicorn 32 MiB 修复、温控防抖、120 Hz GPU 解耦与永久无线 SSH）
 
 ---
 
@@ -67,35 +67,34 @@
 
 ---
 
-## 三、今日踩坑与回退复盘（`767abf6` → `3dcdc6d`）
+## 三、今日踩坑与回退复盘（`767abf6` → `3dcdc6d` → 回退至 `9ec7a1e`）
 
-- **现象**：`767abf6` 刷入后系统底层（内核、Wi-Fi、5G、SSH、`backboardd` 120fps 转圈）正常，但 `SpringBoard` 启动停在 `0.16s CPU / 21 MB RSS` 卡死转圈，`PosterBoard`/`InputUI` 未启动，且 `locationd` 出现一次 `SIGSEGV`、`spindump` 抓栈挂起。
-- **定位**：
-  1. `767abf6` 引入的红魔 Wave-51 底层 XNU MMU/缓存/编译项（`__ARM_RANGE_TLBI__` + `caches_asm.s` `CTR_EL0.DIC/IDC` + 关闭 `UBSAN_MINIMAL_RUNTIME` + `preheat_min_bytes=64 KiB`）在 SM8850 + iOS 27 上触发异常回归；
-  2. `root26-darwin.sh` 写入 `inject.conf` 时误加入了一行 `# 2026-12-30:...` 注释，而 `init` 解析 `inject.conf` 不过滤 `#` 注释行。
-- **处置**：已在 `3dcdc6d` 彻底回退 `BCM2837.h` 与 `kernel/patches/*` 至已验证稳定进系统的 `9ec7a1e` 状态，并清除 `inject.conf` 注释行；同时完整保留 B（SCMI `3.03 GHz` + 双簇 `300 ms` 触摸提频）+ C（禁用 `fmflocatord`）+ D（移除 `/var/containers/Bundle/Application/` 恢复 `dyld4` 闭包）。
+- **现象**：`767abf6` 刷入后系统底层（内核、Wi-Fi、5G、SSH、`backboardd` 120fps 转圈）正常，但 `SpringBoard` 启动停在 `0.16s CPU / 21 MB RSS` 卡死转圈，`PosterBoard`/`InputUI` 未启动。
+- **二次排查验证**：`3dcdc6d` 完整回退了 Wave-51 内核 MMU/UBSan 改动并清除了 `inject.conf` 中误加的 `#` 注释，**但刷入后依然无法启动**。由此将卡转圈的嫌疑范围**精准缩小至 `9ec7a1e..3dcdc6d` 仅剩的 2 个文件改动**：
+  1. `darwin/userland/root26-darwin.sh`：禁用 `com.apple.icloud.fmflocatord`（极可能阻塞了 `SpringBoard` / 早期系统的 XPC 同步依赖）或从 `libhakios-edgeback-app.dylib` 移除 `/var/containers/Bundle/Application/`；
+  2. `drivers/board/scmi_perf.c`：`SCMI_MAIN_KHZ=3033600` + 双簇 `300 ms` 触摸提频改动。
+- **当前处置**：已将代码与镜像完整回退至 **100% 真机实测正常进桌面的 `9ec7a1e` 稳定基线**并同步推送至主分支，确保手机立即可正常启动使用；上述 2 个文件的二分排查留待次日逐项验证。
 
 ---
 
-## 四、当前遗留卡点与待测试清单
+## 四、明日待排查卡点与待测试清单
 
-### A. 刚刷入 `3dcdc6d` 后待真机验证项（未验证）
-1. **正常进入桌面验证**：确认回退 Wave-51 内核 MMU 改动并清理 `inject.conf` 注释后，`SpringBoard`、`PosterBoard`、`InputUI` 恢复正常进锁屏/桌面，不再卡转圈。
-2. **微信 / QQ 持久 `dyld4` 闭包冷启动验证**：
-   - 验证重启开机后直接点开微信/QQ（第 1 次建闭包，划掉后再开第 2 次）是否稳定复用 `Caches/com.apple.dyld`，并核实冷启动总壁钟时间是否从 ~10 秒大幅缩短。
-3. **上滑输密码 & 点图标起手瞬间动画顺滑度验证**：
-   - 验证 `scmi_perf.c` 的主核 `3.03 GHz` 上限 + 双簇 `300 ms` 触摸提频（主核 `>= 2.2 GHz`、Prime 核 `>= 2.6 GHz`）是否消除锁屏上滑输密码和点 App 图标瞬间的掉帧/发涩，同时观察机身待机与轻载功耗温度变化。
-4. **Apple 账户验证弹窗与 `akd_gsa_diag.log` 复核**：
-   - 验证禁用 `com.apple.icloud.fmflocatord` 后，`akd_gsa_diag.log` 是否不再每 45 秒刷 `ACRenewCreds` 重登换 token，以及 Apple 账户验证弹窗是否彻底停止。
+### A. 明日优先二分定位（仅剩 2 个文件，1–2 轮即可定案）
+1. **先单独恢复 `dyld4` 闭包（不动 `fmflocatord` 与 `scmi_perf.c`）**：
+   - 仅从 `libhakios-edgeback-app.dylib` 移除 `/var/containers/Bundle/Application/`（此前已在 `9ec7a1e` 运行时热测确认微信 CPU 从 `12.46s → 2.47s` 提速 **5×** 且肉眼明显变快），验证重启进桌面无副作用后固化。
+2. **再单独验证 `scmi_perf.c`（`SCMI_MAIN_KHZ=3033600` + 双簇 `300 ms` 触摸提频）**：
+   - 验证能否正常进桌面，并复测上滑输密码、点图标起手瞬间动画是否顺滑。
+3. **Apple 账户验证弹窗与 `fmflocatord` 替代方案**：
+   - 既然直接删除 `com.apple.icloud.fmflocatord.plist` 疑似导致 `SpringBoard` 启动卡死，次日改查 `libhakios-icloud.dylib`（`inject_store26.m`）内对 `ACRenewCreds client=fmflocatord` 做温和节流/拦截（而非直接删 plist 导致 Mach service 缺失阻塞）。
 
-### B. 后续仍需攻关的已知卡点（待拆项排查）
+### B. 后续待攻关卡点（延后逐项二分验证）
 1. **所有 App 开机「第一次冷启动」偏慢（第二次秒开）**：
-   - 现象：如酷安开机第一次冷启动偏慢、第二次立刻秒开；大概率与首次冷缺页（`preheat_min_bytes=32 KiB`）及内核热路径开销有关。
-   - 后续计划：将 `767abf6` 中被整包回退的 4 项 Wave-3/51 内核加速**逐项二分单独验证**（先单独测最安全的 `vm_object.c` `preheat_min_bytes=64 KiB`，再单独测 `UBSAN_MINIMAL_RUNTIME`、`CTR_EL0.DIC/IDC`、`__ARM_RANGE_TLBI__`），精确定位哪一项触发了 `SpringBoard` 卡死，把真正安全有效的提速项留下来。
-2. **微信 / QQ 开机首次（进内存页缓存前）与二次启动仍有进一步压榨空间**：
-   - 微信主二进制 `519 MB` + 20 个框架 + `2,862` 个静态构造器，后续可在确认 `dyld4` 闭包生效后，进一步采集冷/热启动的 UFS/APFS 缺页分布，并评估合入 Redmi K90 的 APFS `readdir` O(N) 游标优化（`70be165`）与红魔 `hakios_cpu_idle.c` 后台低优线程隔离出 Prime 核策略。
+   - 现象：如酷安开机第一次冷启动偏慢、第二次立刻秒开。
+   - 次日计划：将 Wave-3/51 的 4 项内核加速（`vm_object.c` `preheat_min_bytes=64 KiB`、`UBSAN_MINIMAL_RUNTIME`、`CTR_EL0.DIC/IDC`、`__ARM_RANGE_TLBI__`）逐项单独验证并测试启动稳定性。
+2. **微信 / QQ 开机首次与二次启动进一步优化**：
+   - 确认 `dyld4` 闭包固化后，评估 Redmi K90 APFS O(N) `readdir` 游标优化（`70be165`）与红魔 `hakios_cpu_idle.c` 后台低优线程隔离出 Prime 核策略。
 3. **第三方 App 根页面边缘侧滑手势权衡**：
-   - 移除 `/var/containers/Bundle/Application/` 后，App 内左滑返回正常，但第三方 App 根页面不再由 `libhakios-edgeback-app.dylib` 接管自动回桌面（若后续需要兼得 `dyld4` 闭包与根页面侧滑，需研究不依赖 `DYLD_INSERT_LIBRARIES` 的纯 SpringBoard/backboardd 侧方案）。
+   - 移除 `/var/containers/Bundle/Application/` 后，App 内左滑返回正常，但第三方 App 根页面不再由 `libhakios-edgeback-app.dylib` 接管自动回桌面（后续可评估不依赖 `DYLD_INSERT_LIBRARIES` 的纯 SpringBoard/backboardd 侧方案）。
 4. **`UniXNU/NativeMetal` 待评估上游提交**：
    - `86fd9f7`（guard `_recordLinearAnchorUse:` 热路径 + 保护 live UBWC4/XR10 companion）；
    - `51340e4`（`commitAndWaitUntilSubmitted` > 50 ms 等待诊断日志）。

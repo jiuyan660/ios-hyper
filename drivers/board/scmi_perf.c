@@ -55,7 +55,7 @@
  * SCMI_MAIN_KHZ by their busiest core's load (at SCMI_MAIN_JUMP percent busy straight to the top), less 200 MHz a step of
  * the thermal guard. Boot-arg scmi_main=0: left at the level found, as before; scmi_main=KHZ: another most.
  */
-#define SCMI_MAIN_KHZ     3033600 /* 2026-12-30: restore upstream 3.03 GHz main cluster cap (was 2.6GHz -> clamped to 2.496GHz) */
+#define SCMI_MAIN_KHZ     2600000 /* 2026-12-26: balanced thermal cap (was 3033600) */
 #define SCMI_MAIN_JUMP    60
 static uint32_t scmi_limit_top[SCMI_DOMAINS_MAX];       /* each domain's limits' top, as found */
 static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
@@ -654,23 +654,16 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			if (busiest >= jump) {
 				want = cap;
 			}
-			/* 2026-12-30: 300 ms touch-boost floor for both main (>=2.2 GHz) and prime (>=2.6 GHz) clusters so unlock/app-launch animations never start at 883-1113 MHz */
-			if (!screen_off && scmi_power_save != 0 && &hakios_touch_boost_last != NULL) {
+			/* w21_power: brief touch-boost floor for main cores while touch session is fresh (<120 ms), decaying cleanly on long holds */
+			if (!prime && !screen_off && scmi_power_save != 0 && &hakios_touch_boost_last != NULL) {
 				uint64_t tb = __atomic_load_n(&hakios_touch_boost_last, __ATOMIC_ACQUIRE);
 
 				if (tb != 0 && now > tb) {
 					uint64_t age_ns = 0;
 
 					absolutetime_to_nanoseconds(now - tb, &age_ns);
-					if (age_ns < 300000000ull) {
-						uint32_t boost_lvl = govern_level_under(d, prime ? 2600000 : 2200000);
-
-						if (boost_lvl < scmi_found[d]) {
-							boost_lvl = scmi_found[d];
-						}
-						if (want < boost_lvl) {
-							want = MIN(boost_lvl, cap);
-						}
+					if (age_ns < 120000000ull && want < scmi_found[d]) {
+						want = MIN(scmi_found[d], cap);
 					}
 				}
 			}
