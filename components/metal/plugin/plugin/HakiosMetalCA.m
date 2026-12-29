@@ -86,6 +86,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#include <os/log.h>
 #include "mtlb_llvm35_upgrade.h"
 #include <sys/sysctl.h>
 #include <sys/stat.h>
@@ -2566,7 +2567,6 @@ hm_nm_wanted(const char *name)
  * so the usage ends as it was. Said as "drawables: unstick #N after B ms: ..." (the first 8, then every 32nd).
  */
 #include <os/lock.h>
-#include <os/log.h>
 #include <stdatomic.h>
 
 static _Atomic uint64_t hmd_calls, hmd_got, hmd_nil, hmd_made, hmd_back, hmd_presented, hmd_empty, hmd_freed, hmd_held, hmd_waits,
