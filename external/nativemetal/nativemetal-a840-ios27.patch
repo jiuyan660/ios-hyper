@@ -1,0 +1,1985 @@
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 1b8aa61..cdccd99 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -495,7 +495,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+     mark_readonly_global_loads(nir);
+     nir_lower_global_vars_to_local(nir);
+     nir_opt_deref(nir);
+-    nir_lower_small_const_arrays(nir, 16);
++    // [m1.5] omitted: not in upstream Mesa 85fda3b or NativeMetal main
+     nir_opt_find_array_copies(nir);
+     nir_opt_copy_prop_vars(nir);
+     nir_opt_dead_write_vars(nir);
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 926121e..dfb5e30 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1494,9 +1494,14 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
+     uint64_t _ubwcCompLinVa;
+     uint32_t _ubwcCompLinSz;
+     BOOL _ubwcCompReg;
++    BOOL _usedHakiosSurface;
++    uint32_t _hakiosSurfaceOffset;
+ }
+ @end
+ 
++extern "C" void nm_v2_ios_begin_iosurface_import(uint32_t iosurface_id, uint64_t page_base);
++extern "C" void nm_v2_ios_end_iosurface_import(uint32_t *out_used_surface, uint32_t *out_surface_offset);
++
+ static bool nm_v2_dpu_ubwc_ws_enabled(void);
+ static int nm_v2_dpu_ubwc_ws_reg(uint64_t linVa, uint32_t linSz, uint64_t compVa, uint32_t compSz);
+ 
+@@ -6061,9 +6066,13 @@ nmv2_ios_root_unlocked:
+     // fence waits (`nm_v2_wait_fence`) can never invert lock ordering with `_releaseIoSurfaceRoot:`.
+     NmV2ResourceInfo rootInfo{};
+     uint32_t effGpuAccess = effWantRo ? 1u : 3u;
++    uint32_t usedHakiosSurf = 0u;
++    uint32_t hakiosSurfOff = 0u;
++    nm_v2_ios_begin_iosurface_import(iosurfaceId, pageAlignedBase);
+     int32_t rc = nm_v2_resource_alloc_ex(
+         _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, NM_LAYOUT_LINEAR,
+         width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
++    nm_v2_ios_end_iosurface_import(&usedHakiosSurf, &hakiosSurfOff);
+     if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
+         (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN)) {
+         // Recover ONCE from hidden physical-page aliases (different VA/ID) or BO/IOVA/resident
+@@ -6076,9 +6085,13 @@ nmv2_ios_root_unlocked:
+             [_ioSurfaceRootCond unlock];
+             effGpuAccess = effWantRo ? 1u : 3u;
+             rootInfo = NmV2ResourceInfo{};
++            usedHakiosSurf = 0u;
++            hakiosSurfOff = 0u;
++            nm_v2_ios_begin_iosurface_import(iosurfaceId, pageAlignedBase);
+             rc = nm_v2_resource_alloc_ex(
+                 _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, NM_LAYOUT_LINEAR,
+                 width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
++            nm_v2_ios_end_iosurface_import(&usedHakiosSurf, &hakiosSurfOff);
+         }
+     }
+     if (rc != NM_V2_OK) {
+@@ -6131,6 +6144,8 @@ nmv2_ios_root_unlocked:
+ 
+     [_ioSurfaceRootCond lock];
+     pending->_res = rootInfo;
++    pending->_usedHakiosSurface = (usedHakiosSurf != 0u) ? YES : NO;
++    pending->_hakiosSurfaceOffset = hakiosSurfOff;
+     pending->_gpuAccessMask = effGpuAccess ? effGpuAccess : 3u;
+     pending->_lastSyncedSeed = initSyncedSeed;
+     pending->_cacheEpoch = importEpoch;
+@@ -15438,7 +15453,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+                 strcmp(prog, "SystemUIServer") == 0 ||
+                 strcmp(prog, "WindowManager") == 0 ||
+                 strcmp(prog, "WindowManagerControlsExtension") == 0 ||
+-                strcmp(prog, "Finder") == 0) ? YES : NO;
++                strcmp(prog, "Finder") == 0 ||
++                strcmp(prog, "SpringBoard") == 0) ? YES : NO;
+     }();
+     static const BOOL sDisableHeapCsOnlyUbwc = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+@@ -34806,10 +34822,24 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                 usedUbwcComp = YES;
+             }
+         }
++        uint64_t effPlane0Off = planeOffsetFromPage;
++        uint64_t effPlane1Off = p1OffPage;
++        if (root->_usedHakiosSurface) {
++            const uint64_t h0 = (uint64_t)root->_hakiosSurfaceOffset + planeRelToSurf;
++            if (h0 <= root->_res.size_bytes && viewBytes <= root->_res.size_bytes - h0) {
++                effPlane0Off = h0;
++            }
++            if (bindBiPlanarYCbCr) {
++                const uint64_t h1 = (uint64_t)root->_hakiosSurfaceOffset + p1Rel;
++                if (h1 <= root->_res.size_bytes && p1Bytes <= root->_res.size_bytes - h1) {
++                    effPlane1Off = h1;
++                }
++            }
++        }
+         const int32_t viewRc = usedUbwcComp ? NM_V2_OK :
+             nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                        root->_res.token_kind, root->_res.token_flags,
+-                                       NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
++                                       NM_RES_EXTERNAL_IOSURFACE, effPlane0Off, viewBytes,
+                                        fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+                                        (uint32_t)bpr, &activeInfo);
+         if (viewRc != NM_V2_OK) {
+@@ -34822,7 +34852,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         if (bindBiPlanarYCbCr) {
+             if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                            root->_res.token_kind, root->_res.token_flags,
+-                                           NM_RES_EXTERNAL_IOSURFACE, p1OffPage, p1Bytes,
++                                           NM_RES_EXTERNAL_IOSURFACE, effPlane1Off, p1Bytes,
+                                            plane1Fmt, uvW, effUvH, (uint32_t)plane1Bpr,
+                                            &plane1Info) != NM_V2_OK ||
+                 plane1Info.token_id == 0 || plane1Info.gpu_va == 0ULL) {
+@@ -40394,3 +40424,13 @@ void nm_v2_maybe_install_uncap_present_hook(void) {
+ }
+ 
+ #pragma clang diagnostic pop
++
++
++extern "C" __attribute__((visibility("default")))
++void *nm_v2_create_device_for_hakios(io_service_t port) {
++    if (!port) return nullptr;
++    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
++    if (!state) return nullptr;
++    id dev = nm_v2_make_metal_device(state);
++    return dev ? (void *)CFBridgingRetain(dev) : nullptr;
++}
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 9ff7283..5afd267 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -190,15 +190,15 @@ struct QuarantinedRawBo {
+ unsafe impl Send for QuarantinedRawBo {}
+ 
+ const MAX_POOLED_IB_BOS: usize = 24;
+-#[cfg(any(test, not(target_os = "macos")))]
++#[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
+ const MAX_POOLED_IB_BYTES: u64 = 8 * 1024 * 1024;
+-#[cfg(all(target_os = "macos", not(test)))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+ const MAX_POOLED_IB_BYTES_WS: u64 = 4 * 1024 * 1024;
+-#[cfg(all(target_os = "macos", not(test)))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+ const MAX_POOLED_IB_BYTES_CLIENT: u64 = 8 * 1024 * 1024;
+ const MAX_SINGLE_POOLED_IB_BYTES: u64 = 4 * 1024 * 1024;
+ 
+-#[cfg(all(target_os = "macos", not(test)))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+ fn is_window_server_process() -> bool {
+     static IS_WS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *IS_WS.get_or_init(|| unsafe {
+@@ -230,6 +230,18 @@ impl IovaAllocator {
+         Ok(Self { free_ranges })
+     }
+ 
++    #[cfg(target_os = "ios")]
++    fn alloc(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        static NEXT_IOS_IOVA: AtomicU64 = AtomicU64::new(0x0000_0001_0000_0000);
++        let page = u64::from(ADRENO740_PAGE_BYTES);
++        let step = size.max(page).saturating_add(page - 1) & !(page - 1);
++        let _ = align;
++        let va = NEXT_IOS_IOVA.fetch_add(step, Ordering::Relaxed);
++        Ok(va)
++    }
++
++    #[cfg(not(target_os = "ios"))]
+     fn alloc(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
+         let page = u64::from(ADRENO740_PAGE_BYTES);
+         let min_align = align.max(page);
+@@ -329,6 +341,10 @@ impl IovaAllocator {
+         Ok(aligned_start)
+     }
+ 
++    #[cfg(target_os = "ios")]
++    fn free(&mut self, _addr: u64, _size: u64) {}
++
++    #[cfg(not(target_os = "ios"))]
+     fn free(&mut self, addr: u64, size: u64) {
+         if size == 0 {
+             return;
+@@ -647,7 +663,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             };
+         let manifest_submit_supported = (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
+         let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
+-        #[cfg(all(target_os = "macos", not(test)))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
+             let ws = is_window_server_process();
+             if ws {
+@@ -656,7 +672,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 (false, PM4_RING_INITIAL_BYTES_CLIENT, MAX_POOLED_IB_BYTES_CLIENT)
+             }
+         };
+-        #[cfg(any(not(target_os = "macos"), test))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
+             (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
+ 
+@@ -4075,7 +4091,7 @@ unsafe impl Send for PreparedOwnedBoAllocOutcome {}
+ /// Step 2 of unlocked owned-BO allocation (macOS Tunnel mode): executes `BO_ALLOC`, `BO_CPU_MAP`,
+ /// `IOConnectMapMemory64`, UBWC 4.0 flag-plane init (`0x1F`), and `BO_MAP` directly on `(connect, selector)`
+ /// WITHOUT holding `DeviceInner`, preventing multi-ms lock stalls on GPU submit threads.
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "ios"))]
+ pub fn execute_prepared_owned_alloc_tunnel_raw(
+     connect: u32,
+     selector: u32,
+@@ -4269,7 +4285,7 @@ unsafe impl Send for PreparedHostImportOutcome {}
+ /// Step 2 of unlocked host/IOSurface import (macOS Tunnel mode): executes `BO_IMPORT` and `BO_MAP`
+ /// (with RO->RW and `REQUIRE_UNCACHED` fallbacks) directly on `(connect, selector)` WITHOUT holding
+ /// `DeviceInner`, preventing WindowServer IOSurface imports from blocking `rt-submit` and heap allocs.
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "ios"))]
+ pub fn execute_prepared_host_import_tunnel_raw(
+     connect: u32,
+     selector: u32,
+@@ -4484,7 +4500,7 @@ pub fn execute_prepared_host_import_tunnel_raw(
+ }
+ 
+ /// Prepared kernel submission payload handed across the unlocked `IOKit` submit ioctl window.
+-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
++#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+ pub struct PreparedKernelSubmit {
+     sub: NativeAdrenoAbiSubmit,
+     resolved_imports: Vec<(u64, u32, bool, u64)>,
+@@ -4512,7 +4528,7 @@ pub struct RawSubmitOutcome {
+ 
+ /// Step 2 of unlocked kernel submit (macOS Tunnel mode): executes `SUBMIT_MANIFEST_FLEX` /
+ /// `SUBMIT_MANIFEST` / `SUBMIT` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "ios"))]
+ pub fn execute_prepared_submit_tunnel_raw(
+     connect: u32,
+     selector: u32,
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index df70a23..465d92c 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -1526,3 +1526,891 @@ impl XnuAdrenoTransport for MockXnuTransport {
+         }
+     }
+ }
++
++
++// ============================================================================
++// Real iOS / HakiOS IOKit Transport (`HakiosGPU` MSM DRM selector adapter)
++// ============================================================================
++#[cfg(target_os = "ios")]
++pub mod iokit {
++    use core::ffi::c_void;
++    use core::mem::size_of;
++    use std::collections::HashMap;
++    use std::sync::{Mutex, OnceLock};
++
++    use super::*;
++    use crate::abi::{
++        as_bytes, method, params_flags, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply,
++        NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoFree,
++        NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
++        NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiQueue,
++        NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
++        NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSubmitScoped, NativeAdrenoAbiTimestamp,
++        NativeAdrenoAbiWaitFence, NATIVE_ADRENO_ABI_VERSION,
++        NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS, NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK,
++    };
++
++    pub type KernReturn = i32;
++    pub type IoReturn = i32;
++    pub type MachPort = u32;
++    pub type IoService = MachPort;
++    pub type IoConnect = MachPort;
++    pub type MachVmAddress = u64;
++    pub type MachVmSize = u64;
++
++    const KERN_SUCCESS: KernReturn = 0;
++    const K_IO_MAP_ANYWHERE: u32 = 1;
++
++    // HakiosGPUUserClient selectors (drivers/iokit/BoardGPU.cpp)
++    const K_DRM_GEM_CLOSE: u32 = 0x09;
++    const K_MSM_GET_PARAM: u32 = 0x40;
++    const K_MSM_GEM_NEW: u32 = 0x42;
++    const K_MSM_GEM_INFO: u32 = 0x43;
++    const K_MSM_GEM_SUBMIT: u32 = 0x46;
++    const K_MSM_WAIT_FENCE: u32 = 0x47;
++    const K_MSM_SUBMIT_QUEUE_NEW: u32 = 0x4a;
++    const K_MSM_SUBMIT_QUEUE_CLOSE: u32 = 0x4b;
++    const K_HAKIOS_HOST: u32 = 0x7c;
++    const K_HAKIOS_SURFACE: u32 = 0x7e;
++
++    const MSM_INFO_GET_IOVA: u32 = 1;
++    const MSM_SUBMIT_CMD_BUF: u32 = 1;
++    const MSM_SUBMIT_BO_READ: u32 = 0x0001;
++    const MSM_SUBMIT_BO_WRITE: u32 = 0x0002;
++
++    const MSM_PARAM_GMEM_SIZE: u32 = 0x02;
++    const MSM_PARAM_CHIP_ID: u32 = 0x03;
++    const MSM_PARAM_TIMESTAMP: u32 = 0x05;
++    const MSM_PARAM_FAULTS: u32 = 0x09;
++    const MSM_PARAM_SUSPENDS: u32 = 0x0a;
++    const MSM_PARAM_HIGHEST_BANK_BIT: u32 = 0x10;
++    const MSM_PARAM_UBWC_SWIZZLE: u32 = 0x12;
++    const MSM_PARAM_MACROTILE_MODE: u32 = 0x13;
++    const MSM_PARAM_UCHE_TRAP_BASE: u32 = 0x14;
++
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmTimespec {
++        seconds: i64,
++        nanoseconds: i64,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmParam {
++        pipe: u32,
++        param: u32,
++        value: u64,
++        len: u32,
++        pad: u32,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmGemNew {
++        size: u64,
++        flags: u32,
++        handle: u32,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmGemInfo {
++        handle: u32,
++        info: u32,
++        value: u64,
++        len: u32,
++        pad: u32,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmGemSubmitCmd {
++        type_: u32,
++        submit_idx: u32,
++        submit_offset: u32,
++        size: u32,
++        pad: u32,
++        nr_relocs: u32,
++        relocs: u64,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmGemSubmitBo {
++        flags: u32,
++        handle: u32,
++        presumed: u64,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmGemSubmit {
++        flags: u32,
++        fence: u32,
++        nr_bos: u32,
++        nr_cmds: u32,
++        bos: u64,
++        cmds: u64,
++        fence_fd: i32,
++        queueid: u32,
++        in_syncobjs: u64,
++        out_syncobjs: u64,
++        nr_in_syncobjs: u32,
++        nr_out_syncobjs: u32,
++        syncobj_stride: u32,
++        pad: u32,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmWaitFence {
++        fence: u32,
++        flags: u32,
++        timeout: MsmTimespec,
++        queueid: u32,
++        _pad: u32,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct MsmSubmitQueue {
++        flags: u32,
++        prio: u32,
++        id: u32,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct DrmGemClose {
++        handle: u32,
++        pad: u32,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct HakiosHost {
++        address: u64,
++        bytes: u64,
++        handle: u32,
++        flags: u32,
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy, Default)]
++    struct HakiosSurface {
++        surface: u32,
++        handle: u32,
++        size: u64,
++        offset: u32,
++        row_bytes: u32,
++        width: u32,
++        height: u32,
++        pixel_format: u32,
++        planes: u32,
++    }
++
++    thread_local! {
++        // (iosurface_id, page_base, used_hakios_surface, surface_offset)
++        static PENDING_IOSURFACE: std::cell::Cell<(u32, u64, u32, u32)> =
++            const { std::cell::Cell::new((0, 0, 0, 0)) };
++    }
++
++    pub fn begin_iosurface_import(iosurface_id: u32, page_base: u64) {
++        PENDING_IOSURFACE.with(|c| c.set((iosurface_id, page_base, 0, 0)));
++    }
++
++    pub fn end_iosurface_import() -> (u32, u32) {
++        PENDING_IOSURFACE.with(|c| {
++            let (_, _, used, off) = c.get();
++            c.set((0, 0, 0, 0));
++            (used, off)
++        })
++    }
++
++    #[link(name = "IOKit", kind = "framework")]
++    unsafe extern "C" {
++        fn mach_task_self() -> MachPort;
++        fn IOServiceMatching(name: *const core::ffi::c_char) -> *mut c_void;
++        fn IOServiceGetMatchingService(main_port: MachPort, matching: *mut c_void) -> IoService;
++        fn IOObjectRelease(object: MachPort) -> KernReturn;
++        fn IOServiceOpen(
++            service: IoService,
++            owning_task: MachPort,
++            open_type: u32,
++            connect: *mut IoConnect,
++        ) -> KernReturn;
++        fn IOServiceClose(connect: IoConnect) -> KernReturn;
++        fn IOConnectCallStructMethod(
++            connection: IoConnect,
++            selector: u32,
++            input_struct: *const u8,
++            input_struct_cnt: usize,
++            output_struct: *mut u8,
++            output_struct_cnt: *mut usize,
++        ) -> KernReturn;
++        fn IOConnectMapMemory64(
++            connect: IoConnect,
++            memory_type: u32,
++            into_task: MachPort,
++            at_address: *mut MachVmAddress,
++            of_size: *mut MachVmSize,
++            options: u32,
++        ) -> KernReturn;
++        fn IOConnectUnmapMemory64(
++            connect: IoConnect,
++            memory_type: u32,
++            from_task: MachPort,
++            at_address: MachVmAddress,
++        ) -> KernReturn;
++    }
++
++    #[repr(C)]
++    #[derive(Clone, Copy)]
++    struct MachTimebaseInfo {
++        numer: u32,
++        denom: u32,
++    }
++
++    unsafe extern "C" {
++        fn mach_continuous_time() -> u64;
++        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> KernReturn;
++    }
++
++    fn kernel_continuous_now_ns() -> u64 {
++        static TB: OnceLock<(u64, u64)> = OnceLock::new();
++        let &(numer, denom) = TB.get_or_init(|| {
++            let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
++            unsafe {
++                let _ = mach_timebase_info(&mut info);
++            }
++            let d = if info.denom == 0 { 1 } else { info.denom };
++            (u64::from(info.numer), u64::from(d))
++        });
++        let ticks = unsafe { mach_continuous_time() };
++        ((u128::from(ticks) * u128::from(numer)) / u128::from(denom)) as u64
++    }
++
++    #[derive(Clone, Copy, Debug)]
++    struct BoEntry {
++        base_iova: u64,
++        size: u64,
++        is_host: bool,
++        ref_count: u32,
++    }
++
++    fn bo_table() -> &'static Mutex<HashMap<(IoConnect, u32), BoEntry>> {
++        static TABLE: OnceLock<Mutex<HashMap<(IoConnect, u32), BoEntry>>> = OnceLock::new();
++        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
++    }
++
++    fn call_struct<T: Copy>(connect: IoConnect, selector: u32, req: &mut T) -> Result<(), IoReturn> {
++        let mut out_len = size_of::<T>();
++        let kr = unsafe {
++            IOConnectCallStructMethod(
++                connect,
++                selector,
++                (req as *const T).cast::<u8>(),
++                size_of::<T>(),
++                (req as *mut T).cast::<u8>(),
++                &mut out_len,
++            )
++        };
++        if kr == KERN_SUCCESS {
++            Ok(())
++        } else {
++            Err(kr)
++        }
++    }
++
++    fn get_param(connect: IoConnect, param: u32) -> Result<u64, IoReturn> {
++        let mut req = MsmParam {
++            pipe: 0,
++            param,
++            value: 0,
++            len: 0,
++            pad: 0,
++        };
++        call_struct(connect, K_MSM_GET_PARAM, &mut req)?;
++        Ok(req.value)
++    }
++
++    fn get_iova(connect: IoConnect, handle: u32) -> Result<u64, IoReturn> {
++        let mut req = MsmGemInfo {
++            handle,
++            info: MSM_INFO_GET_IOVA,
++            value: 0,
++            len: 0,
++            pad: 0,
++        };
++        call_struct(connect, K_MSM_GEM_INFO, &mut req)?;
++        Ok(req.value)
++    }
++
++    fn read_pod<T: Copy + Default>(bytes: &[u8]) -> Result<T, XnuAdrenoError> {
++        if bytes.len() < size_of::<T>() {
++            return Err(XnuAdrenoError::InvalidArgument("input buffer too small"));
++        }
++        let mut val = T::default();
++        unsafe {
++            core::ptr::copy_nonoverlapping(
++                bytes.as_ptr(),
++                (&mut val as *mut T).cast::<u8>(),
++                size_of::<T>(),
++            );
++        }
++        Ok(val)
++    }
++
++    fn write_pod<T: Copy>(val: &T, output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
++        let n = size_of::<T>();
++        if output.len() < n {
++            return Err(XnuAdrenoError::InvalidArgument("output buffer too small"));
++        }
++        unsafe {
++            core::ptr::copy_nonoverlapping(
++                (val as *const T).cast::<u8>(),
++                output.as_mut_ptr(),
++                n,
++            );
++        }
++        Ok(n)
++    }
++
++    pub fn call_tunnel_raw(
++        connect: IoConnect,
++        _selector: u32,
++        abi_method: u32,
++        input: &[u8],
++        output: &mut [u8],
++    ) -> Result<usize, XnuAdrenoError> {
++        match abi_method {
++            method::QUERY => {
++                let rep = NativeAdrenoAbiParams {
++                    abi_version: NATIVE_ADRENO_ABI_VERSION,
++                    input_bits: 48,
++                    output_bits: 40,
++                    flags: params_flags::HOST_IMPORT,
++                    max_bo_bytes: 4u64 << 30,
++                };
++                write_pod(&rep, output)
++            }
++            method::GET_DEVICE_INFO => {
++                let chip_id = get_param(connect, MSM_PARAM_CHIP_ID)
++                    .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })? as u32;
++                let gmem_bytes = get_param(connect, MSM_PARAM_GMEM_SIZE).unwrap_or(18 * 1024 * 1024) as u32;
++                let highest_bank_bit = get_param(connect, MSM_PARAM_HIGHEST_BANK_BIT).unwrap_or(16) as u32;
++                let ubwc_swizzle = get_param(connect, MSM_PARAM_UBWC_SWIZZLE).unwrap_or(6) as u32;
++                let macrotile_mode = get_param(connect, MSM_PARAM_MACROTILE_MODE).unwrap_or(1) as u32;
++                let uche_trap_base = get_param(connect, MSM_PARAM_UCHE_TRAP_BASE).unwrap_or(0x0001_ffff_ffff_f000);
++                let rep = NativeAdrenoAbiDeviceInfo {
++                    chip_id,
++                    gmem_bytes,
++                    gmem_base: get_param(connect, 0x06).unwrap_or(0),
++                    uche_trap_base,
++                    va_start: 0x0000_0001_0000_0000,
++                    va_size: 0x0000_0010_0000_0000,
++                    highest_bank_bit,
++                    ubwc_swizzle,
++                    macrotile_mode,
++                    ubwc_version: 4,
++                    flags: params_flags::HOST_IMPORT,
++                    reserved: 0,
++                };
++                write_pod(&rep, output)
++            }
++            method::BO_ALLOC => {
++                let req: NativeAdrenoAbiBoAlloc = read_pod(input)?;
++                let mut gnew = MsmGemNew {
++                    size: req.bytes.max(4096),
++                    flags: 0,
++                    handle: 0,
++                };
++                call_struct(connect, K_MSM_GEM_NEW, &mut gnew)
++                    .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })?;
++                let iova = get_iova(connect, gnew.handle)
++                    .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })?;
++                if let Ok(mut tbl) = bo_table().lock() {
++                    tbl.insert(
++                        (connect, gnew.handle),
++                        BoEntry {
++                            base_iova: iova,
++                            size: gnew.size,
++                            is_host: false,
++                            ref_count: 1,
++                        },
++                    );
++                }
++                let rep = NativeAdrenoAbiBoAllocReply {
++                    handle: gnew.handle as u64,
++                };
++                write_pod(&rep, output)
++            }
++            method::BO_IMPORT => {
++                let req: NativeAdrenoAbiBoImport = read_pod(input)?;
++                let (hint_sid, hint_base, _, _) = PENDING_IOSURFACE.with(|c| c.get());
++                let mut handle: u32 = 0;
++                let mut mapped_sz: u64 = req.bytes;
++                if hint_sid != 0 && hint_base == req.address {
++                    let mut sreq = HakiosSurface {
++                        surface: hint_sid,
++                        handle: 0,
++                        ..Default::default()
++                    };
++                    if call_struct(connect, K_HAKIOS_SURFACE, &mut sreq).is_ok() && sreq.handle != 0 {
++                        handle = sreq.handle;
++                        mapped_sz = sreq.size.max(req.bytes);
++                        PENDING_IOSURFACE.with(|c| c.set((hint_sid, hint_base, 1, sreq.offset)));
++                    }
++                }
++                if handle == 0 {
++                    let mut hreq = HakiosHost {
++                        address: req.address,
++                        bytes: req.bytes,
++                        handle: 0,
++                        flags: 0,
++                    };
++                    call_struct(connect, K_HAKIOS_HOST, &mut hreq)
++                        .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })?;
++                    handle = hreq.handle;
++                }
++                let iova = get_iova(connect, handle)
++                    .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })?;
++                if let Ok(mut tbl) = bo_table().lock() {
++                    tbl.entry((connect, handle))
++                        .and_modify(|e| {
++                            e.base_iova = iova;
++                            e.size = e.size.max(mapped_sz);
++                            e.is_host = true;
++                            e.ref_count = e.ref_count.saturating_add(1);
++                        })
++                        .or_insert(BoEntry {
++                            base_iova: iova,
++                            size: mapped_sz,
++                            is_host: true,
++                            ref_count: 1,
++                        });
++                }
++                let rep = NativeAdrenoAbiBoAllocReply {
++                    handle: handle as u64,
++                };
++                write_pod(&rep, output)
++            }
++            method::BO_MAP => {
++                let req: NativeAdrenoAbiBoMap = read_pod(input)?;
++                let handle = req.handle as u32;
++                let cached_iova = bo_table()
++                    .lock()
++                    .ok()
++                    .and_then(|t| t.get(&(connect, handle)).map(|e| e.base_iova));
++                let iova = match cached_iova {
++                    Some(v) if v != 0 => v,
++                    _ => get_iova(connect, handle)
++                        .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })?,
++                };
++                let rep = NativeAdrenoAbiBoMapReply { iova };
++                write_pod(&rep, output)
++            }
++            method::BO_CPU_MAP => {
++                let req: NativeAdrenoAbiBoCpuMap = read_pod(input)?;
++                let handle = req.handle as u32;
++                let sz = bo_table()
++                    .lock()
++                    .ok()
++                    .and_then(|t| t.get(&(connect, handle)).map(|e| e.size))
++                    .unwrap_or(0);
++                let rep = NativeAdrenoAbiBoCpuMapReply {
++                    token: handle,
++                    reserved: 0,
++                    bytes: sz,
++                };
++                write_pod(&rep, output)
++            }
++            method::BO_CPU_UNMAP => Ok(0),
++            method::BO_FREE => {
++                let req: NativeAdrenoAbiBoFree = read_pod(input)?;
++                let handle = req.handle as u32;
++                let mut should_close = true;
++                if let Ok(mut tbl) = bo_table().lock() {
++                    if let Some(entry) = tbl.get_mut(&(connect, handle)) {
++                        if entry.ref_count > 1 {
++                            entry.ref_count -= 1;
++                            should_close = false;
++                        } else {
++                            tbl.remove(&(connect, handle));
++                        }
++                    }
++                }
++                if should_close {
++                    let mut close = DrmGemClose { handle, pad: 0 };
++                    call_struct(connect, K_DRM_GEM_CLOSE, &mut close)
++                        .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })?;
++                }
++                Ok(0)
++            }
++            method::CREATE_QUEUE => {
++                let mut q = MsmSubmitQueue {
++                    flags: 0,
++                    prio: 0,
++                    id: 0,
++                };
++                call_struct(connect, K_MSM_SUBMIT_QUEUE_NEW, &mut q)
++                    .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })?;
++                let rep = NativeAdrenoAbiQueueReply { queue: q.id as u64 };
++                write_pod(&rep, output)
++            }
++            method::CLOSE_QUEUE => {
++                let req: NativeAdrenoAbiQueue = read_pod(input)?;
++                let mut q = MsmSubmitQueue {
++                    flags: 0,
++                    prio: 0,
++                    id: req.queue as u32,
++                };
++                let _ = call_struct(connect, K_MSM_SUBMIT_QUEUE_CLOSE, &mut q);
++                Ok(0)
++            }
++            method::SET_PRIORITY | method::SET_METADATA | method::NOTE => Ok(0),
++            method::GET_TIMESTAMP => {
++                let ticks = get_param(connect, MSM_PARAM_TIMESTAMP).unwrap_or(0);
++                let rep = NativeAdrenoAbiTimestamp { ticks };
++                write_pod(&rep, output)
++            }
++            method::GET_STATUS => {
++                let faults = get_param(connect, MSM_PARAM_FAULTS).unwrap_or(0);
++                let suspends = get_param(connect, MSM_PARAM_SUSPENDS).unwrap_or(0);
++                let rep = NativeAdrenoAbiStatus { faults, suspends };
++                write_pod(&rep, output)
++            }
++            method::WAIT_FENCE => {
++                let req: NativeAdrenoAbiWaitFence = read_pod(input)?;
++                wait_fence_tunnel_raw(connect, 0, req.fence, req.timeout_ns)?;
++                Ok(0)
++            }
++            method::SUBMIT => {
++                // Support both NativeAdrenoAbiSubmit (3104B) and NativeAdrenoAbiSubmitScoped (3872B)
++                let (buf_count, queue, wait_fence, wait_timeout_ns, ib_slice, scoped_slice) =
++                    if input.len() >= size_of::<NativeAdrenoAbiSubmitScoped>() {
++                        let s: NativeAdrenoAbiSubmitScoped = read_pod(input)?;
++                        let bc = (s.buffer_count as usize).min(s.buffers.len());
++                        let sc = if (s.reserved & NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS) != 0 {
++                            ((s.reserved & NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK) as usize)
++                                .min(s.buffers.len().saturating_sub(bc))
++                        } else {
++                            0
++                        };
++                        (
++                            bc,
++                            s.queue,
++                            s.wait_fence,
++                            s.wait_timeout_ns,
++                            s.buffers[..bc].to_vec(),
++                            s.buffers[bc..bc + sc].to_vec(),
++                        )
++                    } else {
++                        let s: NativeAdrenoAbiSubmit = read_pod(input)?;
++                        let bc = (s.buffer_count as usize).min(s.buffers.len());
++                        (
++                            bc,
++                            s.queue,
++                            s.wait_fence,
++                            s.wait_timeout_ns,
++                            s.buffers[..bc].to_vec(),
++                            Vec::new(),
++                        )
++                    };
++
++                if buf_count == 0 {
++                    return Err(XnuAdrenoError::EmptySubmission);
++                }
++                if wait_fence != 0 {
++                    let _ = wait_fence_tunnel_raw(
++                        connect,
++                        0,
++                        wait_fence,
++                        if wait_timeout_ns > 0 { wait_timeout_ns } else { 2_000_000_000 },
++                    );
++                }
++
++                let mut bos: Vec<MsmGemSubmitBo> = Vec::with_capacity(buf_count + scoped_slice.len() + 8);
++                let mut handle_to_idx: HashMap<u32, u32> = HashMap::new();
++                let mut cmds: Vec<MsmGemSubmitCmd> = Vec::with_capacity(buf_count);
++
++                let table_guard = bo_table().lock().ok();
++                for ib in &ib_slice {
++                    let h = ib.handle as u32;
++                    let base_iova = table_guard
++                        .as_ref()
++                        .and_then(|t| t.get(&(connect, h)).map(|e| e.base_iova))
++                        .unwrap_or(ib.iova);
++                    let idx = if let Some(&existing) = handle_to_idx.get(&h) {
++                        existing
++                    } else {
++                        let new_idx = bos.len() as u32;
++                        bos.push(MsmGemSubmitBo {
++                            flags: MSM_SUBMIT_BO_READ,
++                            handle: h,
++                            presumed: base_iova,
++                        });
++                        handle_to_idx.insert(h, new_idx);
++                        new_idx
++                    };
++                    let offset = ib.iova.saturating_sub(base_iova) as u32;
++                    cmds.push(MsmGemSubmitCmd {
++                        type_: MSM_SUBMIT_CMD_BUF,
++                        submit_idx: idx,
++                        submit_offset: offset,
++                        size: ib.bytes as u32,
++                        pad: 0,
++                        nr_relocs: 0,
++                        relocs: 0,
++                    });
++                }
++
++                // Attach scoped host-imported BOs (or all host-imported BOs if not scoped) so BoardGPU flushes CPU caches
++                if !scoped_slice.is_empty() {
++                    for imp in &scoped_slice {
++                        let h = imp.handle as u32;
++                        let flags = if (imp.bytes & 2) != 0 {
++                            MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE
++                        } else {
++                            MSM_SUBMIT_BO_READ
++                        };
++                        if let Some(&existing) = handle_to_idx.get(&h) {
++                            bos[existing as usize].flags |= flags;
++                        } else if bos.len() < 8192 {
++                            let idx = bos.len() as u32;
++                            bos.push(MsmGemSubmitBo {
++                                flags,
++                                handle: h,
++                                presumed: 0,
++                            });
++                            handle_to_idx.insert(h, idx);
++                        }
++                    }
++                } else if let Some(ref tbl) = table_guard {
++                    for (&(c, h), entry) in tbl.iter() {
++                        if c == connect && entry.is_host && !handle_to_idx.contains_key(&h) {
++                            let idx = bos.len() as u32;
++                            bos.push(MsmGemSubmitBo {
++                                flags: MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE,
++                                handle: h,
++                                presumed: entry.base_iova,
++                            });
++                            handle_to_idx.insert(h, idx);
++                        }
++                    }
++                }
++                drop(table_guard);
++
++                let mut sub = MsmGemSubmit {
++                    flags: 0,
++                    fence: 0,
++                    nr_bos: bos.len() as u32,
++                    nr_cmds: cmds.len() as u32,
++                    bos: bos.as_ptr() as u64,
++                    cmds: cmds.as_ptr() as u64,
++                    fence_fd: -1,
++                    queueid: queue as u32,
++                    in_syncobjs: 0,
++                    out_syncobjs: 0,
++                    nr_in_syncobjs: 0,
++                    nr_out_syncobjs: 0,
++                    syncobj_stride: 0,
++                    pad: 0,
++                };
++                call_struct(connect, K_MSM_GEM_SUBMIT, &mut sub)
++                    .map_err(|status| XnuAdrenoError::IoKitError { method: abi_method, status })?;
++                let rep = NativeAdrenoAbiSubmitReply {
++                    fence: sub.fence as u64,
++                };
++                write_pod(&rep, output)
++            }
++            _ => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
++        }
++    }
++
++    pub fn map_cpu_view_raw(
++        connect: IoConnect,
++        token: u32,
++    ) -> Result<(*mut u8, usize), XnuAdrenoError> {
++        let mut addr: MachVmAddress = 0;
++        let mut size: MachVmSize = 0;
++        let kr: IoReturn = unsafe {
++            IOConnectMapMemory64(
++                connect,
++                token,
++                mach_task_self(),
++                &mut addr,
++                &mut size,
++                K_IO_MAP_ANYWHERE,
++            )
++        };
++        if kr != KERN_SUCCESS {
++            return Err(XnuAdrenoError::IoKitError {
++                method: method::BO_CPU_MAP,
++                status: kr,
++            });
++        }
++        Ok((addr as *mut u8, size as usize))
++    }
++
++    pub fn unmap_cpu_view_raw(
++        connect: IoConnect,
++        token: u32,
++        addr: *mut u8,
++    ) -> Result<(), XnuAdrenoError> {
++        let kr: IoReturn = unsafe {
++            IOConnectUnmapMemory64(connect, token, mach_task_self(), addr as MachVmAddress)
++        };
++        if kr != KERN_SUCCESS {
++            return Err(XnuAdrenoError::IoKitError {
++                method: method::BO_CPU_UNMAP,
++                status: kr,
++            });
++        }
++        Ok(())
++    }
++
++    pub fn poll_status_tunnel_raw(
++        connect: IoConnect,
++        _selector: u32,
++    ) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
++        let mut status = NativeAdrenoAbiStatus::default();
++        call_tunnel_raw(connect, 0, method::GET_STATUS, &[], crate::abi::as_bytes_mut(&mut status))?;
++        Ok(status)
++    }
++
++    pub fn wait_fence_tunnel_raw(
++        connect: IoConnect,
++        _selector: u32,
++        fence: u64,
++        timeout_ns: u64,
++    ) -> Result<(), XnuAdrenoError> {
++        if fence == 0 {
++            return Ok(());
++        }
++        let now_ns = kernel_continuous_now_ns();
++        let capped_ns = timeout_ns.min(5_000_000_000);
++        let deadline_ns = now_ns.saturating_add(capped_ns);
++        let mut req = MsmWaitFence {
++            fence: fence as u32,
++            flags: 0,
++            timeout: MsmTimespec {
++                seconds: (deadline_ns / 1_000_000_000) as i64,
++                nanoseconds: (deadline_ns % 1_000_000_000) as i64,
++            },
++            queueid: 0,
++            _pad: 0,
++        };
++        let kr = call_struct(connect, K_MSM_WAIT_FENCE, &mut req);
++        match kr {
++            Ok(()) => Ok(()),
++            Err(status) if status == (0xe000_02d6u32 as i32) => {
++                // kIOReturnTimeout
++                Err(XnuAdrenoError::IoKitError { method: method::WAIT_FENCE, status })
++            }
++            Err(status) => Err(XnuAdrenoError::IoKitError {
++                method: method::WAIT_FENCE,
++                status,
++            }),
++        }
++    }
++
++    pub fn free_bo_tunnel_raw(
++        connect: IoConnect,
++        _selector: u32,
++        handle: u64,
++        cpu_token: Option<u32>,
++        cpu_ptr: Option<*mut u8>,
++    ) -> Result<(), XnuAdrenoError> {
++        if let (Some(tok), Some(ptr)) = (cpu_token, cpu_ptr) {
++            if !ptr.is_null() {
++                let _ = unmap_cpu_view_raw(connect, tok, ptr);
++            }
++        }
++        let req = NativeAdrenoAbiBoFree { handle };
++        let _ = call_tunnel_raw(connect, 0, method::BO_FREE, as_bytes(&req), &mut [])?;
++        Ok(())
++    }
++
++    pub struct IoKitAdrenoTransport {
++        connect: IoConnect,
++    }
++
++    // SAFETY: IOKit io_connect_t is a process-wide Mach port right safe to transfer between threads.
++    unsafe impl Send for IoKitAdrenoTransport {}
++
++    impl IoKitAdrenoTransport {
++        pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
++            // On Hakios/iOS 27, Metal passes IOAcceleratorES to initWithAcceleratorPort:,
++            // whereas the real Adreno user client lives on the "HakiosGPU" service.
++            // Always prefer IOServiceMatching("HakiosGPU") first; fall back to accelerator_service.
++            let mut owned_svc: IoService = 0;
++            let matching = unsafe { IOServiceMatching(b"HakiosGPU\0".as_ptr().cast()) };
++            if !matching.is_null() {
++                owned_svc = unsafe { IOServiceGetMatchingService(0, matching) };
++            }
++            let svc = if owned_svc != 0 {
++                owned_svc
++            } else if accelerator_service != 0 {
++                accelerator_service
++            } else {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: 0,
++                    status: -2,
++                });
++            };
++
++            let mut connect: IoConnect = 0;
++            let kr = unsafe { IOServiceOpen(svc, mach_task_self(), 0, &mut connect) };
++            if owned_svc != 0 {
++                unsafe { IOObjectRelease(owned_svc) };
++            }
++            if kr != KERN_SUCCESS || connect == 0 {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: 0,
++                    status: kr,
++                });
++            }
++            Ok(Self { connect })
++        }
++
++        pub const fn raw_connect(&self) -> IoConnect {
++            self.connect
++        }
++
++        pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
++            Some((self.connect, 0))
++        }
++
++        pub const fn is_mailbox(&self) -> bool {
++            false
++        }
++    }
++
++    impl Drop for IoKitAdrenoTransport {
++        fn drop(&mut self) {
++            if let Ok(mut tbl) = bo_table().lock() {
++                tbl.retain(|&(c, _), _| c != self.connect);
++            }
++            if self.connect != 0 {
++                unsafe {
++                    IOServiceClose(self.connect);
++                }
++                self.connect = 0;
++            }
++        }
++    }
++
++    impl XnuAdrenoTransport for IoKitAdrenoTransport {
++        fn supports_submit(&self) -> bool {
++            true
++        }
++
++        fn call_tunnel(
++            &mut self,
++            abi_method: u32,
++            input: &[u8],
++            output: &mut [u8],
++        ) -> Result<usize, XnuAdrenoError> {
++            call_tunnel_raw(self.connect, 0, abi_method, input, output)
++        }
++
++        fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
++            map_cpu_view_raw(self.connect, token)
++        }
++
++        fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
++            unmap_cpu_view_raw(self.connect, token, addr)
++        }
++    }
++}
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 42063f1..667a241 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, RwLock};
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ use backend_xnu_adreno::IbSubmitSegment;
+ use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
+ use metal_plan::{
+@@ -40,7 +40,7 @@ const MAX_CACHE_LINKED_HASHES: u32 = 4096;
+ const DESKTOP_MAX_DWORDS_PER_IB: u32 = 1_000_000; // ~3.8 MiB per IB segment (fits 20-bit CP_INDIRECT_BUFFER)
+ const DESKTOP_MAX_BO_REFS_PER_IB: u32 = 65_536;
+ const DESKTOP_MAX_RELOCS_PER_IB: u32 = 1_048_576;
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ const DESKTOP_MAX_SEGMENTS: u32 = 128;
+ 
+ /// Desktop macOS resident memory quota for `ResourceRegistry` (tracks driver-owned wired GPU BOs
+@@ -59,7 +59,7 @@ fn desktop_resident_quota_bytes() -> u64 {
+             }
+         }
+     }
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     {
+         unsafe extern "C" {
+             fn sysctlbyname(
+@@ -93,9 +93,9 @@ const DESKTOP_MAX_INFLIGHT_BATCHES: usize = 256;
+ const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;
+ const DESKTOP_MAX_BINDLESS_DESCRIPTORS: u32 = 131_072;
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport;
+-#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
+ 
+ // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
+@@ -105,10 +105,10 @@ const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
+ #[allow(dead_code)]
+ const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ const NM_PM4_LRZ_MAX_SLOTS: usize = 4;
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+ #[derive(Debug, Clone, Copy, Default)]
+ struct NmPm4LrzSlot {
+@@ -126,7 +126,7 @@ struct NmPm4LrzSlot {
+     reserved: u32,
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+ #[derive(Debug, Clone, Copy, Default)]
+ struct NmPm4LrzTracker {
+@@ -136,7 +136,7 @@ struct NmPm4LrzTracker {
+     slots: [NmPm4LrzSlot; NM_PM4_LRZ_MAX_SLOTS],
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+ struct NmPm4EmitConfig {
+     max_dwords_per_ib: u32,
+@@ -186,7 +186,7 @@ struct NmPm4Ib2Patch {
+     ib2_word_count: u32,
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+ struct NmPm4SegmentedResult {
+     words: *mut u32,
+@@ -212,7 +212,7 @@ struct NmPm4SegmentedResult {
+     _pad6: u32,
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ unsafe extern "C" {
+     fn nm_pm4_a740_emit_batch_inprocess_borrowed(
+         batch_bytes: *const u8,
+@@ -468,9 +468,9 @@ struct DeviceInner {
+     prepare_scratch: metal_plan::PrepareScratch,
+     /// W8: On macOS Tunnel mode, defer kernel `unmap_cpu_view` + `BO_CPU_UNMAP` + `BO_FREE`
+     /// syscalls outside `d.inner.lock()` via `UnlockedBoFreeTicket` so `submit` & workers never stall.
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     use_unlocked_bo_free: bool,
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     pending_unlocked_bo_frees: Vec<backend_xnu_adreno::UnlockedBoFreeTicket>,
+     /// Root BO IDs currently undergoing unlocked Phase 3 `dc cvac` maintenance (cannot be freed
+     /// until `cleaning_bo_ids` is cleared and `pending_clean_bo_frees` drained).
+@@ -478,9 +478,9 @@ struct DeviceInner {
+     pending_clean_bo_frees: Vec<NmResourceToken>,
+     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
+     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     clean_spans_scratch: Vec<(usize, usize)>,
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     resolved_cleans_scratch: Vec<(NmResourceToken, Option<(u32, u64)>, u64)>,
+     scoped_imports_scratch: Vec<ScopedImportAccess>,
+     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
+@@ -654,7 +654,7 @@ impl DeviceInner {
+         }
+         let pending = core::mem::take(&mut self.pending_clean_bo_frees);
+         for tok in pending {
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             if self.use_unlocked_bo_free {
+                 if let Some(ticket) = self
+                     .backend
+@@ -710,7 +710,7 @@ impl DeviceInner {
+                     }
+                     continue;
+                 }
+-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                 if self.use_unlocked_bo_free {
+                     if let Some(ticket) = self
+                         .backend
+@@ -846,7 +846,7 @@ impl DeviceInner {
+                     }
+                     continue;
+                 }
+-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                 if self.use_unlocked_bo_free {
+                     if let Some(ticket) = self
+                         .backend
+@@ -906,11 +906,11 @@ pub struct NmV2Device {
+     /// Exact leaf mirror of currently-`GpuDirty` `token.id`s (never nested with `view_root_mirror`).
+     gpu_dirty_mirror: Arc<RwLock<metal_plan::FxHashSet<u64>>>,
+     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked tunnel syscalls.
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     wait_fence_handle: Option<(u32, u32)>,
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     queue_id: u32,
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     status_page_ptr: Option<usize>,
+     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
+     /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
+@@ -925,7 +925,7 @@ pub struct NmV2Device {
+     /// Leaf lock for per-commit buffer/scratch/lease-set pools (never contends with `inner`).
+     pools: Arc<FastMutex<BatchPools>>,
+     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     lrz_tracker: FastMutex<NmPm4LrzTracker>,
+     /// Phase 3 submission serializer (strictly ordered BEFORE `inner` so Phase 3 can release
+     /// `inner` during `dc cvac` and kernel submit without breaking FIFO ordering).
+@@ -1131,7 +1131,7 @@ impl NmV2Device {
+         }
+     }
+ 
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     fn take_unlocked_bo_frees(
+         g: &mut DeviceInner,
+     ) -> Vec<backend_xnu_adreno::UnlockedBoFreeTicket> {
+@@ -1142,7 +1142,7 @@ impl NmV2Device {
+         }
+     }
+ 
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     fn flush_unlocked_bo_frees(&self, tickets: Vec<backend_xnu_adreno::UnlockedBoFreeTicket>) {
+         if tickets.is_empty() {
+             return;
+@@ -1377,11 +1377,11 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+     };
+     let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
+     let chip_id = backend.device_info().chip_id;
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     let wait_fence_handle = backend.transport().wait_fence_handle();
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     let queue_id = backend.queue_id() as u32;
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     let status_page_ptr = backend.status_page_raw_ptr();
+     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
+     let gpu_dirty_filter = Arc::new(AtomicBloom128K::new());
+@@ -1406,18 +1406,18 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         view_root_mirror: Arc::clone(&view_root_mirror),
+         heap_meta_mirror: Arc::clone(&heap_meta_mirror),
+         gpu_dirty_mirror: Arc::clone(&gpu_dirty_mirror),
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         wait_fence_handle,
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         queue_id,
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         status_page_ptr,
+         pending_cpu_writes: FastMutex::new(Vec::with_capacity(64)),
+         has_pending_heap_ops: AtomicBool::new(false),
+         pending_heap_ops: FastMutex::new(Vec::with_capacity(64)),
+         plan_pool: FastMutex::new(Vec::with_capacity(MAX_POOLED_PLANS)),
+         pools: Arc::clone(&pools),
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         lrz_tracker: FastMutex::new(NmPm4LrzTracker::default()),
+         submit_lock: Mutex::new(()),
+         inner: Mutex::new(DeviceInner {
+@@ -1457,16 +1457,16 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             pending_lrz_invalidations: Vec::new(),
+             last_error: String::new(),
+             prepare_scratch: metal_plan::PrepareScratch::default(),
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             use_unlocked_bo_free: wait_fence_handle.is_some(),
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             pending_unlocked_bo_frees: Vec::new(),
+             cleaning_bo_ids: Vec::new(),
+             pending_clean_bo_frees: Vec::new(),
+             clean_roots_scratch: Vec::with_capacity(32),
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             clean_spans_scratch: Vec::with_capacity(32),
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             resolved_cleans_scratch: Vec::with_capacity(32),
+             scoped_imports_scratch: Vec::with_capacity(64),
+             lease_ancestors_scratch: Vec::with_capacity(128),
+@@ -1492,14 +1492,14 @@ pub extern "C" fn nm_v2_device_create(
+         unsafe {
+             *out_dev = core::ptr::null_mut();
+         }
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let transport = match backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport::open(
+             accelerator_port,
+         ) {
+             Ok(t) => t,
+             Err(_) => return NM_V2_ERR_BACKEND,
+         };
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let transport = {
+             let _ = accelerator_port;
+             backend_xnu_adreno::transport::MockXnuTransport::default()
+@@ -1520,7 +1520,7 @@ pub extern "C" fn nm_v2_device_create(
+ pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
+     let _ = guard_ffi(|| {
+         if !dev.is_null() {
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             {
+                 let d = unsafe { &*dev };
+                 let unlocked_frees = if let Ok(mut g) = d.inner.lock() {
+@@ -1712,15 +1712,15 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64)
+             } else {
+                 g.last_submitted_fence
+             };
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+-            #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++            #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+             let uf = ();
+             (tf, uf)
+         };
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         d.flush_unlocked_bo_frees(unlocked_frees);
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let _ = unlocked_frees;
+         if target_fence == 0 {
+             return NM_V2_OK;
+@@ -1764,7 +1764,7 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+         };
+         g.poll_status_page_retire();
+         g.backend.purge_ib_pool();
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             let _ = g.backend.sweep_idle_pools(std::time::Duration::ZERO);
+         }
+@@ -1780,13 +1780,13 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+                 g.lrz_last_used = None;
+             }
+         }
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let unlocked_frees = NmV2Device::take_unlocked_bo_frees(&mut g);
+         drop(g);
+         if let Ok(mut pool) = d.plan_pool.lock() {
+             *pool = Vec::new();
+         }
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         d.flush_unlocked_bo_frees(unlocked_frees);
+         NM_V2_OK
+     })
+@@ -1841,14 +1841,14 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+                 None => clamped,
+             });
+         };
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             let _ = g.backend.sweep_idle_pools(ttl);
+             if let Some(ms) = g.backend.next_idle_sweep_retry_ms(ttl) {
+                 fold_ms(ms);
+             }
+         }
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let _ = ttl;
+         g.backend.retry_quarantined_raw_bos();
+         g.retry_pending_bo_frees();
+@@ -1885,10 +1885,10 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+         if !out_next_retry_ms.is_null() {
+             unsafe { *out_next_retry_ms = next_ms.unwrap_or(0) };
+         }
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let unlocked_frees = NmV2Device::take_unlocked_bo_frees(&mut g);
+         drop(g);
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         d.flush_unlocked_bo_frees(unlocked_frees);
+         NM_V2_OK
+     })
+@@ -1921,10 +1921,10 @@ pub extern "C" fn nm_v2_device_fence_state(
+                 *out_completed = g.last_completed_fence;
+             }
+         }
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let unlocked_frees = NmV2Device::take_unlocked_bo_frees(&mut g);
+         drop(g);
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         d.flush_unlocked_bo_frees(unlocked_frees);
+         NM_V2_OK
+     })
+@@ -2030,7 +2030,7 @@ fn resource_alloc_impl(
+     const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+     let d = unsafe { &*dev };
+     let (mut g, desc) = {
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let unlocked_res = if let Some((connect, selector)) = d.wait_fence_handle {
+             if host_import_addr == 0 {
+                 // Execute owned BO_ALLOC + BO_MAP + BO_CPU_MAP + map_cpu_view + UBWC flag init
+@@ -2136,7 +2136,7 @@ fn resource_alloc_impl(
+             None
+         };
+ 
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let (mut g, alloc_res) = match unlocked_res {
+             Some(Ok((g1, desc))) => (g1, Ok(desc)),
+             Some(Err((mut g1, e))) => {
+@@ -2241,7 +2241,7 @@ fn resource_alloc_impl(
+             }
+         };
+ 
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let (mut g, alloc_res) = {
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+@@ -2352,7 +2352,7 @@ fn resource_alloc_impl(
+                 g2.backend.retry_quarantined_raw_bos();
+                 g2.retry_pending_bo_frees();
+                 g2.drain_retired_fence_bo_frees(false);
+-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                 {
+                     let uf = NmV2Device::take_unlocked_bo_frees(&mut g2);
+                     if !uf.is_empty() {
+@@ -2427,10 +2427,10 @@ fn resource_alloc_impl(
+                 };
+             }
+         }
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+         drop(g);
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         d.flush_unlocked_bo_frees(uf);
+         return NM_V2_ERR_PLAN;
+     }
+@@ -2481,10 +2481,10 @@ fn resource_alloc_impl(
+             stride_bytes: desc.stride_bytes,
+         };
+     }
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+     drop(g);
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     d.flush_unlocked_bo_frees(uf);
+     NM_V2_OK
+ }
+@@ -3369,15 +3369,15 @@ fn resource_destroy_impl(
+             token_flags,
+             track_ex_status,
+         );
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let uf = ();
+         (out, uf)
+     };
+-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     d.flush_unlocked_bo_frees(unlocked_frees);
+-    #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++    #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+     let _ = unlocked_frees;
+     res
+ }
+@@ -3476,7 +3476,7 @@ fn resource_destroy_locked(
+                         g.pending_fence_bo_frees.push_back((retire_fence, tok));
+                         return (NM_V2_OK, NM_V2_DESTROY_FREED);
+                     }
+-                    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                     if g.use_unlocked_bo_free {
+                         let record_lrz = g.lrz_scratch_bo.is_some();
+                         if let Some(ticket) = g.backend.begin_unlocked_free_bo(tok, record_lrz) {
+@@ -3646,15 +3646,15 @@ pub extern "C" fn nm_v2_resource_try_retire_for_reuse(
+                     }
+                 }
+             };
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+-            #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++            #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+             let uf = ();
+             (r, uf)
+         };
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         d.flush_unlocked_bo_frees(unlocked_frees);
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let _ = unlocked_frees;
+         unsafe {
+             *out_reusable = u32::from(reusable);
+@@ -3728,10 +3728,10 @@ pub extern "C" fn nm_v2_resources_try_retire_for_reuse_batch(
+                 *out_reusable.add(i) = status;
+             }
+         }
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let unlocked_frees = NmV2Device::take_unlocked_bo_frees(&mut g);
+         drop(g);
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         d.flush_unlocked_bo_frees(unlocked_frees);
+         NM_V2_OK
+     })
+@@ -3789,7 +3789,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+         let mrt_pl = ext.map(|e| e.to_payload());
+         drop(g);
+ 
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             let st = unsafe {
+                 nm_pm4_a740_compile_pso_draw_state_for_chip(
+@@ -3809,7 +3809,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+                 NM_V2_ERR_EMIT
+             }
+         }
+-        #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
++        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
+         {
+             let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
+@@ -8947,7 +8947,7 @@ fn batch_commit_impl(
+         };
+ 
+         // Check optional profiler trigger files outside `d.inner.lock()` (avoids VFS `stat()` under mutex).
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let (prof_mode_pre, prof_trig_hit_pre, prof_trig_path_pre) = {
+             static PROF_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+             let prof_mode = *PROF_MODE.get_or_init(|| {
+@@ -8978,9 +8978,9 @@ fn batch_commit_impl(
+         // strictly OUTSIDE `d.inner.lock()`, then Phase 1a holds `d.inner` ONLY for the single-pass
+         // resolve+pin+snapshot (`pin_and_snapshot_with_scratch`), and Phase 1b runs the full
+         // `prepare_batch_impl` planning & hazard analysis UNLOCKED against `ResolvedBatchMeta`!
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let pin_in_phase1 = d.wait_fence_handle.is_some();
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let pin_in_phase1 = false;
+         let mut prepared_vecs_opt = Some(d.checkout_prepared_vecs());
+         let mut opt_scratch = if pin_in_phase1 {
+@@ -9089,10 +9089,10 @@ fn batch_commit_impl(
+                                     format!("prepare_inprocess failed: {:?} [op#{}={}]", e, op_idx, op_name)
+                                 }
+                             };
+-                            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                             let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+                             drop(g);
+-                            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                             d.flush_unlocked_bo_frees(uf);
+                             if let Some(s) = opt_scratch.take() {
+                                 d.checkin_prepare_scratch(s);
+@@ -9155,7 +9155,7 @@ fn batch_commit_impl(
+             } else {
+                 core::mem::take(&mut g.pending_lrz_invalidations)
+             };
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             {
+                 static LRZ_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                 let lrz_disabled = *LRZ_DISABLED.get_or_init(|| {
+@@ -9297,7 +9297,7 @@ fn batch_commit_impl(
+             let mut prof_tok: Option<NmResourceToken> = None;
+             let mut prof_from_trigger = false;
+             let mut prof_trigger_path: Option<String> = None;
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             {
+                 let prof_mode = prof_mode_pre;
+                 let sub_idx = g.telemetry.submit_count;
+@@ -9478,10 +9478,10 @@ fn batch_commit_impl(
+                                     format!("prepare_inprocess failed: {:?} [op#{}={}]", e, op_idx, op_name)
+                                 }
+                             };
+-                            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                             let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+                             drop(g);
+-                            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                             d.flush_unlocked_bo_frees(uf);
+                             d.checkin_plan(taken_plan);
+                             return NM_V2_ERR_PLAN;
+@@ -9489,7 +9489,7 @@ fn batch_commit_impl(
+                     }
+                 }
+                 Err(e) => {
+-                    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                     let mut uf = Vec::new();
+                     if let Ok(mut g) = d.inner.lock() {
+                         let freed = g.registry.unpin_prepared_leases(taken_plan.explicit_leases());
+@@ -9501,12 +9501,12 @@ fn batch_commit_impl(
+                                 format!("prepare_inprocess failed: {:?} [op#{}={}]", e, op_idx, op_name)
+                             }
+                         };
+-                        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                         {
+                             uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+                         }
+                     }
+-                    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                     d.flush_unlocked_bo_frees(uf);
+                     d.checkin_plan(taken_plan);
+                     return NM_V2_ERR_PLAN;
+@@ -9516,7 +9516,7 @@ fn batch_commit_impl(
+         // Return the warm plan outside `d.inner.lock()` so `nm_v2_batch_create` never stalls.
+         d.checkin_plan(taken_plan);
+         let wire_buf = d.checkout_wire_buf();
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let _ = (
+             lrz_scratch_va,
+             lrz_scratch_bytes,
+@@ -9547,28 +9547,28 @@ fn batch_commit_impl(
+                 fb
+             }
+             Err(e) => {
+-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                 let mut uf = Vec::new();
+                 if let Ok(mut g) = d.inner.lock() {
+                     if let Some(ref leases) = saved_pinned_leases {
+                         let freed = g.registry.unpin_prepared_leases(leases);
+                         g.finish_retired_tokens(freed);
+-                        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                         {
+                             uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+                         }
+                     }
+                     g.last_error = format!("serialize_inprocess failed: {:?}", e);
+                 }
+-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                 d.flush_unlocked_bo_frees(uf);
+                 return NM_V2_ERR_PLAN;
+             }
+         };
+ 
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         struct BorrowedPm4Guard(NmPm4SegmentedResult);
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         impl Drop for BorrowedPm4Guard {
+             fn drop(&mut self) {
+                 unsafe {
+@@ -9576,7 +9576,7 @@ fn batch_commit_impl(
+                 }
+             }
+         }
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let borrowed_pm4 = {
+             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
+@@ -9706,7 +9706,7 @@ fn batch_commit_impl(
+             }
+             BorrowedPm4Guard(seg_res)
+         };
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let prof_captured = if prof_ts_va != 0 {
+             let mut entries = vec![NmPm4PassProfileEntry::default(); 256];
+             let mut total_slots = 0u32;
+@@ -9726,11 +9726,11 @@ fn batch_commit_impl(
+         } else {
+             None
+         };
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let seg_res = &borrowed_pm4.0;
+         // Phase 2B (UNLOCKED): Validate C++ emitter pointers and slice IB1/IB2 segments outside
+         // `d.inner.lock()` so heap Vec allocations and slice checks never stall concurrent threads!
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let validated_pm4 = if seg_res.segment_count == 0 {
+             None
+         } else {
+@@ -10090,7 +10090,7 @@ fn batch_commit_impl(
+             );
+         }
+         let mut clean_err: Option<(NmResourceToken, _)> = None;
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             let mut clean_spans = core::mem::take(&mut g.clean_spans_scratch);
+             clean_spans.clear();
+@@ -10175,7 +10175,7 @@ fn batch_commit_impl(
+                 g.resolved_cleans_scratch = resolved_cleans;
+             }
+         }
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         for &(root_tok, managed_info) in &clean_roots {
+             let (clean_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
+                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
+@@ -10209,10 +10209,10 @@ fn batch_commit_impl(
+                 g.finish_retired_tokens(freed);
+             }
+             g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+             drop(g);
+-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+             d.flush_unlocked_bo_frees(uf);
+             return NM_V2_ERR_BACKEND;
+         }
+@@ -10232,7 +10232,7 @@ fn batch_commit_impl(
+         // do NOT need a dummy CP_NOP IB kernel submit (which would stall the GPU ring with kernel
+         // CACHE_FLUSH7 + CACHE_INVALIDATE7 + WFI + IRQ). Reusing `g.last_submitted_fence` preserves
+         // strict Metal FIFO ordering with all preceding GPU work on this device!
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             static DISABLE_EMPTY_CB_SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+             let disable_skip = *DISABLE_EMPTY_CB_SKIP.get_or_init(|| {
+@@ -10268,9 +10268,9 @@ fn batch_commit_impl(
+         // P0 Fix / R15-3 / R16-4 + H1: Pre-validate inflight slot capacity and resource/ancestor
+         // lease liveness IN PLACE on `frozen.leases`. When `pin_in_phase1 == true`, leases were
+         // already validated, expanded, and pinned in Phase 1a (zero second registry pass!).
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let pre_pin_leases = pin_in_phase1 || (d.wait_fence_handle.is_some() && seg_res.segment_count > 0);
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let pre_pin_leases = pin_in_phase1;
+         let prepared_submit = {
+             let mut inflight_err_leases: Option<metal_plan::ResourceLeaseSet> = None;
+@@ -10319,10 +10319,10 @@ fn batch_commit_impl(
+             Ok(p) => p,
+             Err(e) => {
+                 g.last_error = format!("lifecycle.prepare_submit failed: {:?}", e);
+-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                 let uf = NmV2Device::take_unlocked_bo_frees(&mut g);
+                 drop(g);
+-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                 d.flush_unlocked_bo_frees(uf);
+                 return NM_V2_ERR_PLAN;
+             }
+@@ -10386,7 +10386,7 @@ fn batch_commit_impl(
+             }
+         }
+ 
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let fence = {
+             let submit_res = if let Some((all_words, segs, ib2_words, validated_segs, has_compute, has_render)) = validated_pm4 {
+                 let slices = validated_segs.slices();
+@@ -10419,7 +10419,7 @@ fn batch_commit_impl(
+                                 if let Ok(mut f) = std::fs::File::create(path) {
+                                     let _ = f.write_all(data);
+                                     let _ = f.sync_all();
+-                                    #[cfg(target_os = "macos")]
++                                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                                     {
+                                         use std::os::unix::io::AsRawFd;
+                                         unsafe {
+@@ -10454,7 +10454,7 @@ fn batch_commit_impl(
+                                 }
+                             }
+                             sync_write(&txt_path, info.as_bytes());
+-                            #[cfg(target_os = "macos")]
++                            #[cfg(any(target_os = "macos", target_os = "ios"))]
+                             if let Ok(df) = std::fs::File::open(dir) {
+                                 use std::os::unix::io::AsRawFd;
+                                 unsafe {
+@@ -10628,10 +10628,10 @@ fn batch_commit_impl(
+             };
+             submit_res
+         };
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let (fence, leases_already_pinned) = fence;
+ 
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         let (fence, leases_already_pinned) = {
+             let nop = [0x7010_0001u32, 0u32];
+             match g
+@@ -10674,9 +10674,9 @@ fn batch_commit_impl(
+                 ..
+             } = *g;
+             if leases_already_pinned {
+-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                 lifecycle.commit_pinned_fast(prepared_submit, fence);
+-                #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++                #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+                 lifecycle.commit_pinned(registry, prepared_submit, fence);
+             } else {
+                 lifecycle.commit_prepared(registry, prepared_submit, fence);
+@@ -10727,16 +10727,16 @@ fn batch_commit_impl(
+         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
+         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+         let prof_submit_id = g.telemetry.submit_count;
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let unlocked_bo_frees = NmV2Device::take_unlocked_bo_frees(&mut g);
+         drop(g);
+         drop(_submit_guard);
+         d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+         drop(scratch_guard);
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         d.flush_unlocked_bo_frees(unlocked_bo_frees);
+         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path);
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
+             if let Some(ptok) = prof_ts_tok {
+                 let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
+@@ -10913,7 +10913,7 @@ fn status_page_can_spin(flags: u32, submitted: u32, fence_u32: u32) -> bool {
+         && (submitted.wrapping_sub(fence_u32) as i32) >= 0
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ fn wait_spin_budget_ns() -> u64 {
+     static SPIN_NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+     *SPIN_NS.get_or_init(|| {
+@@ -10943,7 +10943,7 @@ pub extern "C" fn nm_v2_wait_fence(
+         //    kernel `WAIT_FENCE` when HW retires quickly, or sleep in `wait_fence_tunnel_raw`
+         //    without blocking `submit`/`alloc` threads.
+         // 3) Single post-wait `d.inner.lock()` that batch-retires all completed fences up to latest HW retired.
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             if d.retired_fence.load(Ordering::Acquire) >= fence_value {
+                 return NM_V2_OK;
+@@ -11170,7 +11170,7 @@ pub extern "C" fn nm_v2_wait_fence(
+             }
+         }
+ 
+-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+         {
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+@@ -18360,3 +18360,24 @@ mod tests {
+         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
+     }
+ }
++
++#[cfg(target_os = "ios")]
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_ios_begin_iosurface_import(iosurface_id: u32, page_base: u64) {
++    backend_xnu_adreno::transport::iokit::begin_iosurface_import(iosurface_id, page_base);
++}
++
++#[cfg(target_os = "ios")]
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_ios_end_iosurface_import(
++    out_used_surface: *mut u32,
++    out_surface_offset: *mut u32,
++) {
++    let (used, off) = backend_xnu_adreno::transport::iokit::end_iosurface_import();
++    if !out_used_surface.is_null() {
++        unsafe { *out_used_surface = used; }
++    }
++    if !out_surface_offset.is_null() {
++        unsafe { *out_surface_offset = off; }
++    }
++}

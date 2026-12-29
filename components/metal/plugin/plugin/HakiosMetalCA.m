@@ -2517,6 +2517,36 @@ hm_boot_arg_set(const char *what)
 }
 
 /*
+ * Boot-arg metal_nm=1 (global) or metal_nm_procs=NAME1,NAME2 (per-process): use UniXNU/NativeMetal
+ * (direct AIR->NIR->IR3->PM4 on Adreno 840 via /hakios/lib/libNativeAdrenoMetalV2.dylib, zero Vulkan/Turnip).
+ * metal_nm=0 forces fallback to metal_m2v=1; metal_nm_not=NAME1,NAME2 excludes specific processes.
+ */
+static bool
+hm_nm_wanted(const char *name)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	if (strstr(args, "metal_nm=0") != NULL) {
+		return false;
+	}
+	if (name != NULL && (at = strstr(args, "metal_nm_not=")) != NULL && hm_listed(at + 13, name)) {
+		return false;
+	}
+	if (strstr(args, "metal_nm=1") != NULL) {
+		return true;
+	}
+	if (name != NULL && (at = strstr(args, "metal_nm_procs=")) != NULL && hm_listed(at + 15, name)) {
+		return true;
+	}
+	return false;
+}
+
+/*
  * (hakios frames, 2026-11-28) An application's CAMetalLayer drawables, counted -- apps that draw through a CAMetalLayer (Subway
  * Surfers, Angry Birds, Maps) froze after their first frames: black, or the main thread hung (0x8badf00d). On 24A437 a drawable
  * comes back to the layer's pool (CAMetalLayer.mm, get_unused_drawable) only when BOTH the app let its CAMetalDrawable go
@@ -2536,6 +2566,7 @@ hm_boot_arg_set(const char *what)
  * so the usage ends as it was. Said as "drawables: unstick #N after B ms: ..." (the first 8, then every 32nd).
  */
 #include <os/lock.h>
+#include <os/log.h>
 #include <stdatomic.h>
 
 static _Atomic uint64_t hmd_calls, hmd_got, hmd_nil, hmd_made, hmd_back, hmd_presented, hmd_empty, hmd_freed, hmd_held, hmd_waits,
@@ -3163,6 +3194,43 @@ hm_own_cache_dir(const char *dir)
 			dispatch_once(&gl, ^{
 				hm_gl_wait();   /* (not from an objc_addLoadImageFunc: that holds the runtime's lock, which objc_getClass takes) */
 			});
+		}
+	}
+	/* (hakios) metal_nm=1 / metal_nm_procs=...: UniXNU/NativeMetal direct AIR->NIR->IR3->PM4 on Adreno 840
+	 * via /hakios/lib/libNativeAdrenoMetalV2.dylib (zero Vulkan/Turnip); falls back cleanly to metal_m2v=1 on error. */
+	if (hm_nm_wanted(getprogname()) && !hm_native_wanted(getprogname())) {
+		typedef void *(*nm_v2_create_fn)(io_service_t);
+		static nm_v2_create_fn s_nm_create = NULL;
+		static dispatch_once_t s_nm_once;
+
+		dispatch_once(&s_nm_once, ^{
+			void *h = dlopen("/hakios/lib/libNativeAdrenoMetalV2.dylib", RTLD_LOCAL | RTLD_NOW);
+			if (h != NULL) {
+				s_nm_create = (nm_v2_create_fn)dlsym(h, "nm_v2_create_device_for_hakios");
+			}
+			if (s_nm_create == NULL) {
+				const char *derr = dlerror() ?: "?";
+				hm_print("nativemetal: dlopen/dlsym /hakios/lib/libNativeAdrenoMetalV2.dylib failed: %s\n", derr);
+				os_log(OS_LOG_DEFAULT, "HakiosMetal nativemetal dlopen/dlsym failed for %{public}s: %{public}s",
+				    getprogname() ?: "?", derr);
+			}
+		});
+		if (s_nm_create != NULL) {
+			id device = (id)s_nm_create(port); /* returns +1 retained via CFBridgingRetain */
+			if (device != nil) {
+				hm_print("device: %s (NativeMetal V2, zero-Vulkan, class %s)\n",
+				    [[device name] UTF8String], object_getClassName(device));
+				os_log(OS_LOG_DEFAULT, "HakiosMetal nativemetal ACTIVE for %{public}s: %{public}s (%{public}s)",
+				    getprogname() ?: "?", [[device name] UTF8String] ?: "?", object_getClassName(device));
+				if (!hm_window_server()) {
+					hmd_install(); /* iOS 27 24A437 CAMetalLayer CAImageQueue unstick */
+				}
+				return (HakiosMetalDevice *)device; /* (self not released; +1 already owned) */
+			}
+			hm_print("nativemetal: create returned nil for %s; falling back to metal2vulkan\n",
+			    getprogname() ?: "?");
+			os_log(OS_LOG_DEFAULT, "HakiosMetal nativemetal create returned nil for %{public}s; fallback m2v",
+			    getprogname() ?: "?");
 		}
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan

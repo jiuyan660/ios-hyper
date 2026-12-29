@@ -263,7 +263,7 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dyl
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here
-	case $(basename "$f") in libhakios-fullfsync.dylib|libvulkan_freedreno.dylib) continue;; esac
+	case $(basename "$f") in libhakios-fullfsync.dylib|libvulkan_freedreno.dylib|libNativeAdrenoMetalV2.dylib) continue;; esac
 	# (the video decoder runs on the phone as linked, not stripped: kept that way, the build the phone was tested with)
 	[ "$(basename "$f")" = libhakios-videodec.dylib ] || pac_strip "$f"
 	"$LDID" -S "$f"

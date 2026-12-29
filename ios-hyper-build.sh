@@ -138,7 +138,7 @@ step_libraries() {
 }
 
 step_external() {
-	for r in external/turnip/build.sh external/metal2vulkan/build.sh darwin/userland/metal27.sh external/osmesa/build.sh \
+	for r in external/turnip/build.sh external/metal2vulkan/build.sh external/nativemetal/build.sh darwin/userland/metal27.sh external/osmesa/build.sh \
 		darwin/userland/opengl27.sh external/procursus/build.sh external/ipatool/build.sh external/unfairplay/build.sh \
 		external/sapd/build.sh external/faceid/build.sh; do
 		echo "--- $r"
@@ -147,7 +147,7 @@ step_external() {
 }
 
 step_small() {
-	BOARD=popsicle SHARE="${SHARE-1}" SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
+	BOARD=popsicle SHARE="${SHARE-}" SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
 		bash "$REPO/darwin/userland/root26-darwin.sh"
 	cp "$IOS/root26-darwin.apfs" "$B/root.apfs"
 	cp "$IOS/flashboot.apfs" "$B/flashboot.apfs"
@@ -190,7 +190,11 @@ step_boot() {
 		rails_arg=" pcie_rails=1"
 	fi
 	local line="loader_return_after=0 sb_delay=8 $cores torch=3 cam=5 island=2868 buttons=1 identity=$SEED"
-	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1$power_arg$rails_arg ${BOOT_ARGS_EXTRA:-}"
+	local nm_arg=""
+	if [[ " ${BOOT_ARGS_EXTRA:-} " != *" metal_nm="* ]]; then
+		nm_arg=" metal_nm=1"
+	fi
+	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1$power_arg$rails_arg$nm_arg ${BOOT_ARGS_EXTRA:-}"
 	[ ${#line} -le 500 ] || die "the boot line is ${#line} characters: the loader refuses more than ~525"
 	python3 "$REPO/tools/ios-hyper/mkbase.py" --mu "$MU" --fd "$B/SILICIUM_UEFI.fd" --dtb "$PHONE/uefi/popsicle.dtb" \
 		--payload "$B/payload.bin" -o "$B/base.img"
