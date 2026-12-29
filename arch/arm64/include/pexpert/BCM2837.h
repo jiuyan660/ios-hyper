@@ -27,6 +27,7 @@
 #define __ARM_COHERENT_CACHE__    1
 #define __ARM_DEBUG__             7
 #define __ARM64_PMAP_SUBPAGE_L1__ 1
+#define __ARM_RANGE_TLBI__        1 /* 2026-12-30: Wave-51 runtime-gated FEAT_TLBIRANGE (ID_AA64ISAR0_EL1.TLB >= 2) */
 
 /*
  * Pointer authentication.  These cores are standard ARMv8.3+/ARMv9 ones, not Apple silicon: the

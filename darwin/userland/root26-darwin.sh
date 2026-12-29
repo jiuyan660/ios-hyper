@@ -304,7 +304,8 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-edgeback.dylib SpringBoard
 /hakios/lib/libhakios-sbstyle.dylib SpringBoard
-/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
+# 2026-12-30: exclude /var/containers/Bundle/Application/ so App Store apps keep native dyld4 PrebuiltLoaderSet closures (5x faster WeChat/QQ launch)
+/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
@@ -560,9 +561,10 @@ PY
 # 12 minutes, boot-b8-1602.log): fileindexerd ("Failed to init after preparing dependencies", ENODEV), SafariBookmarksSyncAgent
 # (a nil path), safetyalertsd (a nil object), cryptexd (a trap; a job of other boot modes). What they serve never worked here.
 # (2026-12-18) findmydeviced SIGABRT-loops 25-30x/10min without Apple FindMy hardware lock; disable with findmybeaconingd to save CPU/heat and avoid abnormal FindMy server pings.
+# (2026-12-30) also disable fmflocatord which loops ACRenewCreds every 45s causing accountsd churn & spurious Apple ID verification popups.
 for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices \
     com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd \
-    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd com.apple.managedappdistributiond; do
+    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd com.apple.icloud.fmflocatord com.apple.managedappdistributiond; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
