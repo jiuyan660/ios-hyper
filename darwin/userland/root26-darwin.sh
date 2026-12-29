@@ -164,7 +164,8 @@ chmod 4755 "$T/bin/hakios-diag"
 cat > "$T/bin/nacd-keepalive.sh" <<'NACDSH'
 #!/var/jb/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
-sleep 4
+# Stagger after SpringBoard/backboardd settle so Unicorn ARM64 emulation (55s CPU / 1GB RAM) does not saturate boot
+sleep 18
 tries=0
 BIN=/hakios/bin/redwood_nacd
 [ -x "$BIN" ] || BIN=/private/var/hakios_sapd/redwood_nacd
@@ -177,7 +178,11 @@ while [ $tries -lt 10 ]; do
 		sleep 8
 		continue
 	fi
-	"$BIN" >> /var/nacd.log 2>&1
+	if command -v nice >/dev/null 2>&1; then
+		nice -n 15 "$BIN" >> /var/nacd.log 2>&1
+	else
+		"$BIN" >> /var/nacd.log 2>&1
+	fi
 	rc=$?
 	echo "[nacd] exited rc=$rc" > /dev/console 2>/dev/null || true
 	tries=$((tries + 1))
@@ -1201,13 +1206,21 @@ chmod 755 "$T/bin/siri-plugin-list.sh"
 cat > "$T/bin/fpdec-scan.sh" <<'FPDECSH'
 #!/hakios/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin
-sleep 6
+# Stagger after SpringBoard/backboardd settle to avoid boot CPU/I/O spike
+sleep 25
 mkdir -p /var/log
 if [ -c /dev/hakios_fp ] && [ -x /hakios/bin/redwood_fpdec ]; then
-	/hakios/bin/redwood_fpdec --scan-installed \
-		--apps-root /private/var/containers/Bundle/Application \
-		--cred-dir /private/var/hakios/fairplay \
-		--kernel-register --no-resign --json >> /var/log/redwood_fpdec.log 2>&1
+	if command -v nice >/dev/null 2>&1; then
+		nice -n 15 /hakios/bin/redwood_fpdec --scan-installed \
+			--apps-root /private/var/containers/Bundle/Application \
+			--cred-dir /private/var/hakios/fairplay \
+			--kernel-register --no-resign --json >> /var/log/redwood_fpdec.log 2>&1
+	else
+		/hakios/bin/redwood_fpdec --scan-installed \
+			--apps-root /private/var/containers/Bundle/Application \
+			--cred-dir /private/var/hakios/fairplay \
+			--kernel-register --no-resign --json >> /var/log/redwood_fpdec.log 2>&1
+	fi
 fi
 FPDECSH
 chmod 755 "$T/bin/fpdec-scan.sh"
