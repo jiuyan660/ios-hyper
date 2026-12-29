@@ -81,7 +81,7 @@ static int g_wanted;            /* awdl=1: AirDrop's interface awdl0 can be aske
 static int g_capable;
 static bool g_core_ready;
 static uint8_t g_station[6];
-static char g_country[3] = "CH";      /* (as the radio is set up: pk.c, nw_pk_cc; "CN" when awdl_ch=149) */
+static char g_country[3] = "CH";      /* (as the radio is set up: pk.c, nw_pk_cc; "CN" on channel 149) */
 static uint8_t g_awdl_ch = 44;
 
 uint8_t
@@ -1173,7 +1173,9 @@ board_awdl_init(const uint8_t station_mac[6])
 		return;
 	}
 	{
+		/* awdl_ch=149: AirDrop on channel 149 (5745 MHz), for phones sold in China and the US; default 44 (5220 MHz) */
 		unsigned ch_arg = 0;
+
 		if (PE_parse_boot_argn("awdl_ch", &ch_arg, sizeof(ch_arg)) && ch_arg == 149u) {
 			g_awdl_ch = 149;
 			g_country[0] = 'C';

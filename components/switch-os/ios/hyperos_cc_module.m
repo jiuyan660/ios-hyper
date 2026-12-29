@@ -53,44 +53,34 @@ hcc_say(NSString *line)
 static UIImage *
 hyperos_glyph(void)
 {
-	/* Monochrome Xiaomi "MI" squircle template glyph (28x28 pt) matching native iOS Control Center style. */
+	/* The "MI" strokes alone, white on the button's glass, as wide as Control Center's own glyphs (28x28 pt). */
 	const CGSize sz = CGSizeMake(28.0, 28.0);
 	UIGraphicsBeginImageContextWithOptions(sz, NO, UIScreen.mainScreen.scale);
 	CGContextRef ctx = UIGraphicsGetCurrentContext();
 	if (ctx != NULL) {
-		/* Outer squircle badge filled solid white */
-		CGRect box = CGRectMake(2.0, 2.0, 24.0, 24.0);
-		UIBezierPath *badge = [UIBezierPath bezierPathWithRoundedRect:box cornerRadius:6.8];
+		/* (in units of 541 by 345, the strokes' own box: 26 pt wide, about the middle) */
+		CGContextTranslateCTM(ctx, 14.0, 14.0);
+		CGContextScaleCTM(ctx, 26.0 / 541.0, 26.0 / 541.0);
+		CGContextTranslateCTM(ctx, -541.0 / 2, -345.0 / 2);
 		[[UIColor whiteColor] setFill];
-		[badge fill];
 
-		/* Punch out the iconic minimalist "MI" strokes so Control Center renders a crisp monochrome template */
-		CGContextSetBlendMode(ctx, kCGBlendModeClear);
-		[[UIColor clearColor] setFill];
-
-		/* Left "M": outer arch (left vertical + top bar with rounded top-right corner + right vertical) */
-		UIBezierPath *mOuter = [UIBezierPath bezierPath];
-		/* Start bottom-left of M */
-		[mOuter moveToPoint:CGPointMake(6.2, 19.2)];
-		[mOuter addLineToPoint:CGPointMake(6.2, 9.2)];
-		[mOuter addLineToPoint:CGPointMake(13.2, 9.2)];
-		[mOuter addArcWithCenter:CGPointMake(13.2, 12.2) radius:3.0 startAngle:(CGFloat)(-M_PI_2) endAngle:0.0 clockwise:YES];
-		[mOuter addLineToPoint:CGPointMake(16.2, 19.2)];
-		[mOuter addLineToPoint:CGPointMake(14.1, 19.2)];
-		[mOuter addLineToPoint:CGPointMake(14.1, 12.2)];
-		[mOuter addArcWithCenter:CGPointMake(13.1, 12.2) radius:1.0 startAngle:0.0 endAngle:(CGFloat)(-M_PI_2) clockwise:NO];
-		[mOuter addLineToPoint:CGPointMake(8.3, 11.2)];
-		[mOuter addLineToPoint:CGPointMake(8.3, 19.2)];
-		[mOuter closePath];
-		[mOuter fill];
-
-		/* Center vertical bar of "M" */
-		UIBezierPath *mMid = [UIBezierPath bezierPathWithRect:CGRectMake(10.2, 13.0, 2.0, 6.2)];
-		[mMid fill];
-
-		/* Right "I" bar */
-		UIBezierPath *iBar = [UIBezierPath bezierPathWithRect:CGRectMake(18.6, 9.2, 2.1, 10.0)];
-		[iBar fill];
+		/* the "M"'s arch */
+		UIBezierPath *arch = [UIBezierPath bezierPath];
+		[arch moveToPoint:CGPointMake(0, 345)];
+		[arch addLineToPoint:CGPointMake(0, 0)];
+		[arch addLineToPoint:CGPointMake(292, 0)];
+		[arch addArcWithCenter:CGPointMake(292, 98) radius:98 startAngle:(CGFloat)-M_PI_2 endAngle:0 clockwise:YES];
+		[arch addLineToPoint:CGPointMake(390, 345)];
+		[arch addLineToPoint:CGPointMake(306, 345)];
+		[arch addLineToPoint:CGPointMake(306, 128)];
+		[arch addArcWithCenter:CGPointMake(250, 128) radius:56 startAngle:0 endAngle:(CGFloat)-M_PI_2 clockwise:NO];
+		[arch addLineToPoint:CGPointMake(85, 72)];
+		[arch addLineToPoint:CGPointMake(85, 345)];
+		[arch closePath];
+		[arch fill];
+		/* its middle bar, and the "I" */
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(151, 133, 89, 212) cornerRadius:5] fill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(457, 0, 84, 345) cornerRadius:5] fill];
 
 		UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
 		UIGraphicsEndImageContext();
