@@ -70,6 +70,7 @@ int hakios_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write);
 #define RF_BATCH        64                      /* pages a commit writes in one request, at most (1 MB) */
 #define RF_READ_BATCH   64                      /* pages a batched flash read fetches at most (1 MB) */
 #define RF_RA_PAGES     16                      /* contiguous pages to read ahead on cache miss (256 KB = 1 UFS slot) */
+#define RF_RA_POOL_N    4                       /* preallocated reusable RA scratch slots (4 * 1 MB = 4 MB) */
 
 struct rf_rcache_ent {
 	uint64_t blk;                           /* 0 = unused; superblocks (0, 1) are never cached */
@@ -194,6 +195,8 @@ struct ramfs_flash {
 	uint64_t             rcache_misses;
 	uint64_t             rcache_ra_pages;
 	uint64_t             rcache_ra_fail;
+	vm_offset_t          rcache_ra_pool;    /* RF_RA_POOL_N * RF_READ_BATCH * RF_BSIZE reusable RA buffers */
+	uint32_t             rcache_ra_busy;    /* bitmask of leased RA slots (under rcache_lock) */
 };
 
 static LCK_MTX_DECLARE(ramfs_flash_mount_lock, &ramfs_lck_grp);
@@ -415,8 +418,26 @@ rf_rcache_init(struct ramfs_flash *f)
 	f->rcache_mask = nbuckets - 1u;
 	f->rcache_lru_head = 0;
 	f->rcache_lru_tail = (int32_t)(nslots - 1u);
-	printf("ramfs-flash: clean block read cache enabled: %u MB (%u pages of %u KB, %u buckets, ra=%u)\n",
-	    mb, nslots, RF_BSIZE / 1024, nbuckets, RF_RA_PAGES);
+	{
+		vm_offset_t ra_pool = 0;
+		vm_size_t ra_bytes = (vm_size_t)RF_RA_POOL_N * RF_READ_BATCH * RF_BSIZE;
+		kern_return_t rkr = kmem_alloc(kernel_map, &ra_pool, ra_bytes,
+		    KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_FILE);
+
+		if (rkr != KERN_SUCCESS) {
+			rkr = kmem_alloc(kernel_map, &ra_pool, ra_bytes,
+			    KMA_KOBJECT | KMA_DATA_SHARED, VM_KERN_MEMORY_FILE);
+		}
+		if (rkr == KERN_SUCCESS) {
+			f->rcache_ra_pool = ra_pool;
+			f->rcache_ra_busy = 0;
+		} else {
+			printf("ramfs-flash: read-ahead pool (%u MB) skipped: kmem_alloc failed (%d)\n",
+			    (uint32_t)(ra_bytes >> 20), rkr);
+		}
+	}
+	printf("ramfs-flash: clean block read cache enabled: %u MB (%u pages of %u KB, %u buckets, ra=%u, ra_slots=%u)\n",
+	    mb, nslots, RF_BSIZE / 1024, nbuckets, RF_RA_PAGES, f->rcache_ra_pool != 0 ? RF_RA_POOL_N : 0u);
 }
 
 static int
@@ -509,13 +530,31 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 
 			if (populate_cache && want <= chunk && ra_end > chunk && first_miss < chunk) {
 				uint64_t fetch_n = ra_end - first_miss;
-				uint8_t *tmp = kalloc_data((size_t)(fetch_n * RF_BSIZE), Z_NOWAIT);
+				int ra_slot = -1;
+				uint8_t *tmp = NULL;
 
+				if (f->rcache_ra_pool != 0 && fetch_n <= RF_READ_BATCH) {
+					lck_mtx_lock(&f->rcache_lock);
+					for (int s = 0; s < RF_RA_POOL_N; s++) {
+						if ((f->rcache_ra_busy & (1u << s)) == 0) {
+							f->rcache_ra_busy |= (1u << s);
+							ra_slot = s;
+							break;
+						}
+					}
+					lck_mtx_unlock(&f->rcache_lock);
+					if (ra_slot >= 0) {
+						tmp = (uint8_t *)(f->rcache_ra_pool +
+						    (vm_offset_t)ra_slot * RF_READ_BATCH * RF_BSIZE);
+					}
+				}
 				if (tmp != NULL) {
 					int err = rf_io_raw(f, blk + first_miss, tmp, fetch_n, false);
 
 					if (err != 0) {
-						kfree_data(tmp, (size_t)(fetch_n * RF_BSIZE));
+						lck_mtx_lock(&f->rcache_lock);
+						f->rcache_ra_busy &= ~(1u << ra_slot);
+						lck_mtx_unlock(&f->rcache_lock);
 						return err;
 					}
 					for (uint64_t k = first_miss; k < chunk; k++) {
@@ -530,8 +569,8 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 						    tmp + (size_t)(k * RF_BSIZE));
 					}
 					f->rcache_ra_pages += (ra_end - chunk);
+					f->rcache_ra_busy &= ~(1u << ra_slot);
 					lck_mtx_unlock(&f->rcache_lock);
-					kfree_data(tmp, (size_t)(fetch_n * RF_BSIZE));
 					did_ra = true;
 				} else {
 					__atomic_fetch_add(&f->rcache_ra_fail, 1, __ATOMIC_RELAXED);
@@ -1278,9 +1317,11 @@ void hakios_ramfs_flash_commit(const char *why);
 void
 hakios_ramfs_flash_commit(const char *why)
 {
+	lck_mtx_lock(&ramfs_flash_mount_lock);
 	if (ramfs_flash_mount != NULL) {
 		(void)ramfs_flash_commit(ramfs_flash_mount, why);
 	}
+	lck_mtx_unlock(&ramfs_flash_mount_lock);
 }
 
 static void
@@ -1313,8 +1354,15 @@ ramfs_flash_sysctl_commit(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	if (error || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (value != 0 && ramfs_flash_mount != NULL) {
-		return ramfs_flash_commit(ramfs_flash_mount, "sysctl");
+	if (value != 0) {
+		int cerr = 0;
+
+		lck_mtx_lock(&ramfs_flash_mount_lock);
+		if (ramfs_flash_mount != NULL) {
+			cerr = ramfs_flash_commit(ramfs_flash_mount, "sysctl");
+		}
+		lck_mtx_unlock(&ramfs_flash_mount_lock);
+		return cerr;
 	}
 	return 0;
 }
@@ -1834,10 +1882,13 @@ ramfs_flash_open(struct ramfs_mount *rm, const char *kind)
 	uint64_t bytes;
 	int error = 0;
 
+	lck_mtx_lock(&ramfs_flash_mount_lock);
 	if (ramfs_flash_mount != NULL) {
+		lck_mtx_unlock(&ramfs_flash_mount_lock);
 		printf("ramfs-flash: one flash mount at a time\n");
 		return EBUSY;
 	}
+	lck_mtx_unlock(&ramfs_flash_mount_lock);
 	uint64_t base = 0;
 	int dev;
 
@@ -1980,6 +2031,10 @@ ramfs_flash_free(struct ramfs_mount *rm)
 	}
 	if (f->rcache_buckets != NULL) {
 		kfree_data(f->rcache_buckets, (size_t)(f->rcache_mask + 1u) * sizeof(int32_t));
+	}
+	if (f->rcache_ra_pool != 0) {
+		kmem_free(kernel_map, f->rcache_ra_pool,
+		    (vm_size_t)RF_RA_POOL_N * RF_READ_BATCH * RF_BSIZE);
 	}
 	if (f->rcache_pool != 0) {
 		kmem_free(kernel_map, f->rcache_pool, (vm_size_t)f->rcache_n * RF_BSIZE);
