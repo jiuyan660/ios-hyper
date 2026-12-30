@@ -86,7 +86,7 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
  * with the lock held, it was slower there; here it is the device reads coming out from
  * under the lock, on a device where one costs a memory copy -- see apfs_lib.c.)
  */
-#define APFS_DATA_MAX (128 * 1024)
+#define APFS_DATA_MAX (512 * 1024)
 
 static int
 apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
