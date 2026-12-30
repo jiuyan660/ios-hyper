@@ -521,6 +521,7 @@ battmgr_input(const uint8_t *data, uint32_t length)
 	battmgr.result = hdr[5];
 	battmgr.length = length;
 	os_atomic_inc(&battmgr.answers, release);
+	thread_wakeup((event_t)&battmgr.answers);
 	lck_mtx_unlock(&battmgr_lock);
 }
 
@@ -1409,8 +1410,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			pps20_min_mv = pps20_max_mv = pps20_max_ma = 0;
 		}
 		was_plugged = false;
+		fastchg_next_poll_ms = 2000; /* idle unplugged: 4x fewer GLINK RPC polls */
 		/* Runtime read-only wireless RX (nu1671@34) telemetry to capture wireless drop root cause */
-		if (++wls_poll_cnt >= 15) {
+		if (++wls_poll_cnt >= 4) {
 			int bmv = 0, bma = 0, btc = 0;
 			bool bq_ok = hakios_bq_live(&bmv, &bma, &btc);
 			wls_poll_cnt = 0;
@@ -2216,9 +2218,32 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	} else if (!wls_seen && pd_type != 0 && (vbus_mv >= 7500 || (pd_type != 10u && pd_type != 11u && qc_blocked))) {
 		fastchg_next_poll_ms = 3000;
 	}
+	if (plugged && !wls_attached && !cp_active && !hv_requested && !qc_requested &&
+	    !qc12_active && pd_type != 10u && pd_type != 11u && !edge && round > 3 &&
+	    vbus_mv >= 4000 && vbus_mv < 6000 && fastchg_next_poll_ms < 2000) {
+		fastchg_next_poll_ms = 2000; /* steady 5V PC-USB/standard adapter: avoid 500 ms RPC churn */
+	}
 	if (wls_attached && (int32_t)pack_ibat > 0 && fastchg_next_poll_ms > 500) {
 		fastchg_next_poll_ms = 500;
 	}
+}
+
+static bool
+battmgr_wait_answer(uint32_t before, uint64_t deadline_abs)
+{
+	lck_mtx_lock(&battmgr_lock);
+	if (os_atomic_load(&battmgr.answers, acquire) != before) {
+		lck_mtx_unlock(&battmgr_lock);
+		return true;
+	}
+	if (mach_absolute_time() >= deadline_abs) {
+		lck_mtx_unlock(&battmgr_lock);
+		return false;
+	}
+	assert_wait_deadline((event_t)&battmgr.answers, THREAD_UNINT, deadline_abs);
+	lck_mtx_unlock(&battmgr_lock);
+	(void)thread_block(THREAD_CONTINUE_NULL);
+	return os_atomic_load(&battmgr.answers, acquire) != before;
 }
 
 static bool
@@ -2226,6 +2251,7 @@ soccp_glink_rpc_seq(uint32_t owner, uint32_t opcode, bool check_mca_seq, uint32_
     const void *tx, uint32_t tx_len, void *rx, uint32_t rx_cap, uint32_t *rx_len_out)
 {
 	uint32_t before;
+	uint64_t deadline_abs;
 
 	lck_mtx_lock(&battmgr_lock);
 	before = os_atomic_load(&battmgr.answers, acquire);
@@ -2234,44 +2260,42 @@ soccp_glink_rpc_seq(uint32_t owner, uint32_t opcode, bool check_mca_seq, uint32_
 	if (!glink_send_pmic(tx, tx_len)) {
 		return false;
 	}
-	for (unsigned ms = 0; ms < 1000; ms++) {
-		if (os_atomic_load(&battmgr.answers, acquire) != before) {
-			bool match = false;
-			uint32_t n = 0;
+	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline_abs);
+	while (battmgr_wait_answer(before, deadline_abs)) {
+		bool match = false;
+		uint32_t n = 0;
 
-			lck_mtx_lock(&battmgr_lock);
-			before = os_atomic_load(&battmgr.answers, acquire);
-			if (battmgr.owner == owner && battmgr.opcode == opcode) {
-				if (!check_mca_seq) {
-					match = true;
-				} else if (battmgr.length >= 24) {
-					uint32_t hdr[6];
+		lck_mtx_lock(&battmgr_lock);
+		before = os_atomic_load(&battmgr.answers, acquire);
+		if (battmgr.owner == owner && battmgr.opcode == opcode) {
+			if (!check_mca_seq) {
+				match = true;
+			} else if (battmgr.length >= 24) {
+				uint32_t hdr[6];
 
-					memcpy(hdr, battmgr.rx_buf, sizeof(hdr));
-					match = (hdr[0] == owner && hdr[1] == BATTMGR_REQUEST &&
-					    hdr[2] == opcode && hdr[3] == prop_id && hdr[5] == seq);
-				}
+				memcpy(hdr, battmgr.rx_buf, sizeof(hdr));
+				match = (hdr[0] == owner && hdr[1] == BATTMGR_REQUEST &&
+				    hdr[2] == opcode && hdr[3] == prop_id && hdr[5] == seq);
 			}
-			if (match) {
-				n = battmgr.length;
-				if (rx != NULL && rx_cap > 0) {
-					uint32_t c = n < rx_cap ? n : rx_cap;
-					if (c > sizeof(battmgr.rx_buf)) {
-						c = sizeof(battmgr.rx_buf);
-					}
-					memcpy(rx, battmgr.rx_buf, c);
-				}
-			}
-			lck_mtx_unlock(&battmgr_lock);
-			if (!match) {
-				continue;
-			}
-			if (rx_len_out != NULL) {
-				*rx_len_out = n;
-			}
-			return true;
 		}
-		delay_for_interval(1, NSEC_PER_MSEC);
+		if (match) {
+			n = battmgr.length;
+			if (rx != NULL && rx_cap > 0) {
+				uint32_t c = n < rx_cap ? n : rx_cap;
+				if (c > sizeof(battmgr.rx_buf)) {
+					c = sizeof(battmgr.rx_buf);
+				}
+				memcpy(rx, battmgr.rx_buf, c);
+			}
+		}
+		lck_mtx_unlock(&battmgr_lock);
+		if (!match) {
+			continue;
+		}
+		if (rx_len_out != NULL) {
+			*rx_len_out = n;
+		}
+		return true;
 	}
 	return false;
 }
@@ -2281,6 +2305,7 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 {
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, 0 } };
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+	uint64_t deadline_abs;
 
 	/* read-only probe: never a SET opcode (0x31 / 0x33 / 0x35) */
 	if (opcode != BATTMGR_BATTERY_GET && opcode != BATTMGR_USB_GET && opcode != BATTMGR_WLS_GET) {
@@ -2290,20 +2315,18 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 	if (!glink_send_pmic(&q, sizeof(q))) {
 		return false;
 	}
-	for (unsigned ms = 0; ms < 1000; ms++) {
-		if (os_atomic_load(&battmgr.answers, acquire) != before) {
-			if (battmgr.owner != BATTMGR_OWNER || battmgr.opcode != opcode ||
-			    battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
-				before = battmgr.answers;
-				continue;
-			}
-			if (battmgr.result != 0) {
-				return false;
-			}
-			*value = battmgr.value;
-			return true;
+	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline_abs);
+	while (battmgr_wait_answer(before, deadline_abs)) {
+		if (battmgr.owner != BATTMGR_OWNER || battmgr.opcode != opcode ||
+		    battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
+			before = battmgr.answers;
+			continue;
 		}
-		delay_for_interval(1, NSEC_PER_MSEC);
+		if (battmgr.result != 0) {
+			return false;
+		}
+		*value = battmgr.value;
+		return true;
 	}
 	return false;
 }
@@ -2313,6 +2336,7 @@ battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
 {
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+	uint64_t deadline_abs;
 
 	/* Only allow setting USB_INPUT_CURR_LIMIT via BATTMGR_USB_SET */
 	if (opcode != BATTMGR_USB_SET || property != USB_INPUT_CURR_LIMIT) {
@@ -2321,16 +2345,14 @@ battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
 	if (!glink_send_pmic(&q, sizeof(q))) {
 		return false;
 	}
-	for (unsigned ms = 0; ms < 1000; ms++) {
-		if (os_atomic_load(&battmgr.answers, acquire) != before) {
-			if (battmgr.owner != BATTMGR_OWNER || battmgr.opcode != opcode ||
-			    battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
-				before = battmgr.answers;
-				continue;
-			}
-			return battmgr.result == 0;
+	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline_abs);
+	while (battmgr_wait_answer(before, deadline_abs)) {
+		if (battmgr.owner != BATTMGR_OWNER || battmgr.opcode != opcode ||
+		    battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
+			before = battmgr.answers;
+			continue;
 		}
-		delay_for_interval(1, NSEC_PER_MSEC);
+		return battmgr.result == 0;
 	}
 	return false;
 }
