@@ -109,11 +109,10 @@ KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIn
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
 METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
     tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
-# --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
+# --metal: the Metal libraries that stay out all the same, 0.14 GB of machine learning's and the GPU tools' that
 # nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
 # replayer)
 METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Library/PrivateFrameworks/Espresso.framework/',
-                  'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
 
