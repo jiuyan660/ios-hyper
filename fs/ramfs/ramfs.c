@@ -1632,7 +1632,7 @@ ramfs_read(struct vnop_read_args *ap)
 	while (uio_resid(uio) > 0 && !error) {
 		uint64_t off = (uint64_t)uio_offset(uio);
 		uint64_t index = off / PAGE_SIZE;
-		uint64_t first_blk = 0, run = 0;
+		uint64_t first_blk = 0, run = 0, ra_run = 0;
 		size_t page_off = (size_t)(off & PAGE_MASK);
 		size_t take;
 
@@ -1653,12 +1653,19 @@ ramfs_read(struct vnop_read_args *ap)
 				break;
 			}
 			if (index < node->rn_nslots && node->rn_pages[index] == NULL && RAMFS_BLKS(node)[index] != 0) {
+				uint64_t file_pages = (node->rn_size - index * PAGE_SIZE + PAGE_MASK) / PAGE_SIZE;
+				uint64_t ra_cap;
+
 				rem_bytes = MIN((uint64_t)uio_resid(uio), node->rn_size - off);
 				max_pages = MIN((uint64_t)buf_pages, (rem_bytes + page_off + PAGE_MASK) / PAGE_SIZE);
 				if (max_pages < 1) {
 					max_pages = 1;
 				}
 				run = ramfs_flash_run_len(node, index, max_pages, &first_blk);
+				ra_cap = MIN(file_pages, MAX(max_pages, (uint64_t)RF_RA_PAGES));
+				ra_run = (run > 0 && ra_cap > run)
+				    ? ramfs_flash_run_len(node, index, ra_cap, &first_blk)
+				    : run;
 			}
 		}
 		if (run > 0) {
@@ -1667,7 +1674,7 @@ ramfs_read(struct vnop_read_args *ap)
 			f->rf_readers++;
 			lck_mtx_unlock(&rm->rm_lock);
 
-			r = rf_io_n(f, first_blk, bounce, run, false);
+			r = rf_read_cached_ra(f, first_blk, bounce, run, ra_run);
 
 			lck_mtx_lock(&rm->rm_lock);
 			if (off >= node->rn_size) {
@@ -2076,7 +2083,7 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 		while (done < size) {
 			uint64_t cur_off = off + done;
 			uint64_t index = cur_off / PAGE_SIZE;
-			uint64_t first_blk = 0, run = 0;
+			uint64_t first_blk = 0, run = 0, ra_run = 0;
 
 			lck_mtx_lock(&rm->rm_lock);
 			if (cur_off >= node->rn_size) {
@@ -2099,7 +2106,12 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 					uint64_t max_pages = MIN((uint64_t)RF_READ_BATCH, MIN(req_pages, file_pages));
 
 					if (max_pages > 0) {
+						uint64_t ra_cap = MIN(file_pages, MAX(max_pages, (uint64_t)RF_RA_PAGES));
+
 						run = ramfs_flash_run_len(node, index, max_pages, &first_blk);
+						ra_run = (run > 0 && ra_cap > run)
+						    ? ramfs_flash_run_len(node, index, ra_cap, &first_blk)
+						    : run;
 					}
 				}
 			}
@@ -2110,7 +2122,7 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 				f->rf_readers++;
 				lck_mtx_unlock(&rm->rm_lock);
 
-				r = rf_io_n(f, first_blk, (void *)(addr + done), run, false);
+				r = rf_read_cached_ra(f, first_blk, (void *)(addr + done), run, ra_run);
 
 				lck_mtx_lock(&rm->rm_lock);
 				for (uint64_t k = 0; k < run; k++) {
