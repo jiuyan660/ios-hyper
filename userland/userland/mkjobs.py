@@ -241,7 +241,9 @@ if os.path.basename(os.environ.get('DARWIN_FW', '').rstrip('/')).startswith('dar
             # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
             # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
             # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
-            'PerfPowerServices')
+            # (lskdd / lskdP7d require SEP + FairPlayIOKitUserClient and respawn at ThrottleInterval=0, risking 100 s
+            # client stalls; fileindexerd depends on EndpointSecurity/unsupported fsctl.)
+            'PerfPowerServices', 'lskdd', 'lskdP7d', 'fileindexerd')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -342,6 +344,16 @@ def quiet_fairplayd(label, job):
         job['ThrottleInterval'] = FAIRPLAYD_THROTTLE
 
 
+def is_non_ios_variant(job):
+    """Skip *.darwinos.plist / factory-only variants so they never shadow real iOS plists in sorted order."""
+    variant = job.get('_LimitLoadToVariant')
+    if variant == 'IsDarwinOS' or variant == 'HasFactoryContent':
+        return True
+    if isinstance(variant, (list, tuple)) and any(v in ('IsDarwinOS', 'HasFactoryContent') for v in variant):
+        return True
+    return False
+
+
 angels = f'{src_root}/System/Library/LaunchAngels'
 os.makedirs(dest, exist_ok=True)
 for label in labels:
@@ -399,6 +411,8 @@ if rest:
             continue
         with open(f'{directory}/{name}', 'rb') as f:
             job = plistlib.load(f)
+        if is_non_ios_variant(job):
+            continue
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
         if not job.get('MachServices') or not present(program):
             continue

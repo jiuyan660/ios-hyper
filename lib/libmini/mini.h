@@ -28,6 +28,7 @@ enum {
 	SYS_mount = 167, SYS_mmap = 197, SYS_lseek = 199, SYS_ftruncate = 201, SYS_getxattr = 234,
 	SYS_setxattr = 236, SYS_listxattr = 240, SYS_lstat_extended = 280, SYS_chmod_extended = 282, SYS_sysctlbyname = 274, SYS_stat64 = 338, SYS_fstat64 = 339,
 	SYS_lstat64 = 340, SYS_getdirentries64 = 344, SYS_lchown = 364,
+	SYS_sem_open = 268, SYS_sem_close = 269,
 };
 
 /*
@@ -81,6 +82,7 @@ struct sockaddr_un {
 #define S_IFIFO         0010000
 
 #define XATTR_NOFOLLOW  0x0001
+#define SEM_FAILED      ((void *)-1)
 
 #define DT_DIR          4
 #define DT_REG          8
@@ -180,6 +182,8 @@ ssize_t pread(int fd, void *buf, size_t count, off_t offset);
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
 int     socket(int domain, int type, int protocol);
 int     bind(int fd, const void *address, unsigned length);
+void   *sem_open(const char *name, int oflag, int mode, int value);
+int     sem_close(void *sem);
 
 size_t  strlen(const char *s);
 int     strcmp(const char *a, const char *b);

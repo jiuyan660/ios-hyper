@@ -2463,6 +2463,29 @@ configure_vnodes(void)
 	}
 }
 
+static void
+configure_setup_sentinel(void)
+{
+	struct stat st;
+	void *sem;
+
+	/*
+	 * On unactivated devices, CaptiveNetworkSupport checks "purplebuddy.sentinel" before launching
+	 * WebSheet for open Wi-Fi captive portals. Pre-create it when SetupAssistant already finished
+	 * so early DHCP cannot race ahead of SpringBoard and get suppressed.
+	 */
+	if (stat("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist", &st) != 0) {
+		return;
+	}
+	sem = sem_open("purplebuddy.sentinel", O_CREAT, 0444, 1);
+	if (sem != SEM_FAILED) {
+		(void)sem_close(sem);
+		printf("init: purplebuddy.sentinel ready\n");
+	} else {
+		printf("init: purplebuddy.sentinel: error %d\n", errno);
+	}
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2499,6 +2522,7 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
+	configure_setup_sentinel();
 	reset_layout();
 	mg_cache_fresh();
 	clock_floor();
