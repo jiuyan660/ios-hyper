@@ -606,7 +606,7 @@ rear_start(void *arg, wait_result_t wr_)
 	}
 	(void)PE_parse_boot_argn("rear_face_gate", &rear_face_gate, sizeof(rear_face_gate));
 	if (rear_face_gate < 0 || rear_face_gate > 2) {
-		rear_face_gate = 0;
+		rear_face_gate = 2;
 	}
 	(void)PE_parse_boot_argn("rear_face_timeout", &rear_face_timeout, sizeof(rear_face_timeout));
 	if (rear_face_timeout < 0) {

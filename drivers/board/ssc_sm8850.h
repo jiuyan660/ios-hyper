@@ -1141,8 +1141,13 @@ ssc_serve(uint32_t ms, uint32_t mag_rate)
 			continue;
 		}
 		ssc_field_asked = false;
-		if ((now_us() - ssc_field_read < SSC_READ_FOR_US) != ssc_field_on) {
-			ssc_field(!ssc_field_on, mag_rate);
+		{
+			uint64_t read_us = ssc_field_read, t = now_us();
+			bool want_on = read_us != 0 && (t <= read_us || t - read_us < SSC_READ_FOR_US);
+
+			if (want_on != ssc_field_on) {
+				ssc_field(want_on, mag_rate);
+			}
 		}
 	}
 }

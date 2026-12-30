@@ -762,6 +762,9 @@ doorbells(void)
 {
 	doorbell.glink += hakios_ipcc_taken(IPCC_MPSS, IPCC_GLINK);
 	doorbell.smp2p += hakios_ipcc_taken(IPCC_MPSS, IPCC_SMP2P);
+	if (hakios_ipcc_wakes(IPCC_MPSS)) {
+		return;
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -4230,7 +4233,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	bool gave_up = false;
 
 	unsigned idle = 0;
-	uint32_t kicked = link_kick, rang;
+	uint32_t kicked = os_atomic_load(&link_kick, acquire), rang;
 	bool wakes;
 
 	bzero(&last, sizeof(last));
@@ -4240,20 +4243,24 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	while (link_wanted) {
 		/* (12-07) every millisecond while busy, every link_idle_us when quiet, woken by a sender either way */
 		wakes = hakios_ipcc_wakes(IPCC_MPSS);
-		if (!wakes && (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked)) {
+		if (!wakes && (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || os_atomic_load(&link_kick, acquire) != kicked)) {
 			sleep_us(1000);
 		} else {
 			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, wakes ? LINK_IRQ_IDLE_US : link_idle_us, NSEC_PER_USEC);
-			if (link_kick == kicked) {
+			if (os_atomic_load(&link_kick, acquire) == kicked) {
 				(void)thread_block(THREAD_CONTINUE_NULL);
 			} else {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			}
 		}
 		idle++;
-		if (link_kick != kicked) {
-			kicked = link_kick;
-			idle = 0;
+		{
+			uint32_t cur_kick = os_atomic_load(&link_kick, acquire);
+
+			if (cur_kick != kicked) {
+				kicked = cur_kick;
+				idle = 0;
+			}
 		}
 		rang = doorbell.glink + doorbell.smp2p;
 		doorbells();

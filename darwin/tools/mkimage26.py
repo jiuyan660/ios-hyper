@@ -391,8 +391,15 @@ def package_prefix():
     there as root, which iOS's /bin (df and ps) has not: without them every package Sileo downloaded stopped
     short of apt's archives ("Unable to fetch some archives"), as on 16.5.
     """
-    if os.environ.get('JB') == '0' or not os.path.isdir(JB):
+    if os.environ.get('JB') == '0':
         return
+    if (not os.path.isdir(JB)
+            or not os.path.lexists(os.path.join(JB, 'bin', 'sh'))
+            or not os.path.isfile(os.path.join(JB, 'usr', 'bin', 'dpkg'))):
+        raise SystemExit(
+            f'mkimage26: Procursus /jb bootstrap missing or incomplete at {JB} '
+            '(need bin/sh and usr/bin/dpkg); run ONLY=jb (components/tweaks/tools/mk-jb.sh) first, or pass JB=0 explicitly'
+        )
     import glob
 
     dst = os.path.join(WORK, 'jb')
@@ -694,7 +701,7 @@ def main():
           f'(languages: {" ".join(sorted(sel().kept_languages() or ["all"]))}), cache from {CACHE}')
     plain_args = []
     if METAL:
-        dyld_plain_max = int(os.environ.get('DYLD_PLAIN_MAX', '50'))
+        dyld_plain_max = int(os.environ.get('DYLD_PLAIN_MAX', '44'))
         if dyld_plain_max > 0:
             for name in sorted(os.listdir(CACHE)):
                 if name.endswith(('.symbols', '.atlas')):

@@ -159,6 +159,7 @@ step_jb() {
 }
 
 step_system() {
+	[ "${JB:-}" = "0" ] || step_jb
 	WORK=$IOS/image-tree LAUNCHDAEMONS=$IOS/jobs26 METAL=1 MODEM_FW=$PHONE/fw-system BOARD=popsicle FACEID_V165=$EXT/faceid/Vision.framework \
 		SYSTEM_EXTRA=$OBJ/system-extra python3 "$REPO/darwin/tools/mkimage26.py" --prune --metal "$OUT/system27.apfs"
 }
