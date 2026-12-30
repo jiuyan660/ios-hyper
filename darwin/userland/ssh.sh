@@ -54,9 +54,9 @@ cat > "$W/dropbear/localoptions.h" <<'EOF'
 #define DROPBEAR_SVR_PASSWORD_AUTH 0
 #define DROPBEAR_X11FWD 0
 #define DROPBEAR_SFTPSERVER 0
-#define DEFAULT_PATH "/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+#define DEFAULT_PATH "/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 /* (root's is a PATH of its own; scp -O from this machine runs the phone's scp by name, so it must find it) */
-#define DEFAULT_ROOT_PATH "/hakios/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+#define DEFAULT_ROOT_PATH "/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #define ED25519_PRIV_FILENAME "/hakios/etc/ssh/dropbear_ed25519_host_key"
 /* (Darwin has no setresgid: one user, root, which the server runs as) */
 #define DROPBEAR_SVR_DROP_PRIVS 0
