@@ -1624,7 +1624,11 @@ ramfs_read(struct vnop_read_args *ap)
 			buf_pages = 1;
 		}
 	}
-	bounce = kalloc_data(buf_pages * PAGE_SIZE, Z_WAITOK | Z_NOFAIL);
+	bounce = buf_pages > 1 ? kalloc_data(buf_pages * PAGE_SIZE, Z_WAITOK) : NULL;
+	if (bounce == NULL) {
+		buf_pages = 1;
+		bounce = kalloc_data(PAGE_SIZE, Z_WAITOK | Z_NOFAIL);
+	}
 	while (uio_resid(uio) > 0 && !error) {
 		uint64_t off = (uint64_t)uio_offset(uio);
 		uint64_t index = off / PAGE_SIZE;
