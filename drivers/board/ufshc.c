@@ -170,7 +170,6 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define OP_WRITE_16         0x8a
 #define OP_SYNC_CACHE_10    0x35
 #define CDB_FUA             0x08                /* WRITE(10)/(16) byte 1: force unit access */
-#define HC_WINDOWS_MAX      8192
 
 struct hc_cmd {
 	uint8_t upiu[32];
@@ -318,7 +317,7 @@ hc_window_order(const void *a, const void *b)
 	return x->first < y->first ? -1 : x->first > y->first ? 1 : 0;
 }
 
-/* the table sorted by unit, then first block (a shell sort: the kernel exports no qsort to drivers; a few thousand at most) */
+/* the table sorted by unit, then first block (a shell sort: the kernel exports no qsort to drivers; UFSHC_WINDOWS_MAX at most) */
 static void
 hc_windows_sort(struct ufshc_window *w, uint32_t n)
 {
@@ -373,7 +372,7 @@ hc_window_on_unit(const struct ufshc_window *w, uint32_t n, uint8_t lun)
 static const char *
 hc_windows_wrong(struct ufshc_window *w, uint32_t n)
 {
-	if (n == 0 || n > HC_WINDOWS_MAX) {
+	if (n == 0 || n > UFSHC_WINDOWS_MAX) {
 		return "no window, or more than are taken";
 	}
 	hc_windows_sort(w, n);
@@ -405,7 +404,7 @@ ufshc_windows_set(const struct ufshc_window *w, uint32_t n)
 		hc_say("ufs: native: a second table of write windows: refused\n");
 		return EBUSY;
 	}
-	if (w == NULL || n == 0 || n > HC_WINDOWS_MAX) {
+	if (w == NULL || n == 0 || n > UFSHC_WINDOWS_MAX) {
 		hc_say("ufs: native: write windows: %u is no number of windows to take\n", n);
 		return EINVAL;
 	}

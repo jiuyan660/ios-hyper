@@ -2693,8 +2693,12 @@ ufs_plan_make(const char **why)
 	uint64_t from = ufs_write_first * 4096, first_ok, end_ok;
 	struct ufshc_window *w;
 
-	if (data == BLOCK_MAX_PARTS || ufs_dsu_n == 0 || ufs_dsu_n > 8192 || from >= ufs_dsu_bytes) {
+	if (data == BLOCK_MAX_PARTS || ufs_dsu_n == 0 || from >= ufs_dsu_bytes) {
 		*why = "no extents to make windows of";
+		return false;
+	}
+	if (ufs_dsu_n > UFS_DSU_MAX_EXTENTS) {
+		*why = "the DSU image has more extents than are taken";
 		return false;
 	}
 	first_ok = ufs_page->part[data].start_lba;

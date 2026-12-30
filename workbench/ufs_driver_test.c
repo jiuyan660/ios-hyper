@@ -50,6 +50,7 @@ static int failures;
 
 #define PAGE_PA         0x9f704080ull           /* (not at the start of its page, as the loader's is not) */
 #define BUFFER_PA       0x9f800000ull
+#define BUFFER_MOST     0x100000u               /* (what s2_many_extents takes: the loader's is 4 MiB) */
 #define BUFFER          0x10000u                /* 64 KiB: sixteen of darwin's blocks a request */
 #define MAP_PAGE        0x4000ul
 
@@ -62,7 +63,7 @@ enum { BOOT, UNIT0, DARWIN, SUPER, PARTS };
 
 static _Alignas(16384) uint8_t page_memory[2 * MAP_PAGE + sizeof(struct loader_block)];
 static struct loader_block *const page = (struct loader_block *)(void *)(page_memory + (PAGE_PA & (MAP_PAGE - 1)));
-static _Alignas(16384) uint8_t buffer[BUFFER];
+static _Alignas(16384) uint8_t buffer[BUFFER_MOST];
 static unsigned mapped_elsewhere;
 
 vm_offset_t
@@ -130,9 +131,10 @@ allowed(uint32_t part, uint64_t lba, uint64_t count)
 enum { METADATA = PARTS, USERDATA, DSU_IMAGE, PARTS_DSU };
 #define USERDATA_ON_ITS_UNIT    0x2000000ull    /* where userdata begins on its unit, in bytes */
 #define USERDATA_BLOCKS         (1ull << 20)    /* 4 GiB (made up: nothing of it is kept but what is written) */
-#define META_BLOCKS             64
+#define META_BLOCKS             128
+#define MANY_EXTENTS            13419           /* as on a phone with a full userdata (issue 66) */
 static uint8_t meta_image[META_BLOCKS * 4096];
-static struct { uint64_t sector, count; } dsu_model[8] = {
+static struct { uint64_t sector, count; } dsu_model[MANY_EXTENTS] = {
 	{ 409600, 8192 }, { 8, 2048 }, { 200000, 16 }, { 300000, 4096 },   /* 4 MiB, 1 MiB, 8 KiB, 2 MiB: out of order on purpose */
 };
 static unsigned dsu_model_n = 4;
@@ -288,7 +290,7 @@ serve(void)
 	}
 	asked_n++;
 	page->answer.status = 0;
-	if (part >= page->parts || count == 0 || count > BUFFER / page->part[part].block_size) {
+	if (part >= page->parts || count == 0 || count > (page->buffer_size > BUFFER ? BUFFER_MOST : BUFFER) / page->part[part].block_size) {
 		too_long++;
 		page->answer.status = (int64_t)0x8000000000000002ull;   /* (EFI_INVALID_PARAMETER) */
 		return;
@@ -1668,6 +1670,35 @@ s2_dry_run(void)
 	CHECK(ufs_write(DSU_IMAGE, (S2_WRITE_FIRST - 1) * 4096, b, 4096) == EROFS, "the system part: never");
 }
 
+/* a DSU image in 13419 extents (issue 66): more windows than were once taken; the store is written natively all the same */
+static void
+s2_many_extents(void)
+{
+	static uint8_t b[8 * 4096];
+	uint64_t at = (S2_WRITE_FIRST + 13001) * 4096;
+
+	s2_loader("ufs_nwr=1");
+	dsu_model[0].sector = 3000000, dsu_model[0].count = S2_WRITE_FIRST * 8;         /* the system */
+	for (unsigned x = 1; x < MANY_EXTENTS; x++) {
+		dsu_model[x].sector = 8 + (MANY_EXTENTS - x) * 32ull;   /* the store: two blocks each, the last one first */
+		dsu_model[x].count = 16;
+	}
+	dsu_model_n = MANY_EXTENTS;
+	page->buffer_size = BUFFER_MOST;        /* (the metadata, 322 KB, has to fit in one read) */
+	memset(meta_image, 0, sizeof(meta_image));
+	lp_metadata_at(3, 0);
+	partition(DSU_IMAGE, "darwin", 4096, dsu_model_bytes() / 4096, 0, BLOCK_PART_DSU);
+	page->part[DSU_IMAGE].unit = 0xffff;
+	hakios_ufs_init();
+	CHECK(ufs_native_on && ufs_dsu_native && ufs_dsu_n == MANY_EXTENTS, "mapped: %u: %s", ufs_dsu_n, log_text);
+	CHECK(ufs_plan_n == MANY_EXTENTS - 1 && system_in_no_window(ufs_plan, ufs_plan_n), "a window for each: %u: %s", ufs_plan_n, log_text);
+	CHECK(ufs_nwr_on && writes_on && !logged("ufs: nw: off"), "native writes on: %s", log_text);
+	fill(b, sizeof(b), 7);
+	CHECK(ufs_write(DSU_IMAGE, at, b, sizeof(b)) == 0 && image_is(at, b, sizeof(b)), "written across the seams of five extents");
+	CHECK(native_w_n == 5 && native_w_outside == 0 && writes_asked == 0, "natively: %u, %u outside", native_w_n, native_w_outside);
+	CHECK(ufs_write(DSU_IMAGE, (S2_WRITE_FIRST - 1) * 4096, b, 4096) == EROFS && native_w_n == 5, "the system part: never");
+}
+
 /* ufs_nw=2: the loader's writes read back natively once the list is in again; the same, different, written over */
 static void
 s2_shadow(void)
@@ -2031,7 +2062,7 @@ main(int argc, char **argv)
 		{ "dsu_through_its_extents", dsu_through_its_extents, 1 }, { "dsu_not_taken", dsu_not_taken, 6 },
 		{ "s2_dry_run", s2_dry_run, 1 }, { "s2_shadow", s2_shadow, 3 }, { "s2_idle_restore", s2_idle_restore, 1 },
 		{ "s2_native_writes", s2_native_writes, 2 }, { "s2_window_refuses", s2_window_refuses, 1 }, { "s2_not_taken", s2_not_taken, 1 },
-		{ "s2_extents_overlap", s2_extents_overlap, 1 }, { "s2_klog", s2_klog, 1 }, { "s2_klog_not_blank", s2_klog_not_blank, 6 },
+		{ "s2_extents_overlap", s2_extents_overlap, 1 }, { "s2_many_extents", s2_many_extents, 1 }, { "s2_klog", s2_klog, 1 }, { "s2_klog_not_blank", s2_klog_not_blank, 6 },
 		{ "s2_own", s2_own, 2 }, { "s2_own_refused", s2_own_refused, 4 },
 		{ "partitions_listed", partitions_listed, 1 }, { "reads_any_alignment", reads_any_alignment, 1 },
 		{ "read_only_by_default", read_only_by_default, 1 }, { "writes_only_past_the_build", writes_only_past_the_build, 1 },

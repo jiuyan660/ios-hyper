@@ -425,6 +425,31 @@ the_dry_runs_question(void)
 	CHECK(commands == 0 && !hc_win_sealed, "nothing sent, nothing set");
 }
 
+/* a table as long as the longest DSU image needs: taken in any order, answered right, one more refused */
+static void
+the_longest_table(void)
+{
+	static struct ufshc_window w[UFSHC_WINDOWS_MAX + 1];
+	const uint32_t n = UFSHC_WINDOWS_MAX;
+
+	for (uint32_t i = 0; i <= n; i++) {
+		w[i].lun = 0;
+		w[i].first = 1000 + (uint64_t)((i * 40503u) % (n + 1)) * 4;     /* (odd steps: each once, in no order) */
+		w[i].blocks = 2;
+	}
+	in_with(1);
+	CHECK(ufshc_windows_check(w, n + 1) != NULL, "one too many");
+	CHECK(ufshc_windows_check(w, n) == NULL, "the most: %s", ufshc_windows_check(w, n));
+	for (uint32_t i = 0; i < n; i++) {
+		if (ufshc_write_check(w, n, 0, w[i].first, 2) != 0 || ufshc_write_check(w, n, 0, w[i].first + 1, 2) != EPERM ||
+		    ufshc_write_check(w, n, 0, w[i].first - 1, 1) != EPERM || ufshc_write_check(w, n, 1, w[i].first, 1) != EPERM) {
+			CHECK(false, "window %u", i);
+			return;
+		}
+	}
+	CHECK(ufshc_windows_set(w, n) == 0 && hc_win_n == n, "set");
+}
+
 /* ---- scenarios: the SMMU -------------------------------------------------------------------------------- */
 
 static _Alignas(65536) uint32_t smmu[0x10000 / 4];      /* global space (2 pages of 4 KB) + context banks */
@@ -544,7 +569,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
 		{ "off_by_default", off_by_default, 1 }, { "windows_once", windows_once, 6 }, { "a_write", a_write, 1 },
 		{ "outside_refused", outside_refused, 1 }, { "a_write_that_fails", a_write_that_fails, 1 },
-		{ "own_keeps_it", own_keeps_it, 1 }, { "sleeps_when_idle", sleeps_when_idle, 7 }, { "the_dry_runs_question", the_dry_runs_question, 1 }, { "smmu_ways", smmu_ways, 10 },
+		{ "own_keeps_it", own_keeps_it, 1 }, { "sleeps_when_idle", sleeps_when_idle, 7 }, { "the_dry_runs_question", the_dry_runs_question, 1 }, { "smmu_ways", smmu_ways, 10 }, { "the_longest_table", the_longest_table, 1 },
 	};
 
 	if (argc < 2) {

@@ -20,6 +20,9 @@ struct ufshc_loader {
 	int (*nudge)(void);                     /* (core8) one plain read asked of the loader's mailbox; NULL: none */
 };
 
+/* the most windows: one for each extent a DSU image may have (ufs.c's UFS_DSU_MAX_EXTENTS), the log window and the wish block */
+#define UFSHC_WINDOWS_MAX   (65536u + 2)
+
 /* (core8 stage 2) a window writes may go to: blocks [first, first + blocks) of 4096 bytes of logical unit lun */
 struct ufshc_window {
 	uint8_t lun;
