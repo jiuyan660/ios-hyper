@@ -123,6 +123,7 @@ ssc_input(uint32_t port, const uint8_t *data, uint32_t length)
 	ssc_last = m;
 	ssc_queued++;
 	lck_mtx_unlock(&ssc_lock);
+	thread_wakeup((event_t)&ssc_queued);    /* (ssc_pump()) */
 }
 
 static struct ssc_msg *
@@ -793,6 +794,26 @@ SYSCTL_INT(_hw_sensors, OID_AUTO, pressure, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOL
 SYSCTL_INT(_hw_sensors, OID_AUTO, temp, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &ssc_temp_mc), 0,
     "the barometer's temperature, thousandths of a degree C: the sensor hub (ssc=3)");
 
+/*
+ * (12-30) The compass (50 samples a second) and its calibration run only while somebody reads hw.sensors.mag (backboardd's
+ * hid_hub.h while a client of its compass has set an interval; libhakios-motion in an app that asks for motion), and
+ * SSC_READ_FOR_US after; what was measured last stands meanwhile. The accelerometer and the gyroscope stay on.
+ */
+#define SSC_READ_FOR_US         10000000ull
+static uint32_t ssc_demand;
+static volatile bool ssc_field_on = true, ssc_field_asked;
+static volatile uint64_t ssc_field_read;
+
+static void
+ssc_read_now(void)
+{
+	ssc_field_read = now_us();
+	if (!ssc_field_on && !ssc_field_asked) {
+		ssc_field_asked = true;
+		thread_wakeup((event_t)&ssc_queued);
+	}
+}
+
 static int
 ssc_sysctl_mag SYSCTL_HANDLER_ARGS
 {
@@ -800,6 +821,7 @@ ssc_sysctl_mag SYSCTL_HANDLER_ARGS
 	char text[112];
 	int32_t m[4], raw[3];
 
+	ssc_read_now();
 	lck_spin_lock(&ssc_shown_lock);
 	memcpy(m, ssc_mag, sizeof(m));
 	memcpy(raw, ssc_mag_raw, sizeof(raw));
@@ -1004,7 +1026,16 @@ ssc_pump(uint32_t ms, volatile bool *done)
 		struct ssc_msg *m = ssc_pop();
 
 		if (m == NULL) {
-			sleep_ms(2);
+			uint64_t now = now_us();
+
+			/* (12-30) until something comes; it looked every 2 ms before. A word's writer wakes it too (ssc_read_now()) */
+			assert_wait_timeout((event_t)&ssc_queued, THREAD_UNINT, now < end ? (uint32_t)MIN(end - now, 500000) + 1 : 1,
+			    NSEC_PER_USEC);
+			if (ssc_first != NULL || (done != NULL && *done)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				(void)thread_block(THREAD_CONTINUE_NULL);
+			}
 			continue;
 		}
 		ssc_handle(m);
@@ -1070,6 +1101,52 @@ ssc_look(void)
 	}
 }
 
+/* the compass and its calibration, on or off (ssc_demand=1) */
+static void
+ssc_field(bool on, uint32_t mag_rate)
+{
+	static uint32_t times;
+
+	for (unsigned index = 80; index < 92; index++) {
+		struct ssc_stream *st = &ssc_streams[index];
+		struct ssc_sensor *sensor = &ssc_found[st->sensor];
+		bool mag = strcmp(st->type, "mag") == 0;
+		uint8_t config[8];
+		struct ssc_pb c = { config, 0, sizeof(config), false };
+
+		if (st->role != SSC_ROLE_DATA || !(mag || strcmp(st->type, "mag_cal") == 0)) {
+			continue;
+		}
+		if (on && mag) {
+			ssc_pb_fixed32(&c, 1, mag_rate);
+		}
+		(void)ssc_request(index, sensor->low, sensor->high, !on ? SSC_MSG_DISABLE : mag ? SSC_MSG_SENSOR_CONFIG :
+		    SSC_MSG_ONCHANGE_CONFIG, config, c.n);
+	}
+	ssc_field_on = on;
+	if (times++ < 12) {
+		ssc_say("ssc: the compass is %s\n", on ? "read: on" : "read by nobody: off");
+	}
+}
+
+/* ssc=3: what comes, handled for so long, and the compass switched as it is read */
+static void
+ssc_serve(uint32_t ms, uint32_t mag_rate)
+{
+	uint64_t end = now_us() + (uint64_t)ms * 1000, now;
+
+	while ((now = now_us()) < end) {
+		ssc_pump((uint32_t)MIN((end - now) / 1000 + 1, 2500), ssc_demand != 0 ? &ssc_field_asked : NULL);
+		if (ssc_demand == 0) {
+			continue;
+		}
+		ssc_field_asked = false;
+		if ((now_us() - ssc_field_read < SSC_READ_FOR_US) != ssc_field_on) {
+			ssc_field(!ssc_field_on, mag_rate);
+		}
+	}
+}
+
 /* ssc=2: 30 s of samples from the first sensor of each of these types */
 static void
 ssc_stream_test(void)
@@ -1090,6 +1167,7 @@ ssc_stream_test(void)
 		{ "mag_cal", 0 },
 	};
 	unsigned started[12], count = 0;
+	uint32_t again = 0;
 	bool have_ttw = false;
 
 	for (unsigned j = 0; j < ssc_found_count; j++) {
@@ -1126,12 +1204,16 @@ ssc_stream_test(void)
 		}
 	}
 	if (ssc_level >= 3) {
-		/* ssc=3: the streams stay on for good; the kept lines said again for ten minutes, then a summary every 5 min */
+		/* ssc=3: the streams stay on for good; the kept lines said again with ssc_again=N, and a summary every 5 min */
 		ssc_say("ssc: %u streams on for iOS (ssc=3)\n", count);
+		/* boot-arg ssc_demand=1: the compass runs only while something reads it (0, the default: always) */
+		(void)PE_parse_boot_argn("ssc_demand", &ssc_demand, sizeof(ssc_demand));
+		/* boot-arg ssc_again=N: the kept lines are said again N times, every 15 s (0, the default: not) */
+		(void)PE_parse_boot_argn("ssc_again", &again, sizeof(again));
 		for (unsigned round = 1;; round++) {
-			ssc_pump(15000, NULL);
-			if (round <= 40) {
-				tell("ssc: AGAIN %u/40 (%u lines):\n", round, ssc_kept_count);
+			ssc_serve(15000, service[2].rate_bits);
+			if (round <= again) {
+				tell("ssc: AGAIN %u/%u (%u lines):\n", round, again, ssc_kept_count);
 				for (unsigned i = 0; i < ssc_kept_count; i++) {
 					tell("%s", ssc_kept[i]);
 				}

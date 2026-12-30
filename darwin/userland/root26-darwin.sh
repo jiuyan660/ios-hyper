@@ -140,8 +140,7 @@ for f in ${EXTRA_BIN:-}; do
 	chmod 755 "$T/bin/$(basename "$f")"
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
-cp "$OBJ/torch_test" "$T/bin/torch_test"
-cp "$OBJ/record_test" "$T/bin/record_test"
+# (2026-12-30) torch_test & record_test are manual dev probes; omitted from default image
 cp "$OBJ/mg_extra" "$T/bin/mg_extra"
 cp "$OBJ/jbsetup" "$T/bin/jbsetup"
 cp "$OBJ/installerd" "$T/bin/installerd"
@@ -236,13 +235,17 @@ if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
 	echo "  Metal: $(ls "$SEED"/*.stage | wc -l) compiled stages from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
+# (2026-12-30) prune dev-only diagnostic probe dylibs not listed in default inject.conf
+for probe in libhakios-gallerytrace.dylib libhakios-trashprobe.dylib libhakios-crashlog.dylib hakios-tweaktest.dylib; do
+	rm -f "$T/lib/$probe"
+done
+[ -n "${LAYERS:-}" ] || rm -f "$T/lib/libhakios-layers.dylib"
+[ -n "${CONSOLE_LOG:-}" ] || rm -f "$T/lib/libhakios-console.dylib"
 # (2026-11-28) the arm64 libraries for the owner's arm64 apps (darwin/userland/opengl27.sh: OpenGL ES + Mesa), kept out of $OBJ (inj26.sh
 # pacstrips every $OBJ/*.dylib, arm64e only)
 [ -d "$OBJ/arm64-apps" ] && cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
 # (11-28) ldid for the installer (external/procursus/build.sh; installerd signs an IPA's Mach-Os: dyld refuses unsigned frameworks)
 [ -f "$OBJ/arm64-bin/ldid" ] && mkdir -p "$T/bin" && cp "$OBJ/arm64-bin/ldid" "$T/bin/ldid" && chmod 755 "$T/bin/ldid"
-# (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
-cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
 # (init reads it back and looks for "Darwin" at its start: one of its checks)
 python3 -c "import plistlib, sys; m = plistlib.load(open(sys.argv[1], 'rb')); print('Darwin with iOS', m['ProductVersion'], m['ProductBuildVersion'], 'user space, HakiOS')" \
@@ -304,7 +307,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-edgeback.dylib SpringBoard
 /hakios/lib/libhakios-sbstyle.dylib SpringBoard
-/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
+/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd

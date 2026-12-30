@@ -21,6 +21,11 @@
  * Anything else stays an undefined instruction (EXC_BAD_INSTRUCTION), as before. The first few
  * emulations of each kind are logged with the process and the address.
  */
+/* (12-29) the setters thread_status.h otherwise gives only with dtrace, the debugger or the tests; its own values */
+#define HAS_ADD_SAVED_STATE_PC  1
+#define HAS_SET_SAVED_STATE_PC  1
+#define HAS_SET_SAVED_STATE_LR  1
+#define HAS_SET_SAVED_STATE_REG 1
 #include <mach/mach_types.h>
 #include <mach/arm/thread_status.h>
 #include <kern/task.h>
