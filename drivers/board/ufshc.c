@@ -1017,7 +1017,7 @@ hc_off(void)
 static volatile uint32_t hc_waiting;            /* slots whose waiters sleep (hc_lock) */
 static uint32_t hc_done;                        /* slots the poller has seen done, not yet collected (hc_lock) */
 static bool hc_poller_asleep;
-static uint32_t hc_spin_us = 40;                /* boot-arg ufs_native_spin */
+static uint32_t hc_spin_us = 120;               /* boot-arg ufs_native_spin */
 static uint64_t hc_sleeps, hc_poller_polls, hc_poller_rounds;
 
 static void
