@@ -193,8 +193,10 @@ struct ramfs_flash {
 	uint64_t             rcache_hits;
 	uint64_t             rcache_misses;
 	uint64_t             rcache_ra_pages;
+	uint64_t             rcache_ra_fail;
 };
 
+static LCK_MTX_DECLARE(ramfs_flash_mount_lock, &ramfs_lck_grp);
 static struct ramfs_mount *ramfs_flash_mount;  /* the one flash mount */
 static TUNABLE(uint32_t, ramfs_flash_secs, "ramfs_flash_secs", 30);
 static TUNABLE(uint32_t, ramfs_rcache_mb, "ramfs_rcache_mb", 64);
@@ -442,12 +444,16 @@ rf_io_raw(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write
 }
 
 /*
- * Cached read of `want` contiguous blocks starting at `blk` into `buf`, with optional
- * read-ahead up to `ra_total` contiguous blocks (capped at RF_RA_PAGES) on cache miss.
+ * Cached read of `want` contiguous blocks starting at `blk` into `buf`.
+ * When `populate_cache` is true, cache misses populate rcache and may read ahead up to
+ * RF_RA_PAGES beyond `chunk` (capped at RF_READ_BATCH). When false (e.g. executable
+ * pagein), cache hits are served from rcache but misses bypass cache insertion and RA so
+ * large one-shot code streams do not thrash hot data pages.
  * Never holds rcache_lock across device I/O.
  */
 static int
-rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want, uint64_t ra_total)
+rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want, uint64_t ra_total,
+    bool populate_cache)
 {
 	uint8_t *dst = (uint8_t *)buf;
 
@@ -457,7 +463,7 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 	if (blk >= f->nblocks || want > f->nblocks - blk) {
 		return EINVAL;
 	}
-	if (ra_total < want) {
+	if (!populate_cache || ra_total < want) {
 		ra_total = want;
 	}
 	if (ra_total > f->nblocks - blk) {
@@ -496,11 +502,12 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 		lck_mtx_unlock(&f->rcache_lock);
 
 		if (misses > 0) {
-			/* On small reads with contiguous blocks ahead, fetch up to RF_RA_PAGES in 1 UFS request */
-			uint64_t ra_end = MIN(ra_total, (uint64_t)RF_RA_PAGES);
+			/* On populating reads with contiguous blocks ahead, append up to RF_RA_PAGES (capped at RF_READ_BATCH) */
+			uint64_t ra_limit = MIN((uint64_t)RF_READ_BATCH, chunk + (uint64_t)RF_RA_PAGES);
+			uint64_t ra_end = MIN(ra_total, ra_limit);
 			bool did_ra = false;
 
-			if (want <= chunk && ra_end > chunk && first_miss < chunk) {
+			if (populate_cache && want <= chunk && ra_end > chunk && first_miss < chunk) {
 				uint64_t fetch_n = ra_end - first_miss;
 				uint8_t *tmp = kalloc_data((size_t)(fetch_n * RF_BSIZE), Z_NOWAIT);
 
@@ -526,6 +533,8 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 					lck_mtx_unlock(&f->rcache_lock);
 					kfree_data(tmp, (size_t)(fetch_n * RF_BSIZE));
 					did_ra = true;
+				} else {
+					__atomic_fetch_add(&f->rcache_ra_fail, 1, __ATOMIC_RELAXED);
 				}
 			}
 			if (!did_ra) {
@@ -547,12 +556,14 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 					if (err != 0) {
 						return err;
 					}
-					lck_mtx_lock(&f->rcache_lock);
-					for (uint64_t j = 0; j < mn; j++) {
-						rf_rcache_put_locked(f, blk + ms + j,
-						    dst + (size_t)((ms + j) * RF_BSIZE));
+					if (populate_cache) {
+						lck_mtx_lock(&f->rcache_lock);
+						for (uint64_t j = 0; j < mn; j++) {
+							rf_rcache_put_locked(f, blk + ms + j,
+							    dst + (size_t)((ms + j) * RF_BSIZE));
+						}
+						lck_mtx_unlock(&f->rcache_lock);
 					}
-					lck_mtx_unlock(&f->rcache_lock);
 				}
 			}
 		}
@@ -572,7 +583,13 @@ rf_io_n(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write)
 		rf_rcache_inval(f, blk, n);
 		return rf_io_raw(f, blk, buf, n, true);
 	}
-	return rf_read_cached_ra(f, blk, buf, n, n);
+	return rf_read_cached_ra(f, blk, buf, n, n, true);
+}
+
+static int
+rf_read_nocache(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n)
+{
+	return rf_read_cached_ra(f, blk, buf, n, n, false);
 }
 
 static int
@@ -1310,21 +1327,26 @@ ramfs_flash_sysctl_rcache(__unused struct sysctl_oid *oidp, __unused void *arg1,
 {
 	char line[160];
 
+	lck_mtx_lock(&ramfs_flash_mount_lock);
 	if (ramfs_flash_mount == NULL || ramfs_flash_mount->rm_flash == NULL) {
+		lck_mtx_unlock(&ramfs_flash_mount_lock);
 		strlcpy(line, "none", sizeof(line));
 	} else {
 		struct ramfs_flash *f = ramfs_flash_mount->rm_flash;
-		uint64_t hits = 0, misses = 0, ra = 0;
+		uint32_t pages = f->rcache_n;
+		uint64_t hits = 0, misses = 0, ra = 0, ra_fail = 0;
 
-		if (f->rcache_n > 0) {
+		if (pages > 0) {
 			lck_mtx_lock(&f->rcache_lock);
 			hits = f->rcache_hits;
 			misses = f->rcache_misses;
 			ra = f->rcache_ra_pages;
 			lck_mtx_unlock(&f->rcache_lock);
+			ra_fail = __atomic_load_n(&f->rcache_ra_fail, __ATOMIC_RELAXED);
 		}
-		snprintf(line, sizeof(line), "pages=%u hits=%llu misses=%llu ra_pages=%llu",
-		    f->rcache_n, hits, misses, ra);
+		lck_mtx_unlock(&ramfs_flash_mount_lock);
+		snprintf(line, sizeof(line), "pages=%u hits=%llu misses=%llu ra_pages=%llu ra_fail=%llu",
+		    pages, hits, misses, ra, ra_fail);
 	}
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
@@ -1899,8 +1921,10 @@ ramfs_flash_open(struct ramfs_mount *rm, const char *kind)
 		printf("ramfs-flash: device %s: a new store (%llu blocks of %u KB)\n", kind, f->nblocks, RF_BSIZE / 1024);
 		rm->rm_dirty = true;            /* (the first commit makes it) */
 	}
-	ramfs_flash_mount = rm;
 	rf_rcache_init(f);
+	lck_mtx_lock(&ramfs_flash_mount_lock);
+	ramfs_flash_mount = rm;
+	lck_mtx_unlock(&ramfs_flash_mount_lock);
 	/* the whole storage iOS is given, as its Capacity (drivers/iokit/GenericARMPE.cpp) */
 	(void)hakios_disk0_publish((f->nblocks + f->shown_extra) * RF_BSIZE);
 	{
@@ -1929,7 +1953,9 @@ ramfs_flash_close(struct ramfs_mount *rm)
 	}
 	(void)ramfs_flash_commit_locked(rm, "unmount");
 	lck_mtx_unlock(&rm->rm_lock);
+	lck_mtx_lock(&ramfs_flash_mount_lock);
 	ramfs_flash_mount = NULL;
+	lck_mtx_unlock(&ramfs_flash_mount_lock);
 }
 
 static void
