@@ -740,6 +740,8 @@ ipcc_arrived(__unused void *context, uint32_t intid)
 	if (!any && ++ipcc_irqs_empty >= IPCC_IRQS_EMPTY_MOST) {
 		ipcc_irq_on = false;
 		gic_v3_spi_mask(intid);
+		printf("ipcc: %u empty interrupts: masking %u, falling back to polling\n",
+		    ipcc_irqs_empty, intid);
 	}
 }
 
@@ -798,6 +800,9 @@ doorbells(void)
 {
 	doorbell.glink += hakios_ipcc_taken(IPCC_LPASS, IPCC_GLINK);
 	doorbell.smp2p += hakios_ipcc_taken(IPCC_LPASS, IPCC_SMP2P);
+	if (hakios_ipcc_wakes(IPCC_LPASS)) {
+		return;
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -4731,7 +4736,8 @@ spk_sink(const int16_t *frames, uint32_t count)
 	spk_in.burst_frames += count;
 	spk_last_write_us = now;
 	if (sound) {
-		bool first = now - spk_last_sound_us > 1000000;
+		uint64_t prev_sound = spk_last_sound_us;
+		bool first = prev_sound == 0 || (now > prev_sound && now - prev_sound > 1000000);
 
 		spk_last_sound_us = now;
 		if (first) {
@@ -5033,14 +5039,15 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 	last_us = now_us();
 	last_frames = spk_ios_frames;
 	while (!spk_stopping) {
-		uint64_t now = now_us(), sounded = spk_last_sound_us;
+		uint64_t sounded = spk_last_sound_us, now = now_us();
+		uint64_t since_sound = (sounded != 0 && now > sounded) ? now - sounded : 0;
 		uint32_t extra_now, generation_now;
 		bool muted_now;
 
 		while (play_in_flight() < 4) {
 			uint32_t flight = play_in_flight();
-			uint64_t wrote = spk_last_write_us;
-			bool active = wrote != 0 && now_us() - wrote < SPK_ACTIVE_US;
+			uint64_t wrote = spk_last_write_us, now_w = now_us();
+			bool active = wrote != 0 && (now_w <= wrote || now_w - wrote < SPK_ACTIVE_US);
 
 			if (spk_hold && active && spk_head - spk_tail < 960 && flight > SPK_LOW_IN_FLIGHT) {
 				break;          /* the DSP has enough for now: this period is filled once iOS's next cycle is in */
@@ -5083,14 +5090,14 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (busy) {
 			/* one thing at a time for the amplifiers */
-		} else if (!on && !given_up && !muted && playing.amps && sounded != 0 && now - sounded < 100000) {
+		} else if (!on && !given_up && !muted && playing.amps && sounded != 0 && since_sound < 100000) {
 			/* (the amplifiers were held in reset when they last stopped: set up again, then on) */
 			starts++;
 			on = true;
 			volume_due = false;
 			spk_amp_ask(SPK_AMP_START, -(int32_t)MIN(below + extra, 800u), starts > 1);
 			busy = true;
-		} else if (on && (muted || now - sounded > SPK_QUIET_BEFORE_OFF_US)) {
+		} else if (on && (muted || (sounded != 0 && since_sound > SPK_QUIET_BEFORE_OFF_US))) {
 			if (!muted && done0_us != 0) {
 				spk_stats(" (the last before the amplifiers go off)", &last_us, &last_frames, &last_done, &last_done_us,
 				    done0, done0_us);
@@ -5104,7 +5111,7 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 			spk_amp_ask(SPK_AMP_VOLUME, -(int32_t)MIN(below + extra, 800u), false);
 			busy = true;
 		}
-		if (!on && !busy && (sounded == 0 || now - sounded > SPK_QUIET_BEFORE_OFF_US)) {
+		if (!on && !busy && (sounded == 0 || since_sound > SPK_QUIET_BEFORE_OFF_US)) {
 			/* (12-30) a silence: the DSP has 80 ms of it, one look in 20 ms keeps it fed; the first sound ends the wait */
 			assert_wait_timeout((event_t)(uintptr_t)&spk_last_sound_us, THREAD_UNINT, 20, NSEC_PER_MSEC);
 			if (spk_last_sound_us != sounded) {

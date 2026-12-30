@@ -186,6 +186,7 @@ step_jb() {
 }
 
 step_system() {
+	[ "${JB:-}" = "0" ] || step_jb
 	# (WORK=: mkimage26.py's own tree, which it deletes first -- never this script's WORK, which ios-hyper.conf may export)
 	WORK=$IOS/image-tree LAUNCHDAEMONS=$IOS/jobs26 METAL=1 MODEM_FW=$PHONE/fw-system BOARD=$BOARD FACEID_V165=$EXT/faceid/Vision.framework \
 		SYSTEM_EXTRA=$OBJ/system-extra python3 "$REPO/darwin/tools/mkimage26.py" --prune --metal "$OUT/system27.apfs"

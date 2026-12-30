@@ -762,6 +762,9 @@ doorbells(void)
 {
 	doorbell.glink += hakios_ipcc_taken(IPCC_MPSS, IPCC_GLINK);
 	doorbell.smp2p += hakios_ipcc_taken(IPCC_MPSS, IPCC_SMP2P);
+	if (hakios_ipcc_wakes(IPCC_MPSS)) {
+		return;
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 

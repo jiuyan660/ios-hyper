@@ -290,8 +290,18 @@ def xfields(fields):
 class Volume:
     def __init__(self, index, name, root, compress, when, spool=None, plain=()):
         self.spool = spool              # where compressed resource forks wait to be written (a file)
-        self.plain_dirs = tuple(d.strip('/') + '/' for d in plain)
-        self.plain_files = frozenset(d.strip('/') for d in plain)
+        plain_dirs, plain_files = [], []
+        for p in plain:
+            s = p.strip('/')
+            node = root
+            for part in s.split('/'):
+                node = node.children.get(part) if node is not None else None
+            if node is not None and not stat.S_ISDIR(node.mode):
+                plain_files.append(s)
+            else:
+                plain_dirs.append(s + '/')
+        self.plain_dirs = tuple(plain_dirs)
+        self.plain_files = frozenset(plain_files)
         self.index = index
         self.name = name
         self.root = root
