@@ -303,6 +303,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-edgeback.dylib SpringBoard
+/hakios/lib/libhakios-clock.dylib SpringBoard chronod /Applications/
 /hakios/lib/libhakios-sbstyle.dylib SpringBoard
 /hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
 /hakios/lib/libhakios-app.dylib Sileo
@@ -385,6 +386,7 @@ fi
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 [ -f "$OBJ/libNativeAdrenoMetalV2.dylib" ] && cp "$OBJ/libNativeAdrenoMetalV2.dylib" "$T/lib/libNativeAdrenoMetalV2.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+[ -f "$T/lib/libhakios-clock.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-clock.dylib"
 [ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
 [ -f "$T/lib/libhakios-weather-xr.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-weather-xr.dylib"
 # (2026-12-22) Fast zip.Store / extract-dir unfairplay & ipatool overrides in /hakios/bin (preferred by installerd without reflashing DSU)

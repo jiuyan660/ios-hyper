@@ -260,6 +260,9 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib -I"$RN/../include" -I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
 	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m" "$RN/../components/edgeback/edge_tools.m"
+# Swift's timers at the phone's own clock (24 MHz is a constant in them: components/clock/swift_clock.c)
+$DYN -Wall -Wextra -dynamiclib -install_name /hakios/lib/libhakios-clock.dylib -o "$O/libhakios-clock.dylib" \
+	"$RN/../components/clock/swift_clock.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dylib -I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
 	-o "$O/libhakios-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m"
