@@ -875,29 +875,64 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
     uint16_t *temp_dk, uint16_t *rm_mah, uint16_t *fcc_mah, uint16_t *cycles,
     uint16_t *soh_pct, uint16_t *dc_mah, const char **fail_why);
 
+static struct {
+	bool     valid;
+	uint64_t ts_ns;
+	int      vbat_mv;
+	int      ibat_ma;
+	int      temp_c;
+} bq_live_cache;
+
 bool
 hakios_bq_live(int *vbat_mv, int *ibat_ma, int *temp_c)
 {
-	uint16_t rsoc = 0, mv = 0, tdk = 0, rm = 0, fcc = 0, cyc = 0;
-	int16_t ma = 0;
-	const char *why = NULL;
+	struct i2c_gpio bus = { .sda = BQ27Z561_SDA, .scl = BQ27Z561_SCL };
+	uint64_t now_ns = 0;
+	uint16_t mv = 0, raw_curr = 0, tdk = 2981;
+	bool ok = false;
 
-	if (!bq27z561_read_state(&rsoc, &mv, &ma, &tdk, &rm, &fcc, &cyc, NULL, NULL, &why)) {
-		return false;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	lck_mtx_lock(&a94000_lock);
+	if (bq_live_cache.valid && now_ns >= bq_live_cache.ts_ns &&
+	    (now_ns - bq_live_cache.ts_ns) < 1500ULL * NSEC_PER_MSEC) {
+		if (vbat_mv != NULL) {
+			*vbat_mv = bq_live_cache.vbat_mv;
+		}
+		if (ibat_ma != NULL) {
+			*ibat_ma = bq_live_cache.ibat_ma;
+		}
+		if (temp_c != NULL) {
+			*temp_c = bq_live_cache.temp_c;
+		}
+		lck_mtx_unlock(&a94000_lock);
+		return true;
 	}
-	if (mv < 2500 || mv > 5000 || tdk < 2200 || tdk > 3600) {
-		return false;
+	if (i2c_take_recover(&bus, "bq27z561@55")) {
+		if (i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_VOLT, &mv) &&
+		    i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_CURR, &raw_curr)) {
+			(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, &tdk);
+			ok = (mv >= 2500 && mv <= 5000 && tdk >= 2200 && tdk <= 3600);
+		}
+		i2c_gpio_give_back(&bus);
 	}
-	if (vbat_mv != NULL) {
-		*vbat_mv = (int)mv;
+	if (ok) {
+		bq_live_cache.valid = true;
+		bq_live_cache.ts_ns = now_ns;
+		bq_live_cache.vbat_mv = (int)mv;
+		bq_live_cache.ibat_ma = (int)(int16_t)raw_curr;
+		bq_live_cache.temp_c = ((int)tdk - 2731) / 10;
+		if (vbat_mv != NULL) {
+			*vbat_mv = bq_live_cache.vbat_mv;
+		}
+		if (ibat_ma != NULL) {
+			*ibat_ma = bq_live_cache.ibat_ma;
+		}
+		if (temp_c != NULL) {
+			*temp_c = bq_live_cache.temp_c;
+		}
 	}
-	if (ibat_ma != NULL) {
-		*ibat_ma = (int)ma;
-	}
-	if (temp_c != NULL) {
-		*temp_c = ((int)tdk - 2731) / 10;
-	}
-	return true;
+	lck_mtx_unlock(&a94000_lock);
+	return ok;
 }
 
 bool
@@ -1103,6 +1138,16 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 	}
 read:
 	i2c_gpio_give_back(&bus);
+	if (*volt_mv >= 2500 && *volt_mv <= 5000 && *temp_dk >= 2200 && *temp_dk <= 3600) {
+		uint64_t now_ns = 0;
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		bq_live_cache.valid = true;
+		bq_live_cache.ts_ns = now_ns;
+		bq_live_cache.vbat_mv = (int)*volt_mv;
+		bq_live_cache.ibat_ma = (int)(int16_t)raw_curr;
+		bq_live_cache.temp_c = ((int)*temp_dk - 2731) / 10;
+	}
 	lck_mtx_unlock(&a94000_lock);
 
 	*curr_ma = (int16_t)raw_curr;
