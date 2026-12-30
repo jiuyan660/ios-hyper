@@ -888,13 +888,13 @@ hakios_bq_live(int *vbat_mv, int *ibat_ma, int *temp_c)
 {
 	struct i2c_gpio bus = { .sda = BQ27Z561_SDA, .scl = BQ27Z561_SCL };
 	uint64_t now_ns = 0;
-	uint16_t mv = 0, raw_curr = 0, tdk = 2981;
+	uint16_t mv = 0, raw_curr = 0, tdk = 0;
 	bool ok = false;
 
-	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	lck_mtx_lock(&a94000_lock);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	if (bq_live_cache.valid && now_ns >= bq_live_cache.ts_ns &&
-	    (now_ns - bq_live_cache.ts_ns) < 1500ULL * NSEC_PER_MSEC) {
+	    (now_ns - bq_live_cache.ts_ns) < 500ULL * NSEC_PER_MSEC) {
 		if (vbat_mv != NULL) {
 			*vbat_mv = bq_live_cache.vbat_mv;
 		}
@@ -909,13 +909,14 @@ hakios_bq_live(int *vbat_mv, int *ibat_ma, int *temp_c)
 	}
 	if (i2c_take_recover(&bus, "bq27z561@55")) {
 		if (i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_VOLT, &mv) &&
-		    i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_CURR, &raw_curr)) {
-			(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, &tdk);
+		    i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_CURR, &raw_curr) &&
+		    i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, &tdk)) {
 			ok = (mv >= 2500 && mv <= 5000 && tdk >= 2200 && tdk <= 3600);
 		}
 		i2c_gpio_give_back(&bus);
 	}
 	if (ok) {
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 		bq_live_cache.valid = true;
 		bq_live_cache.ts_ns = now_ns;
 		bq_live_cache.vbat_mv = (int)mv;
@@ -1111,7 +1112,7 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 	if (dc_mah != NULL) {
 		*dc_mah = 0;
 	}
-	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, temp_dk);
+	bool temp_ok = i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, temp_dk);
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_RM, rm_mah);
 	if (slow.left > 0 && soh_pct != NULL && dc_mah != NULL) {
 		slow.left--;
@@ -1138,7 +1139,7 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 	}
 read:
 	i2c_gpio_give_back(&bus);
-	if (*volt_mv >= 2500 && *volt_mv <= 5000 && *temp_dk >= 2200 && *temp_dk <= 3600) {
+	if (temp_ok && *volt_mv >= 2500 && *volt_mv <= 5000 && *temp_dk >= 2200 && *temp_dk <= 3600) {
 		uint64_t now_ns = 0;
 
 		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
