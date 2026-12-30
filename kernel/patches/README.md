@@ -16,6 +16,9 @@ a comment beside it in the code. This page is the map.
 - The firehose and pthread kernel libraries are linked from the build's own SDK; objects made outside
   the tree can be linked in (`HAKIOS_OBJECTS`).
 - An xnu-internal DriverKit test with no published `iig` output is left out.
+- Apple's checks and statistics for its own developers are left out of the development configuration: `mach_assert`,
+  `proc_ref_debug`, `iokitstats`, `iotracking`, `config_dtrace`, `lock_stats`, `config_iotrace` and
+  `config_debug_syscall_rejection`.
 
 ## 0002-platform-arm64: a generic arm64 machine
 
@@ -60,6 +63,9 @@ a comment beside it in the code. This page is the map.
 - No kext and no dext is ever loaded (`libkern/c++/OSKext.cpp`): backtraces that name the kexts in them
   (trap telemetry) work with no kext summaries, and there is no IOKit daemon to wait for, so the
   registry becomes quiet once matching is done.
+- SHA-256 with the processor's own instructions where it has them (`osfmk/corecrypto/`): every page of a signed
+  program is hashed when it is first read. `sha_plain=1` keeps the C code, to compare.
+- `memcmp` and `bcmp` take sixteen bytes at a step (`osfmk/device/subrs.c`).
 
 ## 0005-vm: the shared region and the dyld pager
 
