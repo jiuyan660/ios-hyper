@@ -1054,7 +1054,7 @@ index b6b8ba7e2..0e5fe64b5 100644
     va_list ap;
     va_start(ap, msg);
 diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
-index e5eb1346f..04ab0d5c4 100644
+index e5eb134..120198d 100644
 --- a/src/vulkan/runtime/vk_sync.c
 +++ b/src/vulkan/runtime/vk_sync.c
 @@ -411,9 +411,11 @@ __vk_sync_wait_many(struct vk_device *device,
@@ -1071,26 +1071,16 @@ index e5eb1346f..04ab0d5c4 100644
           for (uint32_t i = 0; i < wait_count; i++) {
              VkResult result = __vk_sync_wait(device, waits[i].sync,
                                               waits[i].wait_value,
-@@ -422,9 +424,20 @@ __vk_sync_wait_many(struct vk_device *device,
+@@ -422,9 +424,10 @@ __vk_sync_wait_many(struct vk_device *device,
              if (result != VK_TIMEOUT)
                 return result;
           }
 -      } while (os_time_get_nano() < abs_timeout_ns);
 -
 -      return VK_TIMEOUT;
-+         /* The pause is a wait for the first of them, which ends it at once
-+          * when that one is done (on Darwin by the GPU's interrupt); the
-+          * others are looked at again after about a millisecond.
-+          */
-+         const uint64_t now = os_time_get_nano();
-+         if (now >= abs_timeout_ns)
++         if (os_time_get_nano() >= abs_timeout_ns)
 +            return VK_TIMEOUT;
-+         VkResult result = __vk_sync_wait(device, waits[0].sync,
-+                                          waits[0].wait_value,
-+                                          wait_flags & ~VK_SYNC_WAIT_ANY,
-+                                          MIN2(now + 500000, abs_timeout_ns));
-+         if (result != VK_TIMEOUT)
-+            return result;
++         os_time_sleep(100);
 +      }
     } else {
        for (uint32_t i = 0; i < wait_count; i++) {
@@ -2601,10 +2591,10 @@ index 000000000..548321cc7
 +}
 diff --git a/src/freedreno/vulkan/tu_knl_darwin_redwood.h b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
 new file mode 100644
-index 000000000..d4d7456fc
+index 000000000..02882a0b2
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,596 @@
 +/*
 + * dada (Xiaomi 15, Adreno 830, iOS 26): the NativeAdreno ABI carried over the kernel's RedwoodGPU service, which speaks Linux's msm DRM
 + * interface as IOKit calls (selector = the ioctl's low byte; the structures as Linux's; a buffer's CPU mapping is the client memory of
@@ -3129,9 +3119,7 @@ index 000000000..d4d7456fc
 +       * CLOCK_MONOTONIC deadline was always in the kernel's past (g2vk2: "until 28.278769 s, asked for at 80.051689 s: over before it
 +       * began"), so every wait returned at once and Turnip spun. */
 +      uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-+      /* The kernel counts whole milliseconds, a part of one as none: a wait of less than one would be over at once. */
-+      uint64_t wait_ns = w->timeout_ns == 0 || w->timeout_ns > UINT64_MAX / 2 ? w->timeout_ns : w->timeout_ns + 999999;
-+      uint64_t deadline = wait_ns > UINT64_MAX - now ? UINT64_MAX / 2 : now + wait_ns;
++      uint64_t deadline = w->timeout_ns > UINT64_MAX - now ? UINT64_MAX / 2 : now + w->timeout_ns;
 +      struct drm_msm_wait_fence req = {.fence = (uint32_t)w->fence, .queueid = rw.queue};
 +      req.timeout.tv_sec = (int64_t)(deadline / 1000000000ull);
 +      req.timeout.tv_nsec = (int64_t)(deadline % 1000000000ull);

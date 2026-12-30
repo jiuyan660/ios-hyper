@@ -194,14 +194,7 @@ step_boot() {
 	if [[ " ${BOOT_ARGS_EXTRA:-} " != *" metal_nm="* ]]; then
 		nm_arg=" metal_nm=1"
 	fi
-	local irq_arg=""
-	for kv in gpu_irq=1 ipcc_irq=1 ssc_demand=1; do
-		local k="${kv%%=*}="
-		if [[ " ${BOOT_ARGS_EXTRA:-} " != *" ${k}"* ]]; then
-			irq_arg="$irq_arg $kv"
-		fi
-	done
-	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1$power_arg$rails_arg$nm_arg$irq_arg ${BOOT_ARGS_EXTRA:-}"
+	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1$power_arg$rails_arg$nm_arg ${BOOT_ARGS_EXTRA:-}"
 	[ ${#line} -le 500 ] || die "the boot line is ${#line} characters: the loader refuses more than ~525"
 	python3 "$REPO/tools/ios-hyper/mkbase.py" --mu "$MU" --fd "$B/SILICIUM_UEFI.fd" --dtb "$PHONE/uefi/popsicle.dtb" \
 		--payload "$B/payload.bin" -o "$B/base.img"

@@ -74,7 +74,6 @@ uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
 bool hakios_gpu_recover(void);
-void *hakios_gpu_done_event(void);     /* (board/adreno_gen8.c; NULL: nothing wakes a wait) */
 uint64_t hakios_gpu_stuck_ms(void);     /* (board/adreno_gen8.c; 0 on every other board) */
 void hakios_gpu_stop(void);
 
@@ -250,7 +249,6 @@ gpuRefusalSaid(void)
                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_STUCK_MS            3000            /* work in hand and none of it done for so long: the core has stopped, however short the waits */
-#define GPU_LOOK_US             1000            /* the same with the GPU's interrupt, which ends the wait before */
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
@@ -423,19 +421,8 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		if (mach_absolute_time() - began >= patience || gGPUReported) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
-		if (event_t event = (event_t) hakios_gpu_done_event()) {
-			/* (asked once more after the wait is set up: an interrupt from here on ends it) */
-			assert_wait_timeout(event, THREAD_UNINT, GPU_LOOK_US, NSEC_PER_USEC);
-			if (hakios_gpu_done(fence)) {
-				clear_wait(current_thread(), THREAD_AWAKENED);
-				continue;
-			}
-			IOLockUnlock(gGPULock);
-			thread_block(THREAD_CONTINUE_NULL);
-		} else {
-			IOLockUnlock(gGPULock);
-			delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
-		}
+		IOLockUnlock(gGPULock);
+		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
 		IOLockLock(gGPULock);
 	}
 	/*

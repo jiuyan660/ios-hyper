@@ -70,166 +70,6 @@ diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
  		OSKextLoadedKextSummary * summary;
  
  		summary = gLoadedKextSummaries->summaries + i;
-diff --git a/osfmk/corecrypto/ccsha256_ltc_compress.c b/osfmk/corecrypto/ccsha256_ltc_compress.c
---- a/osfmk/corecrypto/ccsha256_ltc_compress.c
-+++ b/osfmk/corecrypto/ccsha256_ltc_compress.c
-@@ -78,9 +78,64 @@
-     d += t0;                                        \
-     h = t0 + t1;
- 
-+#if defined(__arm64__) && KERNEL
-+#include "sha256_armv8.h"
-+#include <pexpert/pexpert.h>
-+
-+static void sha256_plain_compress(ccdigest_state_t state, size_t nblocks, const void *in);
-+
-+/* 0 not looked at yet, 1 the processor's instructions, 2 the C code. The instructions are taken when the processor says
-+ * it has them and they give what the C code gives for one block. */
-+static int sha256_way;
-+
-+static int
-+sha256_choose(void)
-+{
-+	static const uint8_t block[64] = { 'i', 'o', 's', 0x80, [20] = 0x5a, [41] = 0xff, [63] = 24 };
-+	uint32_t a[8], b[8];
-+	uint64_t isar0;
-+	int way = 2, plain = 0;
-+
-+	__asm__ volatile ("mrs %0, ID_AA64ISAR0_EL1" : "=r" (isar0));
-+	(void)PE_parse_boot_argn("sha_plain", &plain, sizeof(plain));   /* 1: the C code, to compare */
-+	if (((isar0 >> 12) & 0xf) != 0 && !plain) {
-+		for (int i = 0; i < 8; i++) {
-+			a[i] = b[i] = 0x6a09e667u * (uint32_t)(2 * i + 1);
-+		}
-+		sha256_plain_compress((ccdigest_state_t)a, 1, block);
-+		sha256_armv8_compress(b, 1, block);
-+		way = 1;
-+		for (int i = 0; i < 8; i++) {
-+			if (a[i] != b[i]) {
-+				way = 2;
-+			}
-+		}
-+	}
-+	__atomic_store_n(&sha256_way, way, __ATOMIC_RELAXED);
-+	return way;
-+}
-+
-+void
-+ccsha256_ltc_compress(ccdigest_state_t state, size_t nblocks, const void *in)
-+{
-+	int way = __atomic_load_n(&sha256_way, __ATOMIC_RELAXED);
-+
-+	if ((way != 0 ? way : sha256_choose()) == 1) {
-+		sha256_armv8_compress(ccdigest_u32(state), nblocks, in);
-+	} else {
-+		sha256_plain_compress(state, nblocks, in);
-+	}
-+}
-+#endif
-+
- // compress 512-bits
-+#if defined(__arm64__) && KERNEL
-+static void
-+sha256_plain_compress(ccdigest_state_t state, size_t nblocks, const void *in)
-+#else
- void
- ccsha256_ltc_compress(ccdigest_state_t state, size_t nblocks, const void *in)
-+#endif
- {
- 	uint32_t W[64], t0, t1;
- 	uint32_t S[8];
-diff --git a/osfmk/device/subrs.c b/osfmk/device/subrs.c
---- a/osfmk/device/subrs.c
-+++ b/osfmk/device/subrs.c
-@@ -173,33 +173,49 @@ static_assert(__arch_memset, "architecture must provide memset");
- 
- #endif /* KERNEL */
- 
--#ifndef __arch_bcmp
--int
--bcmp_impl(const void *pa, const void *pb, size_t len)
-+/* memcmp, sixteen and then eight bytes at a step; it reads nothing outside the n bytes. What it gives is what the byte
-+ * loop gives: the difference of the first two bytes that differ. */
-+static inline __attribute__((always_inline)) uint64_t
-+memcmp_load(const unsigned char *p)
- {
--	const char *a = (const char *)pa;
--	const char *b = (const char *)pb;
-+	uint64_t v;
- 
--	if (len == 0) {
--		return 0;
--	}
-+	__builtin_memcpy(&v, p, sizeof(v));
-+	return v;
-+}
-+
-+static inline __attribute__((always_inline)) int
-+memcmp_words(const void *s1, const void *s2, size_t n)
-+{
-+	const unsigned char *a = s1, *b = s2;
-+	uint64_t x;
- 
--	do{
--		if (*a++ != *b++) {
-+	for (; n >= 16; a += 16, b += 16, n -= 16) {
-+		if (((memcmp_load(a) ^ memcmp_load(b)) | (memcmp_load(a + 8) ^ memcmp_load(b + 8))) != 0) {
- 			break;
- 		}
--	} while (--len);
--
--	/*
--	 * Check for the overflow case but continue to handle the non-overflow
--	 * case the same way just in case someone is using the return value
--	 * as more than zero/non-zero
--	 */
--	if ((len & 0xFFFFFFFF00000000ULL) && !(len & 0x00000000FFFFFFFFULL)) {
--		return ~0;
--	} else {
--		return (int)len;
- 	}
-+	for (; n >= 8; a += 8, b += 8, n -= 8) {
-+		x = memcmp_load(a) ^ memcmp_load(b);
-+		if (x != 0) {
-+			unsigned at = (unsigned)__builtin_ctzll(x) >> 3;        /* (little endian: the lowest byte is the first) */
-+
-+			return a[at] - b[at];
-+		}
-+	}
-+	for (; n != 0; a++, b++, n--) {
-+		if (*a != *b) {
-+			return *a - *b;
-+		}
-+	}
-+	return 0;
-+}
-+
-+#ifndef __arch_bcmp
-+int
-+bcmp_impl(const void *pa, const void *pb, size_t len)
-+{
-+	return memcmp_words(pa, pb, len) != 0;
- }
- #endif /* __arch_bcmp */
- 
-@@ -208,16 +224,7 @@ MARK_AS_HIBERNATE_TEXT
- int
- memcmp_impl(const void *s1, const void *s2, size_t n)
- {
--	if (n != 0) {
--		const unsigned char *p1 = s1, *p2 = s2;
--
--		do {
--			if (*p1++ != *p2++) {
--				return *--p1 - *--p2;
--			}
--		} while (--n != 0);
--	}
--	return 0;
-+	return memcmp_words(s1, s2, n);
- }
- #endif /* __arch_memcmp */
- 
 diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
 --- a/osfmk/ipc/ipc_kmsg.c
 +++ b/osfmk/ipc/ipc_kmsg.c
@@ -357,24 +197,6 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  ipc_sec_policy_config_t*
  ipc_sec_policy_config_get(ipc_sec_policy_t p)
  {
-diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
---- a/osfmk/ipc/ipc_port.h
-+++ b/osfmk/ipc/ipc_port.h
-@@ -200,11 +200,11 @@ struct ipc_port {
- 	uint32_t                        ip_made_pid;    /* for debugging */
- #endif  /* MACH_ASSERT */
- };
--#if DEVELOPMENT || DEBUG
-+#if MACH_ASSERT
- xnu_static_assert_struct_size(struct ipc_port, 160);
--#else /* DEVELOPMENT || DEBUG */
-+#else /* MACH_ASSERT */
- xnu_static_assert_struct_size(struct ipc_port, 144);
--#endif /* DEVELOPMENT || DEBUG */
-+#endif /* MACH_ASSERT */
- 
- 
- static inline bool
 diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
 --- a/osfmk/ipc/mach_port.c
 +++ b/osfmk/ipc/mach_port.c
@@ -501,26 +323,6 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
  	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
  		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
  	} else {
-@@ -2242,6 +2282,8 @@ STARTUP(TUNABLES, STARTUP_RANK_LAST, kern_feature_override_init);
- #if MACH_ASSERT
- STATIC_IF_KEY_DEFINE_TRUE(mach_assert);
- STATIC_IF_KEY_DEFINE_TRUE(lck_rw_debug);
-+#else   /* (IOKit is built with its asserts either way) */
-+STATIC_IF_KEY_DEFINE_TRUE(mach_assert);
- #endif
- 
- #if SCHED_HYGIENE_DEBUG
-@@ -2283,6 +2325,10 @@ kern_feature_override_apply(const char *args)
- 	if (kf_ovrd & KF_MACH_ASSERT_OVRD) {
- 		static_if_key_disable(mach_assert);
- 	}
-+#else
-+	if (lck_rw_assert_disable) {
-+		static_if_key_disable(mach_assert);
-+	}
- #endif /* MACH_ASSERT */
- #if SCHED_HYGIENE_DEBUG
- 	if ((int64_t)static_if_boot_arg_uint64(args, "wdt", 0) != -1) {
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
@@ -1343,26 +1145,6 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  uint64_t
  thread_last_run_time(thread_t th)
  {
-@@ -4294,6 +4324,9 @@ dtrace_get_thread_inprobe(thread_t thread)
- 		return 0;
- 	}
- }
-+#endif /* CONFIG_DTRACE */
-+
-+#if CONFIG_DTRACE || DEVELOPMENT        /* (a kernel without dtrace: task_ref.c and kern_sysctl.c use these two) */
- 
- vm_offset_t
- thread_get_kernel_stack(thread_t thread)
-@@ -4319,6 +4352,9 @@ thread_get_block_hint(thread_t thread)
- {
- 	return (uint32_t)thread->block_hint;
- }
-+#endif /* CONFIG_DTRACE || DEVELOPMENT */
-+
-+#if CONFIG_DTRACE
- 
- #if CONFIG_KCOV
- kcov_thread_data_t *
 diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
 --- a/osfmk/kern/thread_group.c
 +++ b/osfmk/kern/thread_group.c
@@ -1531,26 +1313,3 @@ diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
  #endif
  
  __enum_closed_decl(zm_len_t, uint16_t, {
-@@ -10394,7 +10400,11 @@ zone_leaks(const char * zoneName, uint32_t nameLen, leak_site_proc proc)
- 
- 	zone_unlock(zone);
- 
-+#if CONFIG_DTRACE       /* (the scan is IOKit tracking's; build-lean.sh leaves both out) */
- 	zone_leaks_scan(array, count, (uint32_t)zone_elem_outer_size(zone), &found);
-+#else
-+	found = 0;
-+#endif
- 	assert(found <= count);
- 
- 	for (idx = 0; idx < count; idx++) {
-diff --git a/osfmk/mach/arm/thread_status.h b/osfmk/mach/arm/thread_status.h
---- a/osfmk/mach/arm/thread_status.h
-+++ b/osfmk/mach/arm/thread_status.h
-@@ -337,6 +337,7 @@ typedef _STRUCT_ARM_LEGACY_DEBUG_STATE arm_debug_state_t;
- 
- #if CONFIG_XNUPOST
- #define HAS_ADD_SAVED_STATE_PC          1
-+#define HAS_MASK_SAVED_STATE_CPSR       1
- #define HAS_SET_SAVED_STATE_PC          1
- #define HAS_SET_SAVED_STATE_CPSR        1
- #endif /* CONFIG_DTRACE */

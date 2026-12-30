@@ -202,10 +202,7 @@ hub_thread(__unused void *arg)
 			prox_sent = prox;
 			prox_at = now;
 		}
-		/* (12-30) iOS sets an interval while it wants the compass (25 ms), and 0 after: with none set nobody listens, and the
-		 * kernel switches the magnetometer off while nobody reads it (ssc_demand=1) */
-		if (hub_compass.service != NULL && hub_wanted(&hub_compass) && hub_compass.said > 0 &&
-		    hub_kernel_text("hw.sensors.mag", text, sizeof(text))) {
+		if (hub_compass.service != NULL && hub_wanted(&hub_compass) && hub_kernel_text("hw.sensors.mag", text, sizeof(text))) {
 			int m[4];
 
 			if (sscanf(text, "%d %d %d %d", &m[0], &m[1], &m[2], &m[3]) == 4 && (m[0] | m[1] | m[2]) != 0) {

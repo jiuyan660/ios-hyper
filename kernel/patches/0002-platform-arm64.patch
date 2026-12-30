@@ -2102,65 +2102,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -261,6 +261,7 @@ static void gc_reset_tabs(void);
- static void gc_reset_vt100(void);
- static void gc_scroll_down(int num, unsigned int top, unsigned int bottom);
- static void gc_scroll_up(int num, unsigned int top, unsigned int bottom);
-+static unsigned int gc_scroll_lines(void);
- static void gc_set_tab_stop(unsigned int column, boolean_t enabled);
- static void gc_show_cursor(unsigned int xx, unsigned int yy);
- static void gc_update_color(int color, boolean_t fore);
-@@ -633,8 +634,7 @@ gc_putc_esc(unsigned char ch)
- 	case 'D':               /* Line feed		 */
- 	case 'E':
- 		if (gc_y >= gc_scrreg_bottom - 1) {
--			gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
--			gc_y = gc_scrreg_bottom - 1;
-+			gc_y = gc_scrreg_bottom - gc_scroll_lines();
- 		} else {
- 			gc_y++;
- 		}
-@@ -888,8 +888,7 @@ gc_putc_normal(unsigned char ch)
- 	case 0x0c:
- 	case '\n':              /* Line feed		 */
- 		if (gc_y >= gc_scrreg_bottom - 1) {
--			gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
--			gc_y = gc_scrreg_bottom - 1;
-+			gc_y = gc_scrreg_bottom - gc_scroll_lines();
- 		} else {
- 			gc_y++;
- 		}
-@@ -917,8 +916,7 @@ gc_putc_normal(unsigned char ch)
- 			if (gc_hanging_cursor) {
- 				gc_x = 0;
- 				if (gc_y >= gc_scrreg_bottom - 1) {
--					gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
--					gc_y = gc_scrreg_bottom - 1;
-+					gc_y = gc_scrreg_bottom - gc_scroll_lines();
- 				} else {
- 					gc_y++;
- 				}
-@@ -1102,6 +1100,19 @@ gc_scroll_down(int num, unsigned int top, unsigned int bottom)
- 	}
- }
- 
-+/*
-+ * The screen is full: make room, eight lines at a time (every scroll paints nearly all of a large screen again, by the
-+ * processor, and a start writes hundreds of lines). Gives the lines made free.
-+ */
-+static unsigned int
-+gc_scroll_lines(void)
-+{
-+	unsigned int rows = gc_scrreg_bottom - gc_scrreg_top, lines = rows >= 32 ? 8 : 1;
-+
-+	gc_scroll_up((int)lines, gc_scrreg_top, gc_scrreg_bottom);
-+	return lines;
-+}
-+
- static void
- gc_scroll_up(int num, unsigned int top, unsigned int bottom)
- {
-@@ -2793,6 +2804,8 @@ vc_initialize(__unused struct vc_info * vinfo_p)
+@@ -2793,6 +2793,8 @@ vc_initialize(__unused struct vc_info * vinfo_p)
  	}
  }
  
@@ -2169,7 +2111,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  void
  initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  {
-@@ -2801,6 +2814,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2801,6 +2803,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  	boolean_t graphics_now;
  	uint32_t delay;
  
@@ -2177,7 +2119,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  	if (boot_vinfo) {
  		struct vc_info new_vinfo = vinfo;
  		boolean_t makeMapping = FALSE;
-@@ -2847,6 +2861,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2847,6 +2850,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  #ifndef __LP64__
  			new_vinfo.v_physaddr |= (((uint64_t) boot_vinfo->v_baseAddrHigh) << 32);
  #endif
@@ -2185,7 +2127,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			kprintf("initialize_screen: b=%08llX, w=%08X, h=%08X, r=%08X, d=%08X\n",                  /* (BRINGUP) */
  			    new_vinfo.v_physaddr, new_vinfo.v_width, new_vinfo.v_height, new_vinfo.v_rowbytes, new_vinfo.v_type);       /* (BRINGUP) */
  		}
-@@ -2860,8 +2875,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2860,8 +2864,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_acquired = TRUE;
  		} else {
  			if (makeMapping) {
@@ -2199,7 +2141,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  				 * Framebuffers would normally use VM_WIMG_RT, which
  				 * io_map doesn't support.  However this buffer is set up
  				 * by the bootloader and doesn't require D$ cleaning, so
-@@ -2877,7 +2896,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2877,7 +2885,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  				} else {
  					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
  				}
@@ -2209,7 +2151,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			}
  			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
  		}
-@@ -2927,6 +2948,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2927,6 +2937,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_ops.show_cursor  = vc_reverse_cursor;
  			gc_ops.update_color = vc_update_color;
  			gc_initialize(&vinfo);
