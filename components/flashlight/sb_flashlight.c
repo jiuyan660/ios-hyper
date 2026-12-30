@@ -41,7 +41,7 @@ fl_say(const char *format, ...)
 	int n = snprintf(line, sizeof(line), "flashlight: ");
 	va_list ap;
 
-	if (said++ > 80) {
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) > 80) {
 		return;
 	}
 	va_start(ap, format);

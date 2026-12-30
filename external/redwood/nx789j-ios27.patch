@@ -650,7 +650,7 @@ index 3bb50b8..eb4fada 100644
  		cnt += rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
  		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
  		if (g_is_appstored) {
-@@ -10437,6 +10593,451 @@ hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autorele
+@@ -10437,6 +10593,458 @@ hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autorele
  	return ok;
  }
  
@@ -965,6 +965,7 @@ index 3bb50b8..eb4fada 100644
 +	NSString *tagStr = [NSString stringWithUTF8String:(tag != NULL ? tag : "Acct")];
 +	NSString *detStr = [NSString stringWithUTF8String:(detail != NULL ? detail : "")];
 +	rw_bool_err_cb_t origCopy = [origComp copy];
++	BOOL onMain = [NSThread isMainThread];
 +	__block int32_t fired = 0;
 +
 +	if (timeoutSec > 0) {
@@ -974,7 +975,13 @@ index 3bb50b8..eb4fada 100644
 +				int64_t dt = rw_monotonic_ms() - t0;
 +				rw_signout_log("[%s] %s%s TIMEOUT (%lldms) -> override YES",
 +				    g_proc, tagStr.UTF8String, detStr.UTF8String, (long long)dt);
-+				origCopy(YES, nil);
++				if (onMain) {
++					dispatch_async(dispatch_get_main_queue(), ^{
++						origCopy(YES, nil);
++					});
++				} else {
++					origCopy(YES, nil);
++				}
 +			}
 +		});
 +	}
@@ -1102,7 +1109,7 @@ index 3bb50b8..eb4fada 100644
  /*
   * Phase B: Prevent Settings "Signing in..." 180s hang on IDSSignInController
   * when iMessage/FaceTime APNs registration is unavailable during zero-VM login.
-@@ -11407,8 +12008,19 @@ install_anisette_hooks(void)
+@@ -11407,8 +12015,19 @@ install_anisette_hooks(void)
  	static bool done_aa_ff = false;
  	static bool done_aaui_ff = false;
  	static bool done_aaui_so_ui = false;
@@ -1122,7 +1129,7 @@ index 3bb50b8..eb4fada 100644
  	static bool done_acd_renew_diag = false;
  	static bool done_aa_fu_diag = false;
  
-@@ -11595,6 +12207,70 @@ install_anisette_hooks(void)
+@@ -11595,6 +12214,70 @@ install_anisette_hooks(void)
  				rw_record_boot_hooks(RW_GRP_AA, 1);
  			}
  		}
@@ -1193,7 +1200,7 @@ index 3bb50b8..eb4fada 100644
  		if (g_is_preferences && !done_ids_signin && objc_getClass("IDSSignInController") != Nil) {
  			done_ids_signin = true;
  			int icnt = 0;
-@@ -11623,6 +12299,33 @@ install_anisette_hooks(void)
+@@ -11623,6 +12306,33 @@ install_anisette_hooks(void)
  			rw_record_boot_hooks(RW_GRP_AA, 1);
  		}
  	}
@@ -1227,7 +1234,7 @@ index 3bb50b8..eb4fada 100644
  	if (rw_proc_wants_icloud_identity_align(g_proc) && !g_is_cloudd) {
  		if (!done_aa_base_req && objc_getClass("AARequest") != Nil) {
  			done_aa_base_req = true;
-@@ -15508,15 +16211,29 @@ rw_cloudd_maybe_normalize_persona_ns(id maybe_str, NSUInteger *type_out, const c
+@@ -15508,15 +16218,29 @@ rw_cloudd_maybe_normalize_persona_ns(id maybe_str, NSUInteger *type_out, const c
  	return [NSString stringWithUTF8String:norm_buf];
  }
  
@@ -1262,7 +1269,7 @@ index 3bb50b8..eb4fada 100644
  }
  
  /* Hook 2: -[CKPersona initWithIdentifier:type:] (23G90 CloudKit 0x188ad56d8, ARC init ABI) */
-@@ -15784,6 +16501,8 @@ install_cloudd_compat_hooks(void)
+@@ -15784,6 +16508,8 @@ install_cloudd_compat_hooks(void)
  	if (objc_getClass("CKPersona") != Nil) {
  		cnt += rw_hook_method("CKPersona", "personaWithIdentifier:error:", true,
  		    (IMP)hook_ckp_with_id_err, (IMP *)&orig_ckp_with_id_err) ? 1 : 0;
