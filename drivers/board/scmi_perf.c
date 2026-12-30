@@ -654,8 +654,8 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			if (busiest >= jump) {
 				want = cap;
 			}
-			/* 2026-12-30: 300 ms touch-boost floor for both main (>=2.2 GHz) and prime (>=2.6 GHz) clusters so unlock/app-launch animations never start at 883-1113 MHz */
-			if (!screen_off && scmi_power_save != 0 && &hakios_touch_boost_last != NULL) {
+			/* 2026-12-31: 300 ms touch-boost floor for main cluster only (>=2.4 GHz); let prime scale by real load to avoid 2s thermal trip & 12s prime parking */
+			if (!prime && !screen_off && scmi_power_save != 0 && &hakios_touch_boost_last != NULL) {
 				uint64_t tb = __atomic_load_n(&hakios_touch_boost_last, __ATOMIC_ACQUIRE);
 
 				if (tb != 0 && now > tb) {
@@ -663,7 +663,7 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 
 					absolutetime_to_nanoseconds(now - tb, &age_ns);
 					if (age_ns < 300000000ull) {
-						uint32_t boost_lvl = govern_level_under(d, prime ? 2600000 : 2200000);
+						uint32_t boost_lvl = govern_level_under(d, 2400000);
 
 						if (boost_lvl < scmi_found[d]) {
 							boost_lvl = scmi_found[d];
