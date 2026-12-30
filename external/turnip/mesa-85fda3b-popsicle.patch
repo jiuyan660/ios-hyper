@@ -3191,3 +3191,21 @@ index 000000000..02882a0b2
 +   rw.queue = 0;
 +   return true;
 +}
+diff --git a/src/freedreno/ir3/ir3_postsched.c b/src/freedreno/ir3/ir3_postsched.c
+index a817deafc..a46230178 100644
+--- a/src/freedreno/ir3/ir3_postsched.c
++++ b/src/freedreno/ir3/ir3_postsched.c
+@@ -752,8 +752,12 @@ sched_block(struct ir3_postsched_ctx *ctx, struct ir3_block *block)
+ 
+    while (!list_is_empty(&ctx->unscheduled_list)) {
+       struct ir3_instruction *instr = choose_instr(ctx);
++      if (unlikely(!instr)) {
++         instr = list_first_entry(&ctx->unscheduled_list,
++                                  struct ir3_instruction, node);
++      }
+ 
+-      unsigned delay = node_delay(ctx, instr->data);
++      unsigned delay = instr->data ? node_delay(ctx, instr->data) : 0;
+       d("delay=%u", delay);
+ 
+       assert(delay <= 6);

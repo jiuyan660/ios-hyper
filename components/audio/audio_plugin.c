@@ -280,8 +280,9 @@ static pthread_mutex_t volume_lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* /dev/hakios-audio */
 static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
-static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
+static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off (atomic: checked from IO thread) */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
+static bool volume_applied_ok;          /* last volume ioctl succeeded; retries same value if false */
 static uint32_t codec_decim = 1u;       /* OBJECT_CODEC decimation: 1 = 48 kHz, 2 = 24 kHz, 3 = 16 kHz */
 #define CODEC_CFG_ACTION_DECIM  1ULL
 
@@ -513,18 +514,19 @@ db_to_scalar(Float32 db)
 	return !(scalar > 0) ? 0 : scalar > 1 ? 1 : scalar;
 }
 
-/* The volume, to the kernel. With volume_lock held. */
-static void
+/* The volume, to the kernel. With volume_lock held. Returns true on success. */
+static bool
 volume_to_kernel(Float32 level)
 {
 	struct hakios_audio_volume v = { (uint32_t)lround(-scalar_to_db(level) * 8), level <= 0 };
 
 	if (sink < 0 || ioctl(sink, HAKIOS_AUDIO_SET_VOLUME, &v) < 0) {
 		say("hakios: audio: the volume %.3f could not be given to the kernel (%s)\n", level, strerror(errno));
-		return;
+		return false;
 	}
 	say("hakios: audio: the volume is %.3f: %s%.1f dB under the loudest\n", level, v.muted ? "silence, " : "",
 	    v.below / 8.0);
+	return true;
 }
 
 /* The device with this object number, or the one this stream belongs to; NULL = neither. */
@@ -1065,7 +1067,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 	} else {
 		switch (selector) {
 		case kAudioStreamPropertyIsActive:
-			WORD(!inactive[object]);
+			WORD(!__atomic_load_n(&inactive[object], __ATOMIC_ACQUIRE));
 			break;
 		case kAudioStreamPropertyDirection:
 			WORD(object == d->input);
@@ -1274,11 +1276,14 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		    !(wanted > 0) ? 0 : wanted > 1 ? 1 : wanted;
 		pthread_mutex_lock(&volume_lock);
 		pthread_mutex_lock(&lock);
+		bool changed_val = (volume != wanted);
 		volume = wanted;
 		pthread_mutex_unlock(&lock);
-		volume_to_kernel(wanted);
+		if (changed_val || !volume_applied_ok) {
+			volume_applied_ok = volume_to_kernel(wanted);
+		}
 		pthread_mutex_unlock(&volume_lock);
-		if (host != NULL) {
+		if (changed_val && host != NULL) {
 			host->PropertiesChanged(host, OBJECT_SPEAKER_VOLUME, 2, changed);
 		}
 		return 0;
@@ -1315,7 +1320,7 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 			return kAudioHardwareBadPropertySizeError;
 		}
 		pthread_mutex_lock(&lock);
-		inactive[object] = *(const UInt32 *)data == 0;
+		__atomic_store_n(&inactive[object], *(const UInt32 *)data == 0, __ATOMIC_RELEASE);
 		pthread_mutex_unlock(&lock);
 		return 0;
 	}
@@ -1908,6 +1913,12 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 
 	if (d == NULL) {
 		return kAudioHardwareBadObjectError;
+	}
+	if (stream <= OBJECT_LAST && __atomic_load_n(&inactive[stream], __ATOMIC_ACQUIRE)) {
+		if (operation == kAudioServerPlugInIOOperationReadInput && buffer != NULL) {
+			memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
+		}
+		return 0;
 	}
 	if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_CODEC_INPUT) {
 		codec_read(buffer, frames);
