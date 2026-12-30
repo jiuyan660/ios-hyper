@@ -68,6 +68,7 @@ int hakios_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write);
 #define RF_DEV_VBLK     0
 #define RF_DEV_UFS      1
 #define RF_BATCH        64                      /* pages a commit writes in one request, at most (1 MB) */
+#define RF_READ_BATCH   64                      /* pages a batched flash read fetches at most (1 MB) */
 
 struct rf_ent {
 	struct ramfs_node *node;
@@ -167,6 +168,8 @@ struct ramfs_flash {
 	void       *mbuf;               /* the stream's block being written or read */
 	uint64_t    errors;
 	uint64_t    commits;
+	uint32_t    rf_readers;         /* concurrent flash reads holding no rm_lock (under rm_lock) */
+	bool        rf_committing;      /* commit waiting/running: blocks new flash reads (under rm_lock) */
 	bool        stop, stopped;
 	int         chan;
 };
@@ -190,10 +193,11 @@ rf_io_n(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write)
 		error = hakios_vblk_rw(f->base + blk * RF_BSIZE, buf, (size_t)(n * RF_BSIZE), write);
 	}
 	if (error) {
-		f->errors++;
-		if ((f->errors & (f->errors - 1)) == 0) {
+		uint64_t err_n = __atomic_fetch_add(&f->errors, 1, __ATOMIC_RELAXED) + 1;
+
+		if ((err_n & (err_n - 1)) == 0) {
 			printf("ramfs-flash: %s of block %llu failed: %d (%llu errors)\n", write ? "write" : "read", blk,
-			    error, f->errors);
+			    error, err_n);
 		}
 	}
 	return error;
@@ -689,8 +693,18 @@ ramfs_flash_commit_locked(struct ramfs_mount *rm, const char *why)
 	bool full;
 	int error = 0;
 
-	if (f == NULL || (!rm->rm_dirty && rm->rm_fdirty == 0)) {
+	if (f == NULL) {
 		return 0;
+	}
+	while (f->rf_committing) {
+		(void)msleep(&f->rf_committing, &rm->rm_lock, PRIBIO, "ramfs-fc-wait", NULL);
+	}
+	if (!rm->rm_dirty && rm->rm_fdirty == 0) {
+		return 0;
+	}
+	f->rf_committing = true;
+	while (f->rf_readers > 0) {
+		(void)msleep(&f->rf_readers, &rm->rm_lock, PRIBIO, "ramfs-fc-rdr", NULL);
 	}
 	full = rf_full_wanted(f, why);
 
@@ -810,6 +824,8 @@ ramfs_flash_commit_locked(struct ramfs_mount *rm, const char *why)
 		}
 		rf_recount(f);
 		printf("ramfs-flash: commit (%s) FAILED: %d -- generation %llu stands\n", why, error, f->gen);
+		f->rf_committing = false;
+		wakeup(&f->rf_committing);
 		return error;
 	}
 
@@ -852,6 +868,8 @@ ramfs_flash_commit_locked(struct ramfs_mount *rm, const char *why)
 	printf("ramfs-flash: commit %llu (%s, %s): %llu pages (writes %llu ms), %llu nodes, %llu KB of tree in %llu blocks, "
 	    "%llu ms; %llu of %llu blocks used\n", f->gen, why, full ? "full" : "delta", pages, io_ns / 1000000, nodes,
 	    s.bytes / 1024, s.count, ns / 1000000, f->used, f->nblocks);
+	f->rf_committing = false;
+	wakeup(&f->rf_committing);
 	return 0;
 }
 

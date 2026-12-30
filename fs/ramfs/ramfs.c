@@ -1569,6 +1569,31 @@ ramfs_setattr(struct vnop_setattr_args *ap)
 	return 0;
 }
 
+/*
+ * Count contiguous flash-backed pages starting at slot index (up to max_pages).
+ * Caller holds rm->rm_lock.
+ */
+static uint64_t
+ramfs_flash_run_len(struct ramfs_node *node, uint64_t index, uint64_t max_pages, uint64_t *first_blk_out)
+{
+	uint64_t *blks, first, run = 1;
+
+	if (node->rn_mount->rm_flash == NULL || index >= node->rn_nslots || node->rn_pages[index] != NULL) {
+		return 0;
+	}
+	blks = RAMFS_BLKS(node);
+	first = blks[index];
+	if (first == 0) {
+		return 0;
+	}
+	while (run < max_pages && index + run < node->rn_nslots && node->rn_pages[index + run] == NULL &&
+	    blks[index + run] == first + run) {
+		run++;
+	}
+	*first_blk_out = first;
+	return run;
+}
+
 static int
 ramfs_read(struct vnop_read_args *ap)
 {
@@ -1576,7 +1601,9 @@ ramfs_read(struct vnop_read_args *ap)
 	struct uio *uio = ap->a_uio;
 	struct ramfs_node *node = RAMFS_NODE(vp);
 	struct ramfs_mount *rm = node->rn_mount;
+	struct ramfs_flash *f = rm->rm_flash;
 	char *bounce;
+	size_t buf_pages = 1;
 	int error = 0;
 
 	if (node->rn_type == VDIR) {
@@ -1587,23 +1614,114 @@ ramfs_read(struct vnop_read_args *ap)
 	}
 	ramfs_sync_mapping(vp, node);
 
-	bounce = kalloc_data(PAGE_SIZE, Z_WAITOK | Z_NOFAIL);
+	if (f != NULL && (uint64_t)uio_resid(uio) > PAGE_SIZE) {
+		uint64_t start_off = (uint64_t)uio_offset(uio);
+		uint64_t span = (uint64_t)uio_resid(uio) + (start_off & PAGE_MASK);
+		uint64_t want = (span + PAGE_MASK) / PAGE_SIZE;
+
+		buf_pages = (size_t)MIN(want, 32ull);   /* up to 512 KB per batched flash read */
+		if (buf_pages < 1) {
+			buf_pages = 1;
+		}
+	}
+	bounce = kalloc_data(buf_pages * PAGE_SIZE, Z_WAITOK | Z_NOFAIL);
 	while (uio_resid(uio) > 0 && !error) {
 		uint64_t off = (uint64_t)uio_offset(uio);
-		size_t len;
+		uint64_t index = off / PAGE_SIZE;
+		uint64_t first_blk = 0, run = 0;
+		size_t page_off = (size_t)(off & PAGE_MASK);
+		size_t take;
 
 		lck_mtx_lock(&rm->rm_lock);
 		if (off >= node->rn_size) {
 			lck_mtx_unlock(&rm->rm_lock);
 			break;
 		}
-		len = MIN((size_t)MIN((uint64_t)uio_resid(uio), node->rn_size - off), PAGE_SIZE - (size_t)(off & PAGE_MASK));
-		ramfs_fetch(node, off, bounce, len);
-		lck_mtx_unlock(&rm->rm_lock);
+		if (f != NULL && buf_pages > 0 && ((uintptr_t)bounce & PAGE_MASK) == 0 &&
+		    index < node->rn_nslots && node->rn_pages[index] == NULL && RAMFS_BLKS(node)[index] != 0) {
+			uint64_t rem_bytes, max_pages;
 
-		error = uiomove(bounce, (int)len, uio);
+			while (f->rf_committing) {
+				(void)msleep(&f->rf_committing, &rm->rm_lock, PRIBIO, "ramfs-rd-fc", NULL);
+			}
+			if (off >= node->rn_size) {
+				lck_mtx_unlock(&rm->rm_lock);
+				break;
+			}
+			if (index < node->rn_nslots && node->rn_pages[index] == NULL && RAMFS_BLKS(node)[index] != 0) {
+				rem_bytes = MIN((uint64_t)uio_resid(uio), node->rn_size - off);
+				max_pages = MIN((uint64_t)buf_pages, (rem_bytes + page_off + PAGE_MASK) / PAGE_SIZE);
+				if (max_pages < 1) {
+					max_pages = 1;
+				}
+				run = ramfs_flash_run_len(node, index, max_pages, &first_blk);
+			}
+		}
+		if (run > 0) {
+			int r;
+
+			f->rf_readers++;
+			lck_mtx_unlock(&rm->rm_lock);
+
+			r = rf_io_n(f, first_blk, bounce, run, false);
+
+			lck_mtx_lock(&rm->rm_lock);
+			if (off >= node->rn_size) {
+				if (--f->rf_readers == 0 && f->rf_committing) {
+					wakeup(&f->rf_readers);
+				}
+				lck_mtx_unlock(&rm->rm_lock);
+				break;
+			}
+			/* Revalidate against concurrent writes/truncates while rm_lock was dropped. */
+			for (uint64_t k = 0; k < run; k++) {
+				uint64_t cur_off = (index + k) * PAGE_SIZE;
+				uint64_t cur_idx = index + k;
+				void *dst = bounce + (size_t)(k * PAGE_SIZE);
+				size_t plen;
+
+				if (cur_off >= node->rn_size) {
+					break;
+				}
+				plen = (size_t)MIN((uint64_t)PAGE_SIZE, node->rn_size - cur_off);
+				if (cur_idx < node->rn_nslots && node->rn_pages[cur_idx] != NULL) {
+					memcpy(dst, node->rn_pages[cur_idx], plen);
+				} else if (cur_idx >= node->rn_nslots || RAMFS_BLKS(node)[cur_idx] != first_blk + k) {
+					if (cur_idx < node->rn_nslots && RAMFS_BLKS(node)[cur_idx] != 0) {
+						if (rf_io(f, RAMFS_BLKS(node)[cur_idx], dst, false) != 0) {
+							bzero(dst, PAGE_SIZE);
+						}
+					} else {
+						bzero(dst, PAGE_SIZE);
+					}
+				} else if (r != 0) {
+					bzero(dst, PAGE_SIZE);
+				}
+			}
+			if (--f->rf_readers == 0 && f->rf_committing) {
+				wakeup(&f->rf_readers);
+			}
+			take = (size_t)MIN((uint64_t)uio_resid(uio),
+			    MIN(run * PAGE_SIZE - page_off, node->rn_size - off));
+			lck_mtx_unlock(&rm->rm_lock);
+
+			error = uiomove(bounce + page_off, (int)take, uio);
+		} else {
+			take = (size_t)MIN((uint64_t)MIN((uint64_t)uio_resid(uio), node->rn_size - off),
+			    PAGE_SIZE - page_off);
+			if (index < node->rn_nslots && node->rn_pages[index] != NULL) {
+				memcpy(bounce, (char *)node->rn_pages[index] + page_off, take);
+			} else if (f != NULL && index < node->rn_nslots && RAMFS_BLKS(node)[index] != 0) {
+				ramfs_flash_fetch(rm, RAMFS_BLKS(node)[index], off, bounce, take);
+			} else {
+				bzero(bounce, take);
+			}
+			lck_mtx_unlock(&rm->rm_lock);
+
+			error = uiomove(bounce, (int)take, uio);
+		}
 	}
-	kfree_data(bounce, PAGE_SIZE);
+	kfree_data(bounce, buf_pages * PAGE_SIZE);
 	return error;
 }
 
@@ -1947,15 +2065,100 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 	}
 	addr += ap->a_pl_offset;
 
-	lck_mtx_lock(&rm->rm_lock);
-	for (upl_size_t done = 0; done < size && off + done < node->rn_size; done += PAGE_SIZE) {
-		size_t len = (size_t)MIN((uint64_t)PAGE_SIZE, node->rn_size - (off + done));
+	{
+		struct ramfs_flash *f = rm->rm_flash;
+		upl_size_t done = 0;
 
-		ramfs_fetch(node, off + done, (void *)(addr + done), len);
-		bzero((void *)(addr + done + len), PAGE_SIZE - len);
-		valid = done + PAGE_SIZE;
+		while (done < size) {
+			uint64_t cur_off = off + done;
+			uint64_t index = cur_off / PAGE_SIZE;
+			uint64_t first_blk = 0, run = 0;
+
+			lck_mtx_lock(&rm->rm_lock);
+			if (cur_off >= node->rn_size) {
+				lck_mtx_unlock(&rm->rm_lock);
+				break;
+			}
+			if (f != NULL && (((uintptr_t)(addr + done)) & PAGE_MASK) == 0 &&
+			    index < node->rn_nslots && node->rn_pages[index] == NULL && RAMFS_BLKS(node)[index] != 0) {
+				while (f->rf_committing) {
+					(void)msleep(&f->rf_committing, &rm->rm_lock, PRIBIO, "ramfs-pi-fc", NULL);
+				}
+				if (cur_off >= node->rn_size) {
+					lck_mtx_unlock(&rm->rm_lock);
+					break;
+				}
+				if (index < node->rn_nslots && node->rn_pages[index] == NULL &&
+				    RAMFS_BLKS(node)[index] != 0) {
+					uint64_t file_pages = (node->rn_size - cur_off + PAGE_MASK) / PAGE_SIZE;
+					uint64_t req_pages = (uint64_t)(size - done) / PAGE_SIZE;
+					uint64_t max_pages = MIN((uint64_t)RF_READ_BATCH, MIN(req_pages, file_pages));
+
+					if (max_pages > 0) {
+						run = ramfs_flash_run_len(node, index, max_pages, &first_blk);
+					}
+				}
+			}
+			if (run > 0) {
+				int r;
+				bool truncated = false;
+
+				f->rf_readers++;
+				lck_mtx_unlock(&rm->rm_lock);
+
+				r = rf_io_n(f, first_blk, (void *)(addr + done), run, false);
+
+				lck_mtx_lock(&rm->rm_lock);
+				for (uint64_t k = 0; k < run; k++) {
+					uint64_t p_off = cur_off + k * PAGE_SIZE;
+					uint64_t p_idx = index + k;
+					void *dst = (void *)(addr + done + k * PAGE_SIZE);
+					size_t len;
+
+					if (p_off >= node->rn_size) {
+						truncated = true;
+						break;
+					}
+					len = (size_t)MIN((uint64_t)PAGE_SIZE, node->rn_size - p_off);
+					if (p_idx < node->rn_nslots && node->rn_pages[p_idx] != NULL) {
+						memcpy(dst, node->rn_pages[p_idx], len);
+					} else if (p_idx >= node->rn_nslots || RAMFS_BLKS(node)[p_idx] != first_blk + k) {
+						if (p_idx < node->rn_nslots && RAMFS_BLKS(node)[p_idx] != 0) {
+							if (rf_io(f, RAMFS_BLKS(node)[p_idx], dst, false) != 0) {
+								bzero(dst, PAGE_SIZE);
+							}
+						} else {
+							bzero(dst, PAGE_SIZE);
+						}
+					} else if (r != 0) {
+						bzero(dst, PAGE_SIZE);
+					}
+					if (len < PAGE_SIZE) {
+						bzero((char *)dst + len, PAGE_SIZE - len);
+					}
+					valid = done + (upl_size_t)((k + 1) * PAGE_SIZE);
+				}
+				if (--f->rf_readers == 0 && f->rf_committing) {
+					wakeup(&f->rf_readers);
+				}
+				lck_mtx_unlock(&rm->rm_lock);
+				if (truncated) {
+					break;
+				}
+				done += (upl_size_t)(run * PAGE_SIZE);
+			} else {
+				size_t len = (size_t)MIN((uint64_t)PAGE_SIZE, node->rn_size - cur_off);
+
+				ramfs_fetch(node, cur_off, (void *)(addr + done), len);
+				if (len < PAGE_SIZE) {
+					bzero((void *)(addr + done + len), PAGE_SIZE - len);
+				}
+				valid = done + PAGE_SIZE;
+				lck_mtx_unlock(&rm->rm_lock);
+				done += PAGE_SIZE;
+			}
+		}
 	}
-	lck_mtx_unlock(&rm->rm_lock);
 	ubc_upl_unmap(upl);
 
 	if (commit) {
