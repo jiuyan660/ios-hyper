@@ -692,13 +692,32 @@ def main():
     system_extra()
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty .lproj directories '
           f'(languages: {" ".join(sorted(sel().kept_languages() or ["all"]))}), cache from {CACHE}')
-    subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
-    if os.path.getsize(out[0]) > 0xffffffff:
+    plain_args = []
+    if METAL:
+        dyld_plain_max = int(os.environ.get('DYLD_PLAIN_MAX', '50'))
+        if dyld_plain_max > 0:
+            for name in sorted(os.listdir(CACHE)):
+                if name.endswith(('.symbols', '.atlas')):
+                    continue
+                if name == 'dyld_shared_cache_arm64e' or '.77.' in name:
+                    plain_args += ['--plain', f'{CACHE_DIR}/{name}']
+                else:
+                    parts = name.split('.')
+                    if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) <= dyld_plain_max:
+                        plain_args += ['--plain', f'{CACHE_DIR}/{name}']
+            print(f'mkimage26: keeping {len(plain_args) // 2} hot dyld subcaches uncompressed (--plain, DYLD_PLAIN_MAX={dyld_plain_max})')
+    subprocess.run([sys.executable, APFS, '-z', *plain_args, '-o', out[0], 'System=' + WORK], check=True)
+    out_sz = os.path.getsize(out[0])
+    dsu_limit = 2042368 * 4096
+    if out_sz >= dsu_limit:
+        raise SystemExit(f'mkimage26: {out[0]} ({out_sz} bytes = {out_sz / 1024**3:.3f} GiB) reaches DSU var boundary '
+                         f'({dsu_limit} bytes = {dsu_limit / 1024**3:.3f} GiB); lower DYLD_PLAIN_MAX and rebuild')
+    if out_sz > 0xffffffff:
         if not METAL:
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
         # (--metal: an image for the flash, which has no such limit)
-        print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '
-              'past what one fastboot download takes into RAM')
+        print(f'mkimage26: {out_sz / 1e9:.2f} GB ({out_sz / 1024**3:.3f} GiB / 7.791 GiB DSU cap): '
+              'for the flash only (update-system.py / install-system.sh)')
 
 
 if __name__ == '__main__':
