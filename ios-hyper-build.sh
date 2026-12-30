@@ -183,7 +183,7 @@ step_boot() {
 	esac
 	local power_arg=""
 	if [ "${ENABLE_POWERLOG:-1}" = "1" ] && [[ " ${BOOT_ARGS_EXTRA:-} " != *" exec_deny="* ]]; then
-		power_arg=" exec_deny="
+		power_arg=" exec_deny=fmflocatord"
 	fi
 	local rails_arg=""
 	if [[ " ${BOOT_ARGS_EXTRA:-} " != *" pcie_rails="* ]]; then
