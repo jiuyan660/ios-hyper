@@ -246,7 +246,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
 --- a/osfmk/vm/vm_object.c
 +++ b/osfmk/vm/vm_object.c
-@@ -6928,7 +6928,12 @@ unsigned int preheat_max_bytes = (1024 * 512);
+@@ -6928,4 +6928,9 @@ unsigned int preheat_max_bytes = (1024 * 512);
  #else /* !XNU_TARGET_OS_OSX */
  unsigned int preheat_max_bytes = MAX_UPL_TRANSFER_BYTES;
  #endif /* !XNU_TARGET_OS_OSX */
