@@ -319,19 +319,20 @@ guard_park(bool park)
  * cools within a second of their stopping, and given back at once they made it again as fast -- 66 -> 81 -> 101.5 C, parked,
  * back, again, through iOS's whole start-up (dd4-120). Looked at every look the guard is at 0 (guard_look_idle()).
  */
-#define TH_GUARD_PARK_S         25 /* 2026-12-28: recover prime cores faster after brief app bursts while keeping 98C critical & LMh intact */
+#define TH_GUARD_PARK_S         12 /* 2026-12-30: recover prime cores faster after brief spikes while keeping >=8s hold when cooled & 3-look critical */
 static uint64_t guard_parked_at;
 
 static void
-guard_unpark_when_due(void)
+guard_unpark_when_due(int32_t t)
 {
 	uint64_t ns;
+	uint64_t min_s = (t != TH_NONE && t <= guard_policy.clear - 100) ? 8u : (uint64_t)TH_GUARD_PARK_S;
 
 	if (!guard_parked || low_power) {
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - guard_parked_at, &ns);
-	if (ns >= (uint64_t)TH_GUARD_PARK_S * NSEC_PER_SEC) {
+	if (ns >= min_s * NSEC_PER_SEC) {
 		guard_park(false);
 	}
 }
@@ -369,8 +370,8 @@ guard_look(int32_t t, unsigned silent)
 	} else {
 		guard_crit_streak = 0;
 	}
-	if (guard_crit_streak == 1) {
-		/* Single-look junction spike (e.g. brief CPU burst): step normally rather than jumping straight to step 9 */
+	if (guard_crit_streak == 1 || guard_crit_streak == 2) {
+		/* Brief 1-2 look junction spike (e.g. cold app launch): step normally rather than jumping to step 9 & parking prime cores */
 		next = guard < TH_GUARD_MOST ? guard + 1 : TH_GUARD_MOST;
 	} else {
 		next = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
@@ -380,7 +381,7 @@ guard_look(int32_t t, unsigned silent)
 		}
 	}
 	if (next == 0 && guard == 0) {
-		guard_unpark_when_due();        /* (parked, the guard back at 0 earlier than TH_GUARD_PARK_S after) */
+		guard_unpark_when_due(t);       /* (parked, the guard back at 0 earlier than TH_GUARD_PARK_S after) */
 	}
 	if (next == guard || (silent != 0 && next < guard)) {
 		return;
@@ -393,7 +394,7 @@ guard_look(int32_t t, unsigned silent)
 		}
 		guard_park(true);
 	} else if (next == 0) {
-		guard_unpark_when_due();
+		guard_unpark_when_due(t);
 	}
 }
 
