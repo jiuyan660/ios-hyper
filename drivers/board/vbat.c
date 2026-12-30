@@ -1215,7 +1215,7 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 		*fail_why = "reg_curr";
 		goto out_fail;
 	}
-	*temp_dk = 2981;
+	*temp_dk = 0;
 	*rm_mah = 0;
 	*fcc_mah = 0;
 	*cycles = 0;
@@ -1226,6 +1226,9 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 		*dc_mah = 0;
 	}
 	bool temp_ok = i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, temp_dk);
+	if (!temp_ok) {
+		*temp_dk = 0;
+	}
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_RM, rm_mah);
 	if (slow.left > 0 && soh_pct != NULL && dc_mah != NULL) {
 		slow.left--;

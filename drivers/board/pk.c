@@ -2377,8 +2377,8 @@ wifi_connection_request(void)
 		pk_cur_ssid_len = j->ssid_bytes > 32 ? 32 : j->ssid_bytes;
 		memcpy(pk_cur_ssid, j->ssid, pk_cur_ssid_len);
 		if (b->frequency > 4900) {
-			pk_5ghz_ssid_len = j->ssid_bytes;
-			memcpy(pk_5ghz_ssid, j->ssid, j->ssid_bytes);
+			pk_5ghz_ssid_len = pk_cur_ssid_len;
+			memcpy(pk_5ghz_ssid, j->ssid, pk_5ghz_ssid_len);
 		} else {
 			pk_5ghz_ssid_len = 0;
 		}
