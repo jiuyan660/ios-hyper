@@ -1,5 +1,5 @@
 diff --git a/userland/inject_store26.m b/userland/inject_store26.m
-index 3bb50b8..a0de064 100644
+index 3bb50b8..eb4fada 100644
 --- a/userland/inject_store26.m
 +++ b/userland/inject_store26.m
 @@ -379,7 +379,14 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
@@ -177,15 +177,15 @@ index 3bb50b8..a0de064 100644
 -		return false;
 +	if (!host_ok) {
 +		return NULL;
-+	}
+ 	}
+-	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
 +	const char *rest = p + hlen;
 +	if (rest[0] == ':') {
 +		if (strncmp(rest, ":443", 4u) != 0) {
 +			return NULL;
 +		}
 +		rest += 4;
- 	}
--	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
++	}
 +	return rest[0] == '/' ? rest : NULL;
  }
  
@@ -396,7 +396,196 @@ index 3bb50b8..a0de064 100644
  static inline __attribute__((unused)) bool
  rw_fp_should_auto_enroll(
      bool is_appstored,
-@@ -6070,24 +6157,48 @@ hook_ams_url_encode_req(id self, SEL _cmd, id req, id params)
+@@ -4324,6 +4411,22 @@ rw_sapd_session(void)
+ 	return session;
+ }
+ 
++static bool
++rw_is_local_auth_service_url(NSURL *url)
++{
++	if (url == nil) {
++		return false;
++	}
++	NSString *host = url.host;
++	NSNumber *port = url.port;
++	if (host == nil || port == nil) {
++		return false;
++	}
++	int p = port.intValue;
++	return ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"::1"]) &&
++	       (p == 6969 || p == 19836);
++}
++
+ static NSData *
+ rw_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
+     size_t max_body, long *status_out, NSString *__autoreleasing *redir_out)
+@@ -4337,78 +4440,105 @@ rw_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
+ 	if (sess == nil || req == nil || timeout_sec <= 0 || max_body == 0u) {
+ 		return nil;
+ 	}
+-	int64_t eff_timeout = rw_sync_effective_timeout_sec(timeout_sec, pthread_main_np() != 0);
++	bool is_main = (pthread_main_np() != 0);
++	int64_t eff_timeout = rw_sync_effective_timeout_sec(timeout_sec, is_main);
+ 	if (eff_timeout <= 0) {
+ 		return nil;
+ 	}
+ 	bool wantRedir = (redir_out != NULL);
+-	__block NSData *respData = nil;
+-	__block long respStatus = 0;
+-	__block NSString *respRedir = nil;
+-	__block bool timedOut = false;
+-	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+-	NSURLSessionDataTask *task = [sess dataTaskWithRequest:req
+-	    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+-		(void)err;
+-		long st = 0;
+-		NSString *loc = nil;
+-		if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+-			NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+-			st = hr.statusCode;
+-			if (wantRedir &&
+-			    (st == 301 || st == 302 || st == 303 || st == 307 || st == 308)) {
+-				NSDictionary *hf = hr.allHeaderFields;
+-				for (id hk in hf) {
+-					if ([hk isKindOfClass:[NSString class]] &&
+-					    [(NSString *)hk caseInsensitiveCompare:@"Location"] == NSOrderedSame &&
+-					    [hf[hk] isKindOfClass:[NSString class]]) {
+-						loc = [(NSString *)hf[hk] copy];
+-						break;
++	bool retry_local = rw_is_local_auth_service_url(req.URL);
++	uint64_t uptime_ns = retry_local ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
++	uint64_t retry_budget_ns = (retry_local && uptime_ns < 240ULL * NSEC_PER_SEC)
++	    ? ((is_main ? 5ULL : 60ULL) * NSEC_PER_SEC) : 0;
++	uint64_t retry_deadline_ns = retry_budget_ns > 0 ? (uptime_ns + retry_budget_ns) : 0;
++	bool logged_wait = false;
++	for (;;) {
++		__block NSData *respData = nil;
++		__block long respStatus = 0;
++		__block NSString *respRedir = nil;
++		__block bool timedOut = false;
++		__block bool connRefused = false;
++		dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++		NSURLSessionDataTask *task = [sess dataTaskWithRequest:req
++		    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
++			long st = 0;
++			NSString *loc = nil;
++			bool refused = false;
++			if (err != nil &&
++			    [err.domain isEqualToString:NSURLErrorDomain] &&
++			    err.code == NSURLErrorCannotConnectToHost) {
++				refused = true;
++			}
++			if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
++				NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
++				st = hr.statusCode;
++				if (wantRedir &&
++				    (st == 301 || st == 302 || st == 303 || st == 307 || st == 308)) {
++					NSDictionary *hf = hr.allHeaderFields;
++					for (id hk in hf) {
++						if ([hk isKindOfClass:[NSString class]] &&
++						    [(NSString *)hk caseInsensitiveCompare:@"Location"] == NSOrderedSame &&
++						    [hf[hk] isKindOfClass:[NSString class]]) {
++							loc = [(NSString *)hf[hk] copy];
++							break;
++						}
+ 					}
+ 				}
+ 			}
++			NSData *kept = (body.length > 0 && body.length <= max_body) ? [body copy] : nil;
++			pthread_mutex_lock(&g_sync_http_mu);
++			if (!timedOut) {
++				respStatus = st;
++				respData = kept;
++				respRedir = loc;
++				connRefused = refused;
++			}
++			pthread_mutex_unlock(&g_sync_http_mu);
++			dispatch_semaphore_signal(sem);
++		}];
++		if (task == nil) {
++			return nil;
+ 		}
+-		NSData *kept = (body.length > 0 && body.length <= max_body) ? [body copy] : nil;
++		[task resume];
++		long waited = dispatch_semaphore_wait(sem,
++		    dispatch_time(DISPATCH_TIME_NOW, eff_timeout * NSEC_PER_SEC));
++		NSData *outData = nil;
++		long outStatus = 0;
++		NSString *outRedir = nil;
++		bool outRefused = false;
+ 		pthread_mutex_lock(&g_sync_http_mu);
+-		if (!timedOut) {
+-			respStatus = st;
+-			respData = kept;
+-			respRedir = loc;
++		if (waited != 0) {
++			timedOut = true;
++			respData = nil;
++			respRedir = nil;
++		} else {
++			outData = respData;
++			outStatus = respStatus;
++			outRedir = respRedir;
++			outRefused = connRefused;
+ 		}
+ 		pthread_mutex_unlock(&g_sync_http_mu);
+-		dispatch_semaphore_signal(sem);
+-	}];
+-	if (task == nil) {
+-		return nil;
+-	}
+-	[task resume];
+-	long waited = dispatch_semaphore_wait(sem,
+-	    dispatch_time(DISPATCH_TIME_NOW, eff_timeout * NSEC_PER_SEC));
+-	NSData *outData = nil;
+-	long outStatus = 0;
+-	NSString *outRedir = nil;
+-	pthread_mutex_lock(&g_sync_http_mu);
+-	if (waited != 0) {
+-		timedOut = true;
+-		respData = nil;
+-		respRedir = nil;
+-	} else {
+-		outData = respData;
+-		outStatus = respStatus;
+-		outRedir = respRedir;
+-	}
+-	pthread_mutex_unlock(&g_sync_http_mu);
+-	if (waited != 0) {
+-		[task cancel];
+-		return nil;
+-	}
+-	if (status_out != NULL) {
+-		*status_out = outStatus;
+-	}
+-	if (redir_out != NULL) {
+-		*redir_out = outRedir;
++		if (waited != 0) {
++			[task cancel];
++			return nil;
++		}
++		if (outRefused && retry_deadline_ns > 0 &&
++		    clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < retry_deadline_ns) {
++			if (!logged_wait) {
++				logged_wait = true;
++				rw_log("local port %d not ready, waiting\n", req.URL.port.intValue);
++			}
++			usleep(250000);
++			continue;
++		}
++		if (status_out != NULL) {
++			*status_out = outStatus;
++		}
++		if (redir_out != NULL) {
++			*redir_out = outRedir;
++		}
++		return outData;
+ 	}
+-	return outData;
+ }
+ 
+ static NSData *
+@@ -6070,24 +6200,48 @@ hook_ams_url_encode_req(id self, SEL _cmd, id req, id params)
  	return res;
  }
  
@@ -451,7 +640,7 @@ index 3bb50b8..a0de064 100644
  static BOOL
  hook_no_remote_signing(id self, SEL _cmd)
  {
-@@ -6633,7 +6744,9 @@ install_store_hooks(void)
+@@ -6633,7 +6787,9 @@ install_store_hooks(void)
  		cnt += rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false, (IMP)hook_fp_devtype, (IMP *)&orig_fp_devtype) ? 1 : 0;
  		cnt += rw_hook_method("ACAccountStore", "_ams_localiTunesAccountForAccountMediaType:updateStorefront:", false, (IMP)hook_acct_for_media, (IMP *)&orig_acct_for_media) ? 1 : 0;
  		cnt += rw_hook_method("ACAccountStore", "_updateStorefrontInLocalAccount:", false, (IMP)hook_update_sf, (IMP *)&orig_update_sf) ? 1 : 0;
@@ -461,7 +650,7 @@ index 3bb50b8..a0de064 100644
  		cnt += rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
  		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
  		if (g_is_appstored) {
-@@ -10437,6 +10550,451 @@ hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autorele
+@@ -10437,6 +10593,451 @@ hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autorele
  	return ok;
  }
  
@@ -913,7 +1102,7 @@ index 3bb50b8..a0de064 100644
  /*
   * Phase B: Prevent Settings "Signing in..." 180s hang on IDSSignInController
   * when iMessage/FaceTime APNs registration is unavailable during zero-VM login.
-@@ -11407,8 +11965,19 @@ install_anisette_hooks(void)
+@@ -11407,8 +12008,19 @@ install_anisette_hooks(void)
  	static bool done_aa_ff = false;
  	static bool done_aaui_ff = false;
  	static bool done_aaui_so_ui = false;
@@ -933,7 +1122,7 @@ index 3bb50b8..a0de064 100644
  	static bool done_acd_renew_diag = false;
  	static bool done_aa_fu_diag = false;
  
-@@ -11595,6 +12164,70 @@ install_anisette_hooks(void)
+@@ -11595,6 +12207,70 @@ install_anisette_hooks(void)
  				rw_record_boot_hooks(RW_GRP_AA, 1);
  			}
  		}
@@ -1004,7 +1193,7 @@ index 3bb50b8..a0de064 100644
  		if (g_is_preferences && !done_ids_signin && objc_getClass("IDSSignInController") != Nil) {
  			done_ids_signin = true;
  			int icnt = 0;
-@@ -11623,6 +12256,33 @@ install_anisette_hooks(void)
+@@ -11623,6 +12299,33 @@ install_anisette_hooks(void)
  			rw_record_boot_hooks(RW_GRP_AA, 1);
  		}
  	}
@@ -1038,7 +1227,7 @@ index 3bb50b8..a0de064 100644
  	if (rw_proc_wants_icloud_identity_align(g_proc) && !g_is_cloudd) {
  		if (!done_aa_base_req && objc_getClass("AARequest") != Nil) {
  			done_aa_base_req = true;
-@@ -15508,15 +16168,29 @@ rw_cloudd_maybe_normalize_persona_ns(id maybe_str, NSUInteger *type_out, const c
+@@ -15508,15 +16211,29 @@ rw_cloudd_maybe_normalize_persona_ns(id maybe_str, NSUInteger *type_out, const c
  	return [NSString stringWithUTF8String:norm_buf];
  }
  
@@ -1073,7 +1262,7 @@ index 3bb50b8..a0de064 100644
  }
  
  /* Hook 2: -[CKPersona initWithIdentifier:type:] (23G90 CloudKit 0x188ad56d8, ARC init ABI) */
-@@ -15784,6 +16458,8 @@ install_cloudd_compat_hooks(void)
+@@ -15784,6 +16501,8 @@ install_cloudd_compat_hooks(void)
  	if (objc_getClass("CKPersona") != Nil) {
  		cnt += rw_hook_method("CKPersona", "personaWithIdentifier:error:", true,
  		    (IMP)hook_ckp_with_id_err, (IMP *)&orig_ckp_with_id_err) ? 1 : 0;

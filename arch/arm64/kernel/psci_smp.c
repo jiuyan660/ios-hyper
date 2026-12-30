@@ -81,6 +81,7 @@ psci_smp_boot_cpu_number(void)
 
 extern void loader_return(void);
 extern void loader_log_putc(char c);
+extern void loader_log_write(const char *s, size_t len);
 extern unsigned long gVirtBase, gPhysBase;
 
 /* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
@@ -401,14 +402,12 @@ psci_smp_cpu_off(void)
 static void
 psci_smp_note(const char *what, int cpu)
 {
-	static const char prefix[] = "\npsci: cpu ";
+	char line[128];
+	int n = snprintf(line, sizeof(line), "\npsci: cpu %d%s", cpu, what != NULL ? what : "");
 
-	for (const char *c = prefix; *c; c++) {
-		loader_log_putc(*c);
-	}
-	loader_log_putc((char)('0' + cpu));
-	for (const char *c = what; *c; c++) {
-		loader_log_putc(*c);
+	if (n > 0) {
+		size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+		loader_log_write(line, len);
 	}
 }
 

@@ -44,6 +44,7 @@ extern void gic_v3_irq_cpu_shutdown(void);
 #endif
 
 void loader_log_putc(char c);
+void loader_log_write(const char *s, size_t len);
 void loader_return(void);
 extern void hakios_adreno_quiesce(void);
 extern void hakios_adreno_stop(void);
@@ -125,9 +126,11 @@ loader_log_lock_take(void)
 		return false;
 	}
 	for (uint32_t i = 0; i < tries; i++) {
-		if (os_atomic_cmpxchg(&loader_log_lock, 0, me, acquire)) {
+		if (os_atomic_load(&loader_log_lock, relaxed) == 0 &&
+		    os_atomic_cmpxchg(&loader_log_lock, 0, me, acquire)) {
 			return true;
 		}
+		__asm__ volatile ("yield" ::: "memory");
 	}
 	holder = os_atomic_load(&loader_log_lock, relaxed);
 	if (!os_atomic_xchg(&loader_log_lock_broken, true, relaxed)) {
@@ -410,23 +413,34 @@ loader_log_putc(char c)
 void loader_log_line(const char *line);
 
 void
-loader_log_line(const char *line)
+loader_log_write(const char *s, size_t len)
 {
 	uint64_t daif;
 	bool locked;
 
+	if (s == NULL || len == 0) {
+		return;
+	}
 	daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
 	locked = loader_log_lock_take();
-	for (; *line != 0; line++) {
-		if (*line != '\r') {
-			loader_log_put_locked(*line);
+	for (size_t i = 0; i < len; i++) {
+		if (s[i] != '\r' && s[i] != 0) {
+			loader_log_put_locked(s[i]);
 		}
 	}
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
 	}
 	__builtin_arm_wsr64("DAIF", daif);
+}
+
+void
+loader_log_line(const char *line)
+{
+	if (line != NULL) {
+		loader_log_write(line, strlen(line));
+	}
 }
 
 static void
@@ -635,8 +649,8 @@ extern struct msgbuf *msgbufp;
 static void
 loader_log_puts(const char *s)
 {
-	for (; *s; s++) {
-		loader_log_putc(*s);
+	if (s != NULL) {
+		loader_log_write(s, strlen(s));
 	}
 }
 
@@ -657,10 +671,8 @@ loader_log_append_msgbuf(void)
 	for (int pass = 0; pass < 2; pass++) {
 		int from = pass == 0 ? mb->msg_bufx : 0;
 		int to = pass == 0 ? mb->msg_size : mb->msg_bufx;
-		for (int i = from; i < to; i++) {
-			if (mb->msg_bufc[i] != 0) {
-				loader_log_putc(mb->msg_bufc[i]);
-			}
+		if (to > from) {
+			loader_log_write(mb->msg_bufc + from, (size_t)(to - from));
 		}
 	}
 }
@@ -724,15 +736,11 @@ loader_return(void)
 	loader_log_linearize();
 	if (!loader_return_entered && loader_events_len != 0) {
 		loader_log_puts("\n--- events (seconds since the phone's start) ---\n");
-		for (uint32_t i = 0; i < loader_events_len; i++) {
-			loader_log_putc(loader_events[i]);
-		}
+		loader_log_write(loader_events, loader_events_len);
 	}
 	if (!loader_return_entered && loader_keep_len != 0) {
 		loader_log_puts("\n--- kept lines (dtouch, hakios26, exec) ---\n");
-		for (uint32_t i = 0; i < loader_keep_len; i++) {
-			loader_log_putc(loader_keep[i]);
-		}
+		loader_log_write(loader_keep, loader_keep_len);
 	}
 	if (!loader_return_entered) {
 		loader_log_append_msgbuf();
@@ -740,9 +748,7 @@ loader_return(void)
 	if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
 	    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
 		loader_log_puts("\n--- panic buffer ---\n");
-		for (const char *c = debug_buf_base; c < debug_buf_ptr; c++) {
-			loader_log_putc(*c);
-		}
+		loader_log_write(debug_buf_base, (size_t)(debug_buf_ptr - debug_buf_base));
 	}
 	loader_jump(loader_return_why, 0);
 }
@@ -822,9 +828,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	static const char banner[] = "\n--- loader_return_after expired ---\n";
 	uint32_t cpu = 0, as_panic = 0;
 
-	for (const char *c = banner; *c; c++) {
-		loader_log_putc(*c);
-	}
+	loader_log_puts(banner);
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
 	/* the watched processes once more, as the run ends: what is written now reaches the host in the
 	 * log the loader stages after the return, and the one of ten seconds ago may have been pushed out
@@ -922,9 +926,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 
 	if (loader_live.stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
-		for (const char *c = banner; *c; c++) {
-			loader_log_putc(*c);
-		}
+		loader_log_puts(banner);
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
 		hakios_wifi_stop();
