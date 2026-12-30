@@ -828,6 +828,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
+/hakios/lib/libhakios-installd.dylib installd
 /hakios/lib/libhakios-powerlog.dylib PerfPowerServices PerfPowerServicesExtended powerlogHelperd
 /hakios/lib/libhakios-sirittsd.dylib sirittsd
 /hakios/lib/libhakios-screentime.dylib ScreenTimeAgent UsageTrackingAgent

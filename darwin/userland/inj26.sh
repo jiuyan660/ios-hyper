@@ -81,6 +81,9 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-sileotrace.dylib -o "$O/lib
 # installing IPAs from the Home Screen's "+" (components/installer/sb_installer.m, built in 11-24 -- was the tweak Enable
 # Installer 1.0; its daemon /hakios/bin/installerd is built by root26-darwin.sh)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib -framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc -o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
+# installd FairPlay deadlock guard (components/installer/inject_installd.m): refuse com.apple.fairplayd* lookups and skip
+# -[MIExecutableBundle fairPlaySinfInfoWithError:] so lsd startup never blocks forever when a sinf-bearing app is in /var
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installd.dylib -framework Foundation -lobjc -o "$O/libhakios-installd.dylib" "$RN/../components/installer/inject_installd.m"
 # tweaks' settings panes in Settings: a "Tweaks" row under iOS 27's SwiftUI root list (components/settings/tweak_prefs.m, 11-24)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -I"$RN/../include" -I"$RN/../components/ir" -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/settings/ir_remote_vc.m" "$RN/../components/settings/diag_vc.m" "$RN/../components/power/battery_health.m"
 # iOS 27's Apple Intelligence look around today's Siri, on unless siri_look=0 (components/siri/siri_look.m, siri_look_settings.m). The

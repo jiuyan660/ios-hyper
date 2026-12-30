@@ -1885,8 +1885,9 @@ static void ls_journal(void)
 	}
 	if (removed == 0) return;
 	int pids[2048];
-	int bytes = proc_listallpids(pids, sizeof(pids));
-	for (int i = 0; i < bytes / (int)sizeof(int); i++) {
+	int count = proc_listallpids(pids, sizeof(pids));
+	if (count > (int)(sizeof(pids) / sizeof(pids[0]))) count = (int)(sizeof(pids) / sizeof(pids[0]));
+	for (int i = 0; i < count; i++) {
 		char name[64] = "";
 		if (pids[i] > 0 && proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "lsd") == 0) {
 			say("LaunchServices journal: %u entries removed; lsd[%d] ended once, to start again without them", removed, pids[i]);
@@ -1904,8 +1905,8 @@ static void ls_journal(void)
 static int process_count(void)
 {
 	int pids[4096];
-	int bytes = proc_listallpids(pids, sizeof(pids));
-	return bytes > 0 ? bytes / (int)sizeof(int) : -1;
+	int count = proc_listallpids(pids, sizeof(pids));
+	return count > 0 ? count : -1;
 }
 
 
@@ -1955,24 +1956,43 @@ static void perms_fix(void)
 static void lsd_watchdog(void)
 {
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-		const unsigned waits[] = { 180, 120 };
+		const unsigned waits[] = { 35, 55 };
+		unsigned elapsed = 0;
+		say("lsd watchdog: armed (checks at +%u s and +%u s, 8 s confirm)", waits[0], waits[0] + 8 + waits[1]);
 		for (unsigned k = 0; k < 2; k++) {
 			sleep(waits[k]);
+			elapsed += waits[k];
 			int n = process_count();
 			if (n < 0 || n >= 200) {
-				say("lsd watchdog: %d processes after %u s: started normally", n, k == 0 ? 180 : 300);
+				say("lsd watchdog: %d processes after +%u s: started normally", n, elapsed);
 				return;
 			}
+			sleep(8);
+			elapsed += 8;
+			int n2 = process_count();
+			if (n2 < 0 || n2 >= 200) {
+				say("lsd watchdog: %d processes after +%u s (was %d): started normally", n2, elapsed, n);
+				return;
+			}
+			if (n2 >= n + 10) {
+				say("lsd watchdog: %d -> %d processes after +%u s (still starting): waiting next round", n, n2, elapsed);
+				continue;
+			}
 			int pids[4096];
-			int bytes = proc_listallpids(pids, sizeof(pids));
-			for (int i = 0; i < bytes / (int)sizeof(int); i++) {
+			int count = proc_listallpids(pids, sizeof(pids));
+			if (count > (int)(sizeof(pids) / sizeof(pids[0]))) count = (int)(sizeof(pids) / sizeof(pids[0]));
+			int killed = 0;
+			for (int i = 0; i < count; i++) {
 				char name[64] = "";
 				if (pids[i] > 0 && proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "lsd") == 0) {
-					say("lsd watchdog: only %d processes after %u s (the start is stuck): lsd[%d] ended, to start again",
-					    n, k == 0 ? 180 : 300, pids[i]);
+					say("lsd watchdog: %d -> %d processes after +%u s (the start is stuck): lsd[%d] ended, to start again",
+					    n, n2, elapsed, pids[i]);
 					kill(pids[i], SIGKILL);
+					killed++;
 				}
 			}
+			if (!killed)
+				say("lsd watchdog: %d -> %d processes after +%u s, but no lsd found", n, n2, elapsed);
 		}
 	});
 }
