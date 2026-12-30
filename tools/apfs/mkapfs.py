@@ -290,7 +290,8 @@ def xfields(fields):
 class Volume:
     def __init__(self, index, name, root, compress, when, spool=None, plain=()):
         self.spool = spool              # where compressed resource forks wait to be written (a file)
-        self.plain = tuple(d.strip('/') + '/' for d in plain)   # never compressed below these
+        self.plain_dirs = tuple(d.strip('/') + '/' for d in plain)
+        self.plain_files = frozenset(d.strip('/') for d in plain)
         self.index = index
         self.name = name
         self.root = root
@@ -352,7 +353,7 @@ class Volume:
             pool.shutdown()
 
     def is_plain(self, node):
-        return any(node.path.startswith(p) for p in self.plain)
+        return node.path in self.plain_files or any(node.path.startswith(p) for p in self.plain_dirs)
 
     def place(self, first_block):
         """Data in order of private id, each stream in one extent.  Returns the next free block."""
