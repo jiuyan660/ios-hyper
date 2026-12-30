@@ -2536,6 +2536,89 @@ gen8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 
 /* ---- two rings and preemption (boot-arg gpu8_preempt; see `preempt_on`) ------------------------------ */
 
+/* ---- the interrupt that says a submission is done ---------------------------------------------------- */
+
+/*
+ * As Linux has it: a submission's last CP_EVENT_WRITE7 carries the interrupt bit, RBBM_INT_0's CACHE_CLEAN_TS (Linux:
+ * A6XX_RBBM_INT_0_MASK_CACHE_FLUSH_TS) is let through, and the GPU's interrupt wakes whoever waits (BoardGPU.cpp's gpuWait()),
+ * which without it looks at the fence every 200 us. The fence stays what says a submission is done; the waits look every
+ * millisecond all the same. The core is powered all through the run, so its registers can be read in the handler.
+ */
+#define GPU_IRQ                 (32 + 300)      /* kgsl_3d0_irq: SPI 300, level */
+#define INT_CACHE_CLEAN_TS      (1u << 20)
+#define EVENT_IRQ               (1u << 31)
+#define GPU_IRQS_EMPTY_MOST     1000            /* so many with nothing to say: masked */
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+
+static volatile bool gpu_irq_on;
+static uint32_t gpu_irq_event, gpu_irqs_empty;
+static uint64_t gpu_irqs;
+
+static void
+gpu_irq_arrived(__unused void *context, uint32_t intid)
+{
+	if (gpu_irq_on && (G(G8_RBBM_INT_0_STATUS) & INT_CACHE_CLEAN_TS) != 0) {
+		Gw(G8_RBBM_INT_CLEAR_CMD, INT_CACHE_CLEAN_TS);
+		gpu_irqs++;
+		thread_wakeup((event_t)&gpu_irq_event);
+	} else if (++gpu_irqs_empty >= GPU_IRQS_EMPTY_MOST) {
+		gpu_irq_on = false;
+		gic_v3_spi_mask(intid);
+	}
+}
+
+/* after the core's start, and again after each recovery's */
+static void
+gpu_irq_arm(void)
+{
+	if (gpu_irq_on) {
+		Gw(G8_RBBM_INT_CLEAR_CMD, INT_CACHE_CLEAN_TS);
+		Gw(G8_RBBM_INT_0_MASK, INT_CACHE_CLEAN_TS);
+	}
+}
+
+static void
+gpu_irq_start(void)
+{
+	uint32_t wanted = 0;
+	kern_return_t kr;
+
+	/* boot-arg gpu_irq=1: the GPU's interrupt ends the waits for it (0, the default: they look every 200 us) */
+	(void)PE_parse_boot_argn("gpu_irq", &wanted, sizeof(wanted));
+	if (wanted == 0) {
+		return;
+	}
+	Gw(G8_RBBM_INT_0_MASK, 0);
+	if ((kr = gic_v3_spi_attach(GPU_IRQ, false, gpu_irq_arrived, NULL)) != KERN_SUCCESS) {
+		say("gpu: interrupt %u not taken (%d): the waits look every 200 us\n", GPU_IRQ, kr);
+		return;
+	}
+	gpu_irq_on = true;
+	gpu_irq_arm();
+	say("gpu: a submission's end is an interrupt now (%u; mask %08x)\n", GPU_IRQ, G(G8_RBBM_INT_0_MASK));
+}
+
+static void
+gpu_irq_stop(void)
+{
+	if (gpu_irq_on) {
+		gpu_irq_on = false;
+		gic_v3_spi_mask(GPU_IRQ);
+		Gw(G8_RBBM_INT_0_MASK, 0);
+		say("gpu: %llu interrupts in this run, %u of them empty\n", gpu_irqs, gpu_irqs_empty);
+	}
+}
+
+/* what a wait for a submission can sleep on; NULL: nothing wakes it */
+void *hakios_gpu_done_event(void);
+void *
+hakios_gpu_done_event(void)
+{
+	return gpu_irq_on ? &gpu_irq_event : NULL;
+}
+
 /*
  * The memory of it, in the core's address space below DADA_ADDRESSES_START and away from GMEM's 64 MB: ring 1 next to
  * the others, a page of SMMU information a ring, the postamble, and each ring's preemption record, which the command
@@ -3200,7 +3283,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring(CORE_SCRATCH_ADDRESS + RING_TIMES_AT(r) + 16 * slot + 8);
 	ring(0);
 	ring_command(CP_EVENT_WRITE7, 4);
-	ring(CACHE_CLEAN | 1u << 27);
+	ring(CACHE_CLEAN | 1u << 27 | (gpu_irq_on ? EVENT_IRQ : 0));
 	ring(CORE_SCRATCH_ADDRESS + RING_FENCE_AT(r));
 	ring(0);
 	ring(ticket);
@@ -3322,7 +3405,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring(fence);
 	ring_time(fence, 1);
 	ring_command(CP_EVENT_WRITE7, 4);
-	ring(CACHE_CLEAN | 1u << 27);
+	ring(CACHE_CLEAN | 1u << 27 | (gpu_irq_on ? EVENT_IRQ : 0));
 	ring(CORE_SCRATCH_ADDRESS + FENCE_AT);
 	ring(0);
 	ring(fence);
@@ -3729,6 +3812,9 @@ gen8_gpu_recover(void)
 	if (ok && preempt_on) {
 		ok = preempt_restart();
 	}
+	if (ok) {
+		gpu_irq_arm();
+	}
 	/* every submission given up as done (msm recover_worker): the waits end; the rings' read positions back at 0 */
 	*(volatile uint32_t *)(core_scratch.memory + FENCE_AT) = fence;
 	*(volatile uint32_t *)(core_scratch.memory + BV_FENCE_AT) = fence;
@@ -3777,6 +3863,7 @@ gen8_gpu_stop(void)
 			lck_mtx_unlock(preempt_lock);
 		}
 		gov_end();
+		gpu_irq_stop();
 		say("the run is about to end: the GPU is given back (%s)\n", all_done() ? "idle" : "STILL AT WORK");
 		gpu_block_stop();
 	}
@@ -3971,6 +4058,7 @@ hakios_gen8_init(void)
 		clock_gating_on();
 		HakiosGPUStart();
 		gov_start();
+	gpu_irq_start();
 		say("done\n");
 		return;
 	}

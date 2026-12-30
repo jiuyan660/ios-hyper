@@ -747,6 +747,11 @@ static struct {
 	uint64_t since;
 } doorbell;
 
+/* (sm8850_dsp.c: the doorbells' interrupt) */
+extern uint32_t hakios_ipcc_taken(uint32_t client, uint32_t signal);
+extern bool hakios_ipcc_wakes(uint32_t client);
+extern void hakios_ipcc_listen(uint32_t client, volatile uint32_t *kick);
+
 /*
  * The modem's rings, counted and cleared. Another's ring (the Wi-Fi DSP's, the always-on
  * processor's) is left for whoever listens for it: IPCC names the same one until it is cleared,
@@ -755,6 +760,8 @@ static struct {
 static void
 doorbells(void)
 {
+	doorbell.glink += hakios_ipcc_taken(IPCC_MPSS, IPCC_GLINK);
+	doorbell.smp2p += hakios_ipcc_taken(IPCC_MPSS, IPCC_SMP2P);
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -3352,6 +3359,7 @@ glink_room(void)
 /* (2026-12-07) as the audio DSP's link (sm8850_dsp.c): every millisecond while busy, LINK_IDLE_US when quiet, woken by a sender */
 #define LINK_IDLE_ROUNDS        5       /* (heat3 had 100) */
 static uint32_t link_idle_us = 5000;
+#define LINK_IRQ_IDLE_US        50000   /* the same when a doorbell wakes it */
 static volatile uint32_t link_kick;
 
 static bool
@@ -3373,7 +3381,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	settle();
 	wr(ipcc.base + IPCC_SEND, IPCC_MPSS << 16 | IPCC_GLINK);
 	glink.said++;
-	link_kick++;
+	os_atomic_inc(&link_kick, relaxed);
 	thread_wakeup((event_t)&link_kick);
 	return true;
 }
@@ -4223,16 +4231,19 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 
 	unsigned idle = 0;
 	uint32_t kicked = link_kick, rang;
+	bool wakes;
 
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	(void)PE_parse_boot_argn("link_idle_us", &link_idle_us, sizeof(link_idle_us));
+	hakios_ipcc_listen(IPCC_MPSS, &link_kick);
 	while (link_wanted) {
 		/* (12-07) every millisecond while busy, every link_idle_us when quiet, woken by a sender either way */
-		if (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked) {
+		wakes = hakios_ipcc_wakes(IPCC_MPSS);
+		if (!wakes && (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked)) {
 			sleep_us(1000);
 		} else {
-			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_us, NSEC_PER_USEC);
+			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, wakes ? LINK_IRQ_IDLE_US : link_idle_us, NSEC_PER_USEC);
 			if (link_kick == kicked) {
 				(void)thread_block(THREAD_CONTINUE_NULL);
 			} else {
@@ -4285,6 +4296,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
 	}
+	hakios_ipcc_listen(IPCC_MPSS, NULL);
 	link_runs = false;
 	thread_terminate(current_thread());
 }
