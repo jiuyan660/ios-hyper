@@ -69,6 +69,14 @@ int hakios_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write);
 #define RF_DEV_UFS      1
 #define RF_BATCH        64                      /* pages a commit writes in one request, at most (1 MB) */
 #define RF_READ_BATCH   64                      /* pages a batched flash read fetches at most (1 MB) */
+#define RF_RA_PAGES     16                      /* contiguous pages to read ahead on cache miss (256 KB = 1 UFS slot) */
+
+struct rf_rcache_ent {
+	uint64_t blk;                           /* 0 = unused; superblocks (0, 1) are never cached */
+	int32_t  hnext;                         /* hash chain next slot index, -1 = end */
+	int32_t  lru_prev;                      /* MRU <- prev, -1 = head */
+	int32_t  lru_next;                      /* next -> LRU, -1 = tail */
+};
 
 struct rf_ent {
 	struct ramfs_node *node;
@@ -172,15 +180,245 @@ struct ramfs_flash {
 	bool        rf_committing;      /* commit waiting/running: blocks new flash reads (under rm_lock) */
 	bool        stop, stopped;
 	int         chan;
+	/* Clean block read cache (strictly COW-consistent; invalidated before any block write) */
+	lck_mtx_t            rcache_lock;
+	bool                 rcache_lock_inited;
+	vm_offset_t          rcache_pool;       /* rcache_n * RF_BSIZE contiguous data pages */
+	struct rf_rcache_ent *rcache_ents;
+	int32_t             *rcache_buckets;
+	uint32_t             rcache_n;
+	uint32_t             rcache_mask;
+	int32_t              rcache_lru_head;
+	int32_t              rcache_lru_tail;
+	uint64_t             rcache_hits;
+	uint64_t             rcache_misses;
+	uint64_t             rcache_ra_pages;
 };
 
 static struct ramfs_mount *ramfs_flash_mount;  /* the one flash mount */
 static TUNABLE(uint32_t, ramfs_flash_secs, "ramfs_flash_secs", 30);
+static TUNABLE(uint32_t, ramfs_rcache_mb, "ramfs_rcache_mb", 64);
 
-/* ---- the device ---- */
+/* ---- the device & clean block read cache ---- */
+
+static inline uint32_t
+rf_rcache_hash(uint64_t blk, uint32_t mask)
+{
+	return (uint32_t)((blk * 0x9e3779b97f4a7c15ull) >> 32) & mask;
+}
+
+static inline void
+rf_rcache_lru_remove(struct ramfs_flash *f, int32_t idx)
+{
+	struct rf_rcache_ent *e = &f->rcache_ents[idx];
+
+	if (e->lru_prev >= 0) {
+		f->rcache_ents[e->lru_prev].lru_next = e->lru_next;
+	} else {
+		f->rcache_lru_head = e->lru_next;
+	}
+	if (e->lru_next >= 0) {
+		f->rcache_ents[e->lru_next].lru_prev = e->lru_prev;
+	} else {
+		f->rcache_lru_tail = e->lru_prev;
+	}
+	e->lru_prev = e->lru_next = -1;
+}
+
+static inline void
+rf_rcache_lru_push_head(struct ramfs_flash *f, int32_t idx)
+{
+	struct rf_rcache_ent *e = &f->rcache_ents[idx];
+
+	e->lru_prev = -1;
+	e->lru_next = f->rcache_lru_head;
+	if (f->rcache_lru_head >= 0) {
+		f->rcache_ents[f->rcache_lru_head].lru_prev = idx;
+	} else {
+		f->rcache_lru_tail = idx;
+	}
+	f->rcache_lru_head = idx;
+}
+
+static inline void
+rf_rcache_lru_push_tail(struct ramfs_flash *f, int32_t idx)
+{
+	struct rf_rcache_ent *e = &f->rcache_ents[idx];
+
+	e->lru_next = -1;
+	e->lru_prev = f->rcache_lru_tail;
+	if (f->rcache_lru_tail >= 0) {
+		f->rcache_ents[f->rcache_lru_tail].lru_next = idx;
+	} else {
+		f->rcache_lru_head = idx;
+	}
+	f->rcache_lru_tail = idx;
+}
+
+static inline void
+rf_rcache_hash_remove(struct ramfs_flash *f, int32_t idx)
+{
+	uint64_t blk = f->rcache_ents[idx].blk;
+	uint32_t h;
+	int32_t *pp;
+
+	if (blk == 0) {
+		return;
+	}
+	h = rf_rcache_hash(blk, f->rcache_mask);
+	pp = &f->rcache_buckets[h];
+	while (*pp >= 0) {
+		if (*pp == idx) {
+			*pp = f->rcache_ents[idx].hnext;
+			f->rcache_ents[idx].hnext = -1;
+			f->rcache_ents[idx].blk = 0;
+			return;
+		}
+		pp = &f->rcache_ents[*pp].hnext;
+	}
+}
+
+static inline int32_t
+rf_rcache_find_locked(struct ramfs_flash *f, uint64_t blk)
+{
+	int32_t idx = f->rcache_buckets[rf_rcache_hash(blk, f->rcache_mask)];
+
+	while (idx >= 0) {
+		if (f->rcache_ents[idx].blk == blk) {
+			return idx;
+		}
+		idx = f->rcache_ents[idx].hnext;
+	}
+	return -1;
+}
+
+static inline void
+rf_rcache_put_locked(struct ramfs_flash *f, uint64_t blk, const void *src)
+{
+	int32_t idx;
+	uint32_t h;
+
+	if (blk < RF_FIRST || f->rcache_n == 0) {
+		return;
+	}
+	idx = rf_rcache_find_locked(f, blk);
+	if (idx >= 0) {
+		memcpy((void *)(f->rcache_pool + (vm_offset_t)idx * RF_BSIZE), src, RF_BSIZE);
+		if (idx != f->rcache_lru_head) {
+			rf_rcache_lru_remove(f, idx);
+			rf_rcache_lru_push_head(f, idx);
+		}
+		return;
+	}
+	idx = f->rcache_lru_tail;
+	if (idx < 0) {
+		return;
+	}
+	rf_rcache_lru_remove(f, idx);
+	if (f->rcache_ents[idx].blk != 0) {
+		rf_rcache_hash_remove(f, idx);
+	}
+	f->rcache_ents[idx].blk = blk;
+	h = rf_rcache_hash(blk, f->rcache_mask);
+	f->rcache_ents[idx].hnext = f->rcache_buckets[h];
+	f->rcache_buckets[h] = idx;
+	memcpy((void *)(f->rcache_pool + (vm_offset_t)idx * RF_BSIZE), src, RF_BSIZE);
+	rf_rcache_lru_push_head(f, idx);
+}
+
+static void
+rf_rcache_inval(struct ramfs_flash *f, uint64_t blk, uint64_t n)
+{
+	if (f->rcache_n == 0 || n == 0) {
+		return;
+	}
+	lck_mtx_lock(&f->rcache_lock);
+	for (uint64_t k = 0; k < n; k++) {
+		uint64_t b = blk + k;
+		int32_t idx;
+
+		if (b < RF_FIRST) {
+			continue;
+		}
+		idx = rf_rcache_find_locked(f, b);
+		if (idx >= 0) {
+			rf_rcache_hash_remove(f, idx);
+			rf_rcache_lru_remove(f, idx);
+			rf_rcache_lru_push_tail(f, idx);
+		}
+	}
+	lck_mtx_unlock(&f->rcache_lock);
+}
+
+static void
+rf_rcache_init(struct ramfs_flash *f)
+{
+	uint32_t mb = ramfs_rcache_mb;
+	uint32_t nslots, nbuckets;
+	vm_offset_t pool = 0;
+	kern_return_t kr;
+
+	if (mb == 0) {
+		return;
+	}
+	if (mb > 256u) {
+		mb = 256u;
+	}
+	nslots = (mb << 20) / RF_BSIZE;
+	if (nslots < 64u) {
+		return;
+	}
+	nbuckets = 1u;
+	while (nbuckets < nslots * 2u) {
+		nbuckets <<= 1;
+	}
+	kr = kmem_alloc(kernel_map, &pool, (vm_size_t)nslots * RF_BSIZE,
+	    KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_FILE);
+	if (kr != KERN_SUCCESS) {
+		kr = kmem_alloc(kernel_map, &pool, (vm_size_t)nslots * RF_BSIZE,
+		    KMA_KOBJECT | KMA_DATA_SHARED, VM_KERN_MEMORY_FILE);
+	}
+	if (kr != KERN_SUCCESS) {
+		printf("ramfs-flash: read cache (%u MB) skipped: kmem_alloc failed (%d)\n", mb, kr);
+		return;
+	}
+	f->rcache_ents = kalloc_data((size_t)nslots * sizeof(struct rf_rcache_ent), Z_WAITOK | Z_ZERO);
+	f->rcache_buckets = kalloc_data((size_t)nbuckets * sizeof(int32_t), Z_WAITOK);
+	if (f->rcache_ents == NULL || f->rcache_buckets == NULL) {
+		if (f->rcache_ents != NULL) {
+			kfree_data(f->rcache_ents, (size_t)nslots * sizeof(struct rf_rcache_ent));
+			f->rcache_ents = NULL;
+		}
+		if (f->rcache_buckets != NULL) {
+			kfree_data(f->rcache_buckets, (size_t)nbuckets * sizeof(int32_t));
+			f->rcache_buckets = NULL;
+		}
+		kmem_free(kernel_map, pool, (vm_size_t)nslots * RF_BSIZE);
+		printf("ramfs-flash: read cache (%u MB) metadata alloc failed\n", mb);
+		return;
+	}
+	for (uint32_t i = 0; i < nbuckets; i++) {
+		f->rcache_buckets[i] = -1;
+	}
+	for (uint32_t i = 0; i < nslots; i++) {
+		f->rcache_ents[i].blk = 0;
+		f->rcache_ents[i].hnext = -1;
+		f->rcache_ents[i].lru_prev = (int32_t)i - 1;
+		f->rcache_ents[i].lru_next = (i + 1u < nslots) ? (int32_t)(i + 1u) : -1;
+	}
+	lck_mtx_init(&f->rcache_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
+	f->rcache_lock_inited = true;
+	f->rcache_pool = pool;
+	f->rcache_n = nslots;
+	f->rcache_mask = nbuckets - 1u;
+	f->rcache_lru_head = 0;
+	f->rcache_lru_tail = (int32_t)(nslots - 1u);
+	printf("ramfs-flash: clean block read cache enabled: %u MB (%u pages of %u KB, %u buckets, ra=%u)\n",
+	    mb, nslots, RF_BSIZE / 1024, nbuckets, RF_RA_PAGES);
+}
 
 static int
-rf_io_n(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write)
+rf_io_raw(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write)
 {
 	int error;
 
@@ -201,6 +439,140 @@ rf_io_n(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write)
 		}
 	}
 	return error;
+}
+
+/*
+ * Cached read of `want` contiguous blocks starting at `blk` into `buf`, with optional
+ * read-ahead up to `ra_total` contiguous blocks (capped at RF_RA_PAGES) on cache miss.
+ * Never holds rcache_lock across device I/O.
+ */
+static int
+rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want, uint64_t ra_total)
+{
+	uint8_t *dst = (uint8_t *)buf;
+
+	if (want == 0) {
+		return 0;
+	}
+	if (blk >= f->nblocks || want > f->nblocks - blk) {
+		return EINVAL;
+	}
+	if (ra_total < want) {
+		ra_total = want;
+	}
+	if (ra_total > f->nblocks - blk) {
+		ra_total = f->nblocks - blk;
+	}
+	if (f->rcache_n == 0 || blk < RF_FIRST) {
+		return rf_io_raw(f, blk, buf, want, false);
+	}
+
+	while (want > 0) {
+		uint64_t chunk = want > 64u ? 64u : want;
+		uint64_t hit_mask = 0;
+		uint64_t first_miss = chunk, misses = 0;
+
+		lck_mtx_lock(&f->rcache_lock);
+		for (uint64_t k = 0; k < chunk; k++) {
+			int32_t idx = rf_rcache_find_locked(f, blk + k);
+
+			if (idx >= 0) {
+				memcpy(dst + (size_t)(k * RF_BSIZE),
+				    (const void *)(f->rcache_pool + (vm_offset_t)idx * RF_BSIZE), RF_BSIZE);
+				if (idx != f->rcache_lru_head) {
+					rf_rcache_lru_remove(f, idx);
+					rf_rcache_lru_push_head(f, idx);
+				}
+				hit_mask |= (1ull << k);
+				f->rcache_hits++;
+			} else {
+				if (first_miss == chunk) {
+					first_miss = k;
+				}
+				misses++;
+				f->rcache_misses++;
+			}
+		}
+		lck_mtx_unlock(&f->rcache_lock);
+
+		if (misses > 0) {
+			/* On small reads with contiguous blocks ahead, fetch up to RF_RA_PAGES in 1 UFS request */
+			uint64_t ra_end = MIN(ra_total, (uint64_t)RF_RA_PAGES);
+			bool did_ra = false;
+
+			if (want <= chunk && ra_end > chunk && first_miss < chunk) {
+				uint64_t fetch_n = ra_end - first_miss;
+				uint8_t *tmp = kalloc_data((size_t)(fetch_n * RF_BSIZE), Z_NOWAIT);
+
+				if (tmp != NULL) {
+					int err = rf_io_raw(f, blk + first_miss, tmp, fetch_n, false);
+
+					if (err != 0) {
+						kfree_data(tmp, (size_t)(fetch_n * RF_BSIZE));
+						return err;
+					}
+					for (uint64_t k = first_miss; k < chunk; k++) {
+						if ((hit_mask & (1ull << k)) == 0) {
+							memcpy(dst + (size_t)(k * RF_BSIZE),
+							    tmp + (size_t)((k - first_miss) * RF_BSIZE), RF_BSIZE);
+						}
+					}
+					lck_mtx_lock(&f->rcache_lock);
+					for (uint64_t k = 0; k < fetch_n; k++) {
+						rf_rcache_put_locked(f, blk + first_miss + k,
+						    tmp + (size_t)(k * RF_BSIZE));
+					}
+					f->rcache_ra_pages += (ra_end - chunk);
+					lck_mtx_unlock(&f->rcache_lock);
+					kfree_data(tmp, (size_t)(fetch_n * RF_BSIZE));
+					did_ra = true;
+				}
+			}
+			if (!did_ra) {
+				uint64_t k = first_miss;
+
+				while (k < chunk) {
+					if ((hit_mask & (1ull << k)) != 0) {
+						k++;
+						continue;
+					}
+					uint64_t ms = k;
+
+					while (k < chunk && (hit_mask & (1ull << k)) == 0) {
+						k++;
+					}
+					uint64_t mn = k - ms;
+					int err = rf_io_raw(f, blk + ms, dst + (size_t)(ms * RF_BSIZE), mn, false);
+
+					if (err != 0) {
+						return err;
+					}
+					lck_mtx_lock(&f->rcache_lock);
+					for (uint64_t j = 0; j < mn; j++) {
+						rf_rcache_put_locked(f, blk + ms + j,
+						    dst + (size_t)((ms + j) * RF_BSIZE));
+					}
+					lck_mtx_unlock(&f->rcache_lock);
+				}
+			}
+		}
+
+		blk += chunk;
+		dst += (size_t)(chunk * RF_BSIZE);
+		want -= chunk;
+		ra_total = ra_total > chunk ? ra_total - chunk : 0;
+	}
+	return 0;
+}
+
+static int
+rf_io_n(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write)
+{
+	if (write) {
+		rf_rcache_inval(f, blk, n);
+		return rf_io_raw(f, blk, buf, n, true);
+	}
+	return rf_read_cached_ra(f, blk, buf, n, n);
 }
 
 static int
@@ -932,6 +1304,33 @@ ramfs_flash_sysctl_commit(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_kern, OID_AUTO, ramfs_flash_commit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     ramfs_flash_sysctl_commit, "I", "ramfs on flash: commit now");
 
+static int
+ramfs_flash_sysctl_rcache(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char line[160];
+
+	if (ramfs_flash_mount == NULL || ramfs_flash_mount->rm_flash == NULL) {
+		strlcpy(line, "none", sizeof(line));
+	} else {
+		struct ramfs_flash *f = ramfs_flash_mount->rm_flash;
+		uint64_t hits = 0, misses = 0, ra = 0;
+
+		if (f->rcache_n > 0) {
+			lck_mtx_lock(&f->rcache_lock);
+			hits = f->rcache_hits;
+			misses = f->rcache_misses;
+			ra = f->rcache_ra_pages;
+			lck_mtx_unlock(&f->rcache_lock);
+		}
+		snprintf(line, sizeof(line), "pages=%u hits=%llu misses=%llu ra_pages=%llu",
+		    f->rcache_n, hits, misses, ra);
+	}
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, ramfs_rcache_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    ramfs_flash_sysctl_rcache, "A", "ramfs on flash: clean block read cache stats");
+
 /* ---- mount: the newest commit back ---- */
 
 static int
@@ -1501,6 +1900,7 @@ ramfs_flash_open(struct ramfs_mount *rm, const char *kind)
 		rm->rm_dirty = true;            /* (the first commit makes it) */
 	}
 	ramfs_flash_mount = rm;
+	rf_rcache_init(f);
 	/* the whole storage iOS is given, as its Capacity (drivers/iokit/GenericARMPE.cpp) */
 	(void)hakios_disk0_publish((f->nblocks + f->shown_extra) * RF_BSIZE);
 	{
@@ -1549,6 +1949,18 @@ ramfs_flash_free(struct ramfs_mount *rm)
 	}
 	kfree_data(f->batch, (size_t)RF_BATCH * RF_BSIZE);
 	kfree_data(f->ents, RF_BATCH * sizeof(struct rf_ent));
+	if (f->rcache_ents != NULL) {
+		kfree_data(f->rcache_ents, (size_t)f->rcache_n * sizeof(struct rf_rcache_ent));
+	}
+	if (f->rcache_buckets != NULL) {
+		kfree_data(f->rcache_buckets, (size_t)(f->rcache_mask + 1u) * sizeof(int32_t));
+	}
+	if (f->rcache_pool != 0) {
+		kmem_free(kernel_map, f->rcache_pool, (vm_size_t)f->rcache_n * RF_BSIZE);
+	}
+	if (f->rcache_lock_inited) {
+		lck_mtx_destroy(&f->rcache_lock, &ramfs_lck_grp);
+	}
 	kfree_type(struct ramfs_flash, f);
 	rm->rm_flash = NULL;
 }
