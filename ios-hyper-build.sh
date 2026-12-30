@@ -214,8 +214,15 @@ step_boot() {
 	if [ "${ENABLE_POWERLOG:-1}" = "1" ] && [[ " ${BOOT_ARGS_EXTRA:-} " != *" exec_deny="* ]]; then
 		power_arg=" exec_deny="
 	fi
+	local irq_args=""
+	for kv in gpu_irq=1 ipcc_irq=1 ssc_demand=1; do
+		local key="${kv%%=*}="
+		if [[ " ${BOOT_ARGS_EXTRA:-} " != *" $key"* ]]; then
+			irq_args="$irq_args $kv"
+		fi
+	done
 	local line="loader_return_after=0 sb_delay=8 $cores torch=3 cam=$CAM island=$ISLAND buttons=1 identity=$SEED"
-	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1$power_arg ${BOOT_ARGS_EXTRA:-}"
+	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1$power_arg$irq_args ${BOOT_ARGS_EXTRA:-}"
 	[ ${#line} -le 500 ] || die "the boot line is ${#line} characters: the loader refuses more than ~525"
 	python3 "$REPO/tools/ios-hyper/mkbase.py" --mu "$MU" --fd "$B/SILICIUM_UEFI.fd" --dtb "$PHONE/uefi/$BOARD.dtb" \
 		--payload "$B/payload.bin" -o "$B/base.img"

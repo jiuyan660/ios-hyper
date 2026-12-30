@@ -157,7 +157,7 @@ static int rear_power_wanted, rear_brightness_wanted = REAR_BRIGHT_DEFAULT;
 static uint32_t rear_frames;
 static int rear_event;
 static volatile uint32_t rear_wake_gen;
-static int rear_face_gate;                      /* 0 off (the default), 1 strict (FACE_DOWN only), 2 block FACE_UP only */
+static int rear_face_gate = 2;                  /* 0 off, 1 strict (FACE_DOWN only), 2 block FACE_UP only (the default) */
 static int rear_face_timeout = 10;              /* seconds of active-wake grace when blocked (0 = always-on, 5..3600) */
 static int rear_panel_active;                   /* read-only: 1 while panel is physically on, 0 when off/gated */
 
@@ -694,7 +694,7 @@ rear_start(void *arg, wait_result_t wr_)
 	}
 	(void)PE_parse_boot_argn("rear_face_gate", &rear_face_gate, sizeof(rear_face_gate));
 	if (rear_face_gate < 0 || rear_face_gate > 2) {
-		rear_face_gate = 0;
+		rear_face_gate = 2;
 	}
 	(void)PE_parse_boot_argn("rear_face_timeout", &rear_face_timeout, sizeof(rear_face_timeout));
 	if (rear_face_timeout < 0) {
