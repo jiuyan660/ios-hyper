@@ -37,8 +37,8 @@ mkdir -p "$WORK" "$B" "$OUT"
 LOG=$WORK/build.log
 
 # the outside projects' build folders and the kernel's tree: kernel/env.sh's places (beside the repository)
-XNUDEPS=$(bash -c "source '$REPO/kernel/env.sh' > /dev/null 2>&1; echo \"\$XNUDEPS\"")
-XNU_SRC=$(bash -c "source '$REPO/kernel/env.sh' > /dev/null 2>&1; echo \"\$XNU_SRC\"")
+XNUDEPS=$(bash -c 'source "$1/kernel/env.sh" > /dev/null 2>&1; printf "%s\n" "$XNUDEPS"' _ "$REPO")
+XNU_SRC=$(bash -c 'source "$1/kernel/env.sh" > /dev/null 2>&1; printf "%s\n" "$XNU_SRC"' _ "$REPO")
 export EXT=${EXT:-$XNUDEPS/external}
 export MU=${MU:-$EXT/Mu-Silicium}
 

@@ -59,7 +59,7 @@ head -c 8 $BN/boot_$H | grep -q ANDROID! || die "boot_$H, the slot HyperOS runs 
 for p in xbl xbl_config abl tz hyp uefi uefisecapp aop aop_config devcfg keymaster qupfw cpucp shrm tz_qti_config \
 	tz_ac_config hyp_ac_config xbl_ac_config secretkeeper soccp tme_fw tme_config tme_seq_patch featenabler; do
 	[ -e $BN/${p}_$H ] && [ -e $BN/${p}_$M ] || continue
-	A=$(sha256sum $BN/${p}_$H | cut -c1-32); B=$(sha256sum $BN/${p}_$M | cut -c1-32)
+	A=$(sha256sum $BN/${p}_$H | cut -d' ' -f1); B=$(sha256sum $BN/${p}_$M | cut -d' ' -f1)
 	[ "$A" = "$B" ] || die "slot $M's $p differs from slot $H's: not going on (firmware versions)"
 done
 say "slot $M's core firmware is identical to slot $H's"
@@ -72,7 +72,7 @@ COPY="imagefv modem modemfirmware dsp bluetooth pdp_cdb vendor_boot init_boot dt
 for p in $COPY boot; do
 	[ -e $BK/${p}_$M.img ] || dd if=$BN/${p}_$M of=$BK/${p}_$M.img bs=4M 2>/dev/null
 done
-chmod 644 $BK/*.img
+chmod 600 $BK/*.img
 say "slot $M backed up in $BK"
 
 for p in $COPY; do
@@ -90,6 +90,7 @@ GOT=$(head -c "$SZ" $BN/boot_$M | sha256sum | cut -d' ' -f1)
 say "boot_$M written ($SZ bytes) and read back"
 SVC=$(dirname "$0")/ios-hyper-service.sh
 [ -f "$SVC" ] || die "no $SVC next to this script"
+mkdir -p $R/data/adb/service.d
 cp "$SVC" $R/data/adb/service.d/ios-hyper.sh
 chmod 755 $R/data/adb/service.d/ios-hyper.sh
 say "menu return script installed: /data/adb/service.d/ios-hyper.sh"
