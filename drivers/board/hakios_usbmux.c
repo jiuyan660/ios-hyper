@@ -64,7 +64,7 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 
 	for (;;) {
 		int active = qcom_usb_mux_active();
-		int busy = active || qcom_usb_mux_rx_pending() > 0 || qcom_usb_mux_tx_pending() > 0 ||
+		int traffic = qcom_usb_mux_rx_pending() > 0 || qcom_usb_mux_tx_pending() > 0 ||
 		    qcom_usb_debug_poll_active();
 
 		qcom_usb_debug_poll();
@@ -76,10 +76,11 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) != 0u) {
 			continue;
 		}
-		/* Active USB traffic: 1 ms pacing; idle: 20 ms; the cable out: 250 ms (a computer waits seconds for a first answer) */
+		/* Pending traffic: 1 ms pacing; active-but-quiet: 10 ms (woken on I/O); idle: 20 ms; cable out: 250 ms */
 		lck_mtx_lock(&usbmux_worker_lock);
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) == 0u) {
-			struct timespec ts = { .tv_sec = 0, .tv_nsec = (busy ? 1 : hakios_cable_seen() == 0 ? 250 : 20) * 1000 * 1000 };
+			long sleep_ms = traffic ? 1 : (active ? 10 : (hakios_cable_seen() == 0 ? 250 : 20));
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = sleep_ms * 1000 * 1000 };
 			(void)msleep((void *)&usbmux_worker_kick, &usbmux_worker_lock, PZERO, "hkusbmux_wk", &ts);
 		}
 		lck_mtx_unlock(&usbmux_worker_lock);

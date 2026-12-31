@@ -219,6 +219,7 @@ static TUNABLE(uint32_t, gSame, "fb_same", 1);
  * On by default (fb_yuv=0: such a layer is left out, as before); a swap without one is drawn as before either way.
  */
 static TUNABLE(uint32_t, gYUV, "fb_yuv", 1);
+static TUNABLE(uint32_t, gCpuSync, "fb_cpu_sync", 1);
 /*
  * (12-07 ml2/ml3) "IOMFBNumLayers" { MaxNumLayers } for CoreAnimation; 0 = not published (DEFAULT). TRAP: MaxNumLayers=1 (ml3)
  * makes backboardd send ONE swap and then nothing (no UI, the boot dies back to the loader, twice); a plain number (ml2) is ignored.
@@ -2864,6 +2865,17 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fSameValid = false;
 		}
 	}
+	auto syncSurfaceForCPU = [](MiniIOSurface * surf) {
+		if (!gCpuSync || surf == NULL) {
+			return;
+		}
+		const uint32_t fence = __atomic_load_n(&surf->drawn, __ATOMIC_ACQUIRE);
+
+		if (fence != 0 && fence != __atomic_load_n(&surf->cpuSynced, __ATOMIC_ACQUIRE)) {
+			MiniIOSurfaceFlushPixels(surf);
+			__atomic_store_n(&surf->cpuSynced, fence, __ATOMIC_RELEASE);
+		}
+	};
 	/* fb_yuv: the video layers first, under the rest (see gYUV) */
 	for (unsigned layer = 0; !direct && gYUV != 0 && layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
@@ -2875,6 +2887,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
 		OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+		syncSurfaceForCPU(s);
 		if (drawYUV(s, src, dst)) {
 			fOver = true;
 			fStatVideo++;
@@ -2998,6 +3011,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				PE_initialize_console(NULL, kPEReleaseScreen);
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			syncSurfaceForCPU(s);
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			if (layer == 0) {

@@ -348,12 +348,13 @@ handle_mux_frame(int usb_fd, const uint8_t *frame, size_t len)
 	}
 }
 
-static void
-pump_local_sockets(int usb_fd)
+static bool
+pump_local_sockets(int usb_fd, int timeout_ms)
 {
 	struct pollfd pfds[MAX_CONNS];
 	int map[MAX_CONNS];
 	int nfds = 0;
+	bool did_io = false;
 
 	for (int i = 0; i < MAX_CONNS; i++) {
 		if (conns[i].used && conns[i].fd >= 0) {
@@ -364,8 +365,14 @@ pump_local_sockets(int usb_fd)
 			nfds++;
 		}
 	}
-	if (nfds == 0 || poll(pfds, (nfds_t)nfds, 0) <= 0) {
-		return;
+	if (nfds == 0) {
+		if (timeout_ms > 0) {
+			usleep((useconds_t)timeout_ms * 1000u);
+		}
+		return false;
+	}
+	if (poll(pfds, (nfds_t)nfds, timeout_ms) <= 0) {
+		return false;
 	}
 	uint8_t buf[MAX_TCP_PAYLOAD];
 	for (int k = 0; k < nfds; k++) {
@@ -378,12 +385,15 @@ pump_local_sockets(int usb_fd)
 			send_tcp_pkt(usb_fd, c->dev_port, c->host_port, c->tx_seq, c->rx_seq,
 			    TH_ACK, buf, (size_t)n);
 			c->tx_seq += (uint32_t)n;
+			did_io = true;
 		} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
 			send_tcp_pkt(usb_fd, c->dev_port, c->host_port, c->tx_seq, c->rx_seq,
 			    TH_FIN | TH_ACK, NULL, 0);
 			close_conn(c);
+			did_io = true;
 		}
 	}
+	return did_io;
 }
 
 /*
@@ -466,11 +476,20 @@ main(void)
 				say("usb read error %d; resetting sessions", errno);
 				break;
 			}
-			pump_local_sockets(usb_fd);
-			/* a connection that is open but quiet: every millisecond for a second, then every five */
-			quiet = r > 0 ? 0 : quiet + 1;
-			if (r <= 0) {
-				usleep(quiet > 1000 ? 5000 : 1000);
+			/*
+			 * /dev/hakios-usbmux uses eno_select, so poll local sockets with progressive backoff
+			 * (2 ms active -> 10 ms after 20 quiet loops -> 25 ms after 100 quiet loops) when USB
+			 * has no immediate data, keeping wakeups under ~40/s instead of ~875/s.
+			 */
+			int wait_ms = 0;
+			if (r <= 0 && any_conn()) {
+				wait_ms = (quiet > 100u) ? 25 : (quiet > 20u ? 10 : 2);
+			}
+			bool local_io = pump_local_sockets(usb_fd, wait_ms);
+			if (r > 0 || local_io) {
+				quiet = 0;
+			} else if (quiet < 1000u) {
+				quiet++;
 			}
 		}
 		close_all_conns();

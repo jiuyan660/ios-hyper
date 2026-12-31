@@ -2954,11 +2954,27 @@ ring_yield(uint32_t data)
 	ring(0);
 }
 
+/* push only the words [from, to) just emitted into `ring` out of the CPU cache (with dsb sy before WPTR goes out) */
+static void
+ring_to_memory(const struct gpu_block *rb, uint32_t from, uint32_t to)
+{
+	if (from < to) {
+		to_memory(rb->memory + (vm_offset_t)from * 4, (vm_size_t)(to - from) * 4);
+	} else if (from > to) {
+		to_memory(rb->memory + (vm_offset_t)from * 4, (vm_size_t)(RING_WORDS - from) * 4);
+		if (to != 0) {
+			to_memory(rb->memory, (vm_size_t)to * 4);
+		}
+	} else {
+		__asm__ volatile ("dsb sy");
+	}
+}
+
 /* the ring's new wptr to the core if it is the current ring and no switch is in flight (a6xx_flush), else for later */
 static void
-ring_flush(uint32_t r)
+ring_flush(uint32_t r, uint32_t from)
 {
-	to_memory(ring_blocks[r]->memory, ring_blocks[r]->size);
+	ring_to_memory(ring_blocks[r], from, *ring_ats[r]);
 	if (!preempt_in_flight() && cur_ring == r) {
 		Gw(G8_CP_RB_WPTR, *ring_ats[r]);
 	} else {
@@ -3237,6 +3253,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	preempt_stat.submitted[r]++;
 
 	ring_select(r);
+	uint32_t ring_start = *ring_ats[r];
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	ring_pseudo_regs(r);
 	ring_command(CP_REG_TO_MEM, 3);
@@ -3292,7 +3309,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring(MARKER_IFPC_ON);
 	ring_yield(1);
 	ring_select(0);
-	ring_flush(r);
+	ring_flush(r, ring_start);
 	preempt_trigger();
 	lck_mtx_unlock(preempt_lock);
 	thread_wakeup((event_t)&preempt_poller);
@@ -3373,6 +3390,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (++fence == 0) {
 		fence = 1;
 	}
+	uint32_t ring_start = ring_at;
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	times_pid[fence % TIMES] = proc_selfpid();
 	ring_time(fence, 0);
@@ -3412,7 +3430,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring_thread(THREAD_BOTH);
 	ring_command(CP_SET_MARKER, 1);
 	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
-	to_memory(core_ring.memory, core_ring.size);
+	ring_to_memory(&core_ring, ring_start, ring_at);
 	Gw(G8_CP_RB_WPTR, ring_at);
 	gov_submitted();
 	return fence;
@@ -4151,7 +4169,7 @@ static TUNABLE(uint32_t, gov_wake_mhz, "gpu8_wake_mhz", 902);
 #define GOV_LEAST               6               /* 500 MHz (was 5 = 422 MHz): keep 120 Hz scrolling crisp while drawing */
 #define GOV_LOAD                50
 #define GOV_JUMP                85
-#define GOV_DOWN_LOOKS          ((350 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
+#define GOV_DOWN_LOOKS          ((200 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
 #define GOV_STUCK_LOOKS         (5000 / GOV_LOOK_MS)            /* 5 s (the service resets a core after 3: BoardGPU.cpp GPU_STUCK_MS) */
 
 /* the first speed at least gpu8_wake_mhz (646 MHz, as before, if none is) */
@@ -4172,7 +4190,7 @@ gov_wake_index(void)
  * frame. Now also: the speed at which the longest submission since the last look would have taken gpu8_frame_us
  * (default 4 ms; 0 = by load alone, as before) -- up at once, down as before (after GOV_DOWN_LOOKS).
  */
-static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 2500);
+static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 3500);
 static uint32_t frame_raised;           /* looks that went higher for a frame's time than load would have (the 30 s line) */
 
 static bool

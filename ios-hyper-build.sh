@@ -196,7 +196,7 @@ step_boot() {
 		nm_arg=" metal_nm=1"
 	fi
 	local irq_args=""
-	for kv in gpu_irq=1 ipcc_irq=1 ssc_demand=1; do
+	for kv in gpu_irq=1 ipcc_irq=1 ssc_demand=1 gpu_fair_ms=12; do
 		local key="${kv%%=*}="
 		if [[ " ${BOOT_ARGS_EXTRA:-} " != *" $key"* ]]; then
 			irq_args="$irq_args $kv"
