@@ -12,10 +12,25 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
+
+static bool
+bootarg_has(const char *key)
+{
+	char args[1024] = { 0 };
+	size_t sz = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) != 0) {
+		return false;
+	}
+	args[sz < sizeof(args) ? sz : sizeof(args) - 1] = '\0';
+	return strstr(args, key) != NULL;
+}
 
 static void
 say(const char *format, ...)
@@ -46,14 +61,17 @@ hakios_oslog_init(void)
 	uint32_t size = sizeof(path);
 	int fd;
 
+	const char *prog = getprogname() ?: "";
+	bool quiet_wifid = (strcmp(prog, "wifid") == 0 && !bootarg_has("wifi_log=1") && access("/var/hakios-wifi-log", F_OK) != 0);
+
 	if (getenv("HAKIOS_OSLOG") != NULL) {
-		say("os_log on the console");
+		say(quiet_wifid ? "os_log quiet (/dev/null; set wifi_log=1 for console)" : "os_log on the console");
 		return;
 	}
 	if (_NSGetExecutablePath(path, &size) != 0) {
 		return;
 	}
-	if ((fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK)) >= 0) {
+	if ((fd = open(quiet_wifid ? "/dev/null" : "/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK)) >= 0) {
 		dup2(fd, STDERR_FILENO);
 		if (fd != STDERR_FILENO) {
 			close(fd);

@@ -1599,7 +1599,140 @@ push_ours(UIViewController *from, UIViewController *page)
 
 // ---------- Xiaomi ----------
 
-typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartFrontAod, HKPartAccess, HKPartIR, HKPartDiag };
+// JIT: the applications that may run code of their own. One executable's name per line, in this file and in the kernel
+// (kern.hakios.jit_apps, drivers/board/jit_apps.c); SpringBoard hands the kernel the file after a start (components/rear/sb_rear.c).
+#define JIT_FILE @"/var/mobile/Library/Preferences/com.ioshyper.jit-apps"
+
+static NSMutableOrderedSet<NSString *> *
+jit_apps(void)
+{
+	NSString *t = [NSString stringWithContentsOfFile:JIT_FILE encoding:NSUTF8StringEncoding error:nil];
+	NSMutableOrderedSet *set = [NSMutableOrderedSet orderedSet];
+	for (NSString *line in [t componentsSeparatedByString:@"\n"]) {
+		if (line.length > 0) {
+			[set addObject:line];
+		}
+	}
+	return set;
+}
+
+static BOOL
+jit_set(NSString *name, BOOL on)
+{
+	NSMutableOrderedSet *set = jit_apps();
+	if (on) {
+		[set addObject:name];
+	} else {
+		[set removeObject:name];
+	}
+	NSString *t = [set.array componentsJoinedByString:@"\n"];
+	const char *c = t.UTF8String;
+	if (sysctlbyname("kern.hakios.jit_apps", NULL, NULL, (void *)c, strlen(c) + 1) != 0) {
+		say(@"xiaomi: JIT for %@: the kernel says %d", name, errno);
+		return NO;
+	}
+	return [t writeToFile:JIT_FILE atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+@interface HKJITController : UITableViewController
+@end
+
+@implementation HKJITController {
+	NSArray<NSArray *> *_apps;              // name, executable, identifier
+	NSSet<NSString *> *_on;
+	BOOL _zh;
+}
+
+- (instancetype)init
+{
+	self = [super initWithStyle:UITableViewStyleInsetGrouped];
+	if (self) {
+		_zh = chinese();
+		self.title = @"JIT";
+	}
+	return self;
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+	[super viewWillAppear:animated];
+	NSMutableArray *apps = [NSMutableArray array];
+	Class ws = objc_getClass("LSApplicationWorkspace");
+	id space = [ws respondsToSelector:sel_registerName("defaultWorkspace")] ? ((id (*)(id, SEL))objc_msgSend)(ws, sel_registerName("defaultWorkspace")) : nil;
+	SEL of = sel_registerName("applicationsOfType:");
+	NSArray *all = [space respondsToSelector:of] ? ((id (*)(id, SEL, unsigned long))objc_msgSend)(space, of, 0) : nil;      // (0: installed by the owner)
+	for (id app in all) {
+		NSString *(^text)(const char *) = ^NSString *(const char *name) {
+			SEL s = sel_registerName(name);
+			id v = [app respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(app, s) : nil;
+			return [v isKindOfClass:NSString.class] && [v length] > 0 ? v : nil;
+		};
+		NSString *program = text("bundleExecutable"), *name = text("localizedName") ?: program, *ident = text("applicationIdentifier");
+		if (program != nil && ident != nil && ![program containsString:@"\n"]) {
+			[apps addObject:@[ name, program, ident ]];
+		}
+	}
+	[apps sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
+		return [a[0] localizedStandardCompare:b[0]];
+	}];
+	_apps = apps;
+	_on = jit_apps().set;
+	say(@"xiaomi: JIT: %lu application(s), %lu on", (unsigned long)apps.count, (unsigned long)_on.count);
+	[self.tableView reloadData];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+	(void)tableView;
+	(void)section;
+	return (NSInteger)_apps.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+	(void)tableView;
+	(void)section;
+	return _zh ? @"允许使用 JIT 的 App" : @"Allow JIT in Apps";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
+{
+	(void)tableView;
+	(void)section;
+	return _zh ? @"JIT 允许 App 运行自行生成的代码，模拟器通常需要它。这会降低该 App 的安全保护，请仅为你信任的 App 开启。更改会在下次打开该 App 时生效。"
+	           : @"JIT lets an app run code that it creates itself. Emulators often need it. It lowers the protection of that app, so turn it on only for apps you trust. Changes apply the next time you open the app.";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"jit"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"jit"];
+	NSArray *app = _apps[(NSUInteger)indexPath.row];
+	NSString *program = app[1];
+	SEL icon = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+	cell.textLabel.text = app[0];
+	cell.imageView.image = [UIImage respondsToSelector:icon]
+	    ? ((id (*)(id, SEL, id, int, CGFloat))objc_msgSend)(UIImage.class, icon, app[2], 0, UIScreen.mainScreen.scale) : nil;       // (0: the size of a Settings row)
+	cell.selectionStyle = UITableViewCellSelectionStyleNone;
+	UISwitch *s = [UISwitch new];
+	s.on = [_on containsObject:program];
+	__weak UISwitch *ws = s;
+	__weak HKJITController *me = self;
+	[s addAction:[UIAction actionWithHandler:^(UIAction *a) {
+		(void)a;
+		if (!jit_set(program, ws.isOn)) {
+			[ws setOn:!ws.isOn animated:YES];
+		}
+		HKJITController *c = me;
+		if (c != nil) {
+			c->_on = jit_apps().set;
+		}
+	}] forControlEvents:UIControlEventValueChanged];
+	cell.accessoryView = s;
+	return cell;
+}
+@end
+
+typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartFrontAod, HKPartAccess, HKPartIR, HKPartDiag, HKPartJIT };
 
 static UIImage *
 xiaomi_tool_icon(UIColor *bg, NSString *symbolName)
@@ -1640,6 +1773,9 @@ xiaomi_tool_icon(UIColor *bg, NSString *symbolName)
 		}
 		if (rear_sysctl_get("hw.nx789j_edgeback_enable", -1) >= 0) {
 			[pages addObject:@(HKPartAccess)];
+		}
+		if (sysctlbyname("kern.hakios.jit_apps", NULL, &(size_t){ 0 }, NULL, 0) == 0) {
+			[pages addObject:@(HKPartJIT)];
 		}
 		if (pages.count != 0) {
 			[parts addObject:pages];
@@ -1709,6 +1845,11 @@ xiaomi_tool_icon(UIColor *bg, NSString *symbolName)
 		cell.imageView.image = xiaomi_tool_icon([UIColor colorWithRed:0.16 green:0.68 blue:0.48 alpha:1], @"waveform.path.ecg");
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		break;
+	case HKPartJIT:
+		cell.textLabel.text = @"JIT";
+		cell.imageView.image = symbol_icon(@"bolt.fill", [UIColor colorWithRed:0.35 green:0.34 blue:0.84 alpha:1]);
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		break;
 	}
 	return cell;
 }
@@ -1737,6 +1878,9 @@ xiaomi_tool_icon(UIColor *bg, NSString *symbolName)
 		break;
 	case HKPartDiag:
 		push_ours(self, [[HKDiagController alloc] initWithChinese:_zh]);
+		break;
+	case HKPartJIT:
+		push_ours(self, [HKJITController new]);
 		break;
 	default:
 		break;

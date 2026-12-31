@@ -14,6 +14,11 @@
  *   random   thousands of random changes, commits of every kind between them, and after each round the device as it
  *            was at a random write (power lost there) mounted again: its tree must be the last commit that was down.
  *   chain    more deltas than RF_MAX_DELTAS: a full commit comes by itself, and the store reads back throughout.
+ *   cache    the read cache and read-ahead fit the shared data budget or are left out.
+ *   drain    page in a file while a commit waits for an earlier flash read.
+ *   race     ramfs.c's own ramfs_read and ramfs_pagein (cut out of the file into ramfs_reads.inc) in several threads, on a
+ *            slow device, while files are written, cut and committed: every page read is one whole version of that page
+ *            of that file, no older than the one there when the read began, and the read cache is what the device has.
  *   save     (by hand, with an image path) a random tree, unmounted (a full commit), the device and the tree's
  *            description written out; `load PATH` mounts such a device and compares. Built a second time against the
  *            files as they were before the deltas (-DRAMFS_OLD, their ramfs_nodes.inc and ramfs_flash.h on the include
@@ -22,6 +27,7 @@
  */
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,6 +39,7 @@
 #include <sys/queue.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ---- the kernel, stood in for ---- */
 
@@ -49,12 +56,13 @@ enum vtype { VNON, VREG, VDIR, VBLK, VCHR, VLNK, VSOCK, VFIFO, VBAD };
 typedef void *vnode_t;
 typedef void *mount_t;
 typedef int lck_rw_t;
-typedef int lck_mtx_t;
+typedef pthread_mutex_t lck_mtx_t;      /* (all zero is one that can be locked) */
 typedef int zalloc_flags_t;
 typedef int kern_return_t;
 typedef int kma_flags_t;
 typedef int vm_map_range_id_t;
 typedef uintptr_t vm_offset_t;
+typedef size_t vm_size_t;
 typedef void *thread_t;
 typedef int wait_result_t;
 typedef uint64_t user_addr_t;
@@ -70,7 +78,7 @@ typedef uint64_t user_addr_t;
 #define KMA_ZERO                0
 #define KMA_NOPAGEWAIT          0
 #define KMA_DATA                0
-#define KMA_DATA_SHARED         0
+#define KMA_DATA_SHARED         1
 #define VM_KERN_MEMORY_FILE     0
 #define LCK_ATTR_NULL           NULL
 #define PRIBIO                  16
@@ -78,6 +86,18 @@ typedef uint64_t user_addr_t;
 enum { KMEM_RANGE_ID_FIRST = 1, KMEM_RANGE_ID_PTR_1, KMEM_RANGE_ID_IO, KMEM_RANGE_ID_DATA, KMEM_RANGE_ID_DATA_SHARED,
        KMEM_RANGE_ID_MAX = KMEM_RANGE_ID_DATA_SHARED };
 
+/* zeroed; whole pages are page-aligned, as the kernel's are (ramfs_read reads straight into such a buffer) */
+static void *
+t_kalloc_data(size_t size)
+{
+	void *p;
+
+	if (size == 0 || size % PAGE_SIZE != 0) {
+		return calloc(1, size);
+	}
+	p = aligned_alloc(PAGE_SIZE, size);
+	return p != NULL ? memset(p, 0, size) : NULL;
+}
 #define KT_PICK(_1, _2, _3, name, ...)  name
 #define kt2(type, flags)                ((type *)calloc(1, sizeof(type)))
 #define kt3(type, n, flags)             ((type *)calloc((n), sizeof(type)))
@@ -85,21 +105,27 @@ enum { KMEM_RANGE_ID_FIRST = 1, KMEM_RANGE_ID_PTR_1, KMEM_RANGE_ID_IO, KMEM_RANG
 #define kf3(type, n, p)                 free(p)
 #define kalloc_type(...)                KT_PICK(__VA_ARGS__, kt3, kt2, x)(__VA_ARGS__)
 #define kfree_type(...)                 KT_PICK(__VA_ARGS__, kf3, kf2, x)(__VA_ARGS__)
-#define kalloc_data(size, flags)        calloc(1, (size))
+#define kalloc_data(size, flags)        t_kalloc_data(size)
 #define kfree_data(p, size)             free(p)
 #define os_atomic_load(p, o)            (*(p))
 #define os_atomic_inc(p, o)             (++*(p))
 #define os_atomic_dec(p, o)             (--*(p))
+#define os_atomic_add(p, n, o)          (*(p) += (n))
+#define os_atomic_sub(p, n, o)          (*(p) -= (n))
 #define LCK_GRP_DECLARE(name, str)      int name
 #define lck_rw_init(l, g, a)            ((void)0)
 #define lck_rw_destroy(l, g)            ((void)0)
 #define lck_mtx_init(l, g, a)           ((void)0)
 #define lck_mtx_destroy(l, g)           ((void)0)
-#define lck_mtx_lock(l)                 ((void)0)
-#define lck_mtx_unlock(l)               ((void)0)
+#define lck_mtx_lock(l)                 ((void)pthread_mutex_lock(l))
+#define lck_mtx_unlock(l)               ((void)pthread_mutex_unlock(l))
+#define LCK_MTX_DECLARE(name, grp)      lck_mtx_t name = PTHREAD_MUTEX_INITIALIZER
 #define TUNABLE(type, name, key, value) type name = (value)
 #define SYSCTL_PROC(...)                extern int fake_unused_sysctl
 #define CTLTYPE_INT 0
+#define CTLTYPE_STRING 0
+#define CTLFLAG_RD 0
+#define SYSCTL_OUT(req, p, n)           ((void)(req), (void)(p), (void)(n), 0)
 #define CTLFLAG_RW 0
 #define CTLFLAG_LOCKED 0
 #define OID_AUTO 0
@@ -131,12 +157,20 @@ static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *ns) { *ns = a; }
 static struct mach_vm_range all_shared = { 0, ~(uintptr_t)0 };
 static struct mach_vm_range *kmem_range(vm_map_range_id_t id) { (void)id; return &all_shared; }
 static void *kernel_map;
+static bool refuse_pool;
 static kern_return_t
 kmem_alloc(void *map, vm_offset_t *addr, size_t size, int flags, int tag)
 {
-	void *p = aligned_alloc(PAGE_SIZE, size);
+	void *p;
 
-	(void)map; (void)flags; (void)tag;
+	(void)map; (void)tag;
+	if (size > PAGE_SIZE) {
+		assert(flags & KMA_DATA_SHARED);
+		if (refuse_pool) {
+			return KERN_NO_SPACE;
+		}
+	}
+	p = aligned_alloc(PAGE_SIZE, size);
 	if (p == NULL) {
 		return KERN_NO_SPACE;
 	}
@@ -150,7 +184,17 @@ unsigned int vm_page_free_count = 1u << 20;
 static int sysctl_handle_int(struct sysctl_oid *o, int *v, int a, struct sysctl_req *r) { (void)o; (void)v; (void)a; (void)r; return 0; }
 static kern_return_t kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *th) { (void)fn; (void)arg; (void)th; return KERN_FAILURE; }
 static void thread_deallocate(thread_t t) { (void)t; }
-static int msleep(void *chan, lck_mtx_t *l, int pri, const char *w, struct timespec *ts) { (void)chan; (void)l; (void)pri; (void)w; (void)ts; return 0; }
+static lck_mtx_t *held_for_pagein;
+static int
+msleep(void *chan, lck_mtx_t *l, int pri, const char *w, struct timespec *ts)
+{
+	(void)chan; (void)pri; (void)w; (void)ts;
+	assert(l != held_for_pagein);
+	pthread_mutex_unlock(l);
+	usleep(20);
+	pthread_mutex_lock(l);
+	return 0;
+}
 static void wakeup(void *chan) { (void)chan; }
 
 /* the device: memory, every write logged (offset, a copy) so the device as of any write can be made again */
@@ -161,6 +205,7 @@ static struct wlog *wlog;
 static size_t nwlog, wlog_cap;
 static bool logging;
 static uint64_t dev_writes;
+static bool dev_slow;                   /* the race's: a read or write takes a while */
 
 int
 hakios_vblk_rw(uint64_t off, void *data, size_t len, bool write)
@@ -168,8 +213,20 @@ hakios_vblk_rw(uint64_t off, void *data, size_t len, bool write)
 	if (off + len > (uint64_t)DEV_BLOCKS * PAGE_SIZE) {
 		return EIO;
 	}
+	if (dev_slow) {
+		usleep(write ? 50 : 60);
+	}
 	if (!write) {
+		static uint32_t turn;
+
+		if (held_for_pagein) {
+			assert(pthread_mutex_trylock(held_for_pagein) == EBUSY);
+		}
 		memcpy(data, dev + off, len);
+		/* (some reads end later than a commit or two: their blocks must not be given away meanwhile) */
+		if (dev_slow && __atomic_add_fetch(&turn, 1, __ATOMIC_RELAXED) % 16 == 0) {
+			usleep(8000);
+		}
 		return 0;
 	}
 	memcpy(dev + off, data, len);
@@ -204,6 +261,39 @@ static bool quiet = true;
 #define printf(...)     (quiet ? 0 : printf(__VA_ARGS__))
 #include "ramfs_nodes.inc"
 #include "ramfs_flash.h"
+
+/* ---- ramfs.c's ramfs_read and ramfs_pagein, with a uio and a upl that are plain memory ---- */
+
+struct uio { uint8_t *to; uint64_t off, resid; };
+struct vnop_read_args { vnode_t a_vp; struct uio *a_uio; };
+typedef struct { void *mem; uint32_t committed; } *upl_t;
+struct vnop_pagein_args { vnode_t a_vp; upl_t a_pl; uint32_t a_pl_offset; off_t a_f_offset; size_t a_size; int a_flags; };
+#undef RAMFS_NODE
+#define RAMFS_NODE(vp)                  ((struct ramfs_node *)(vp))
+#define uio_offset(u)                   ((off_t)(u)->off)
+#define uio_resid(u)                    ((u)->resid)
+#define ramfs_sync_mapping(vp, node)    ((void)0)
+typedef uint32_t upl_size_t;
+typedef uint32_t upl_offset_t;
+#define UPL_NOCOMMIT                    1
+#define UPL_ABORT_ERROR                 0
+#define UPL_ABORT_FREE_ON_EMPTY         0
+#define UPL_COMMIT_CLEAR_DIRTY          0
+#define UPL_COMMIT_FREE_ON_EMPTY        0
+#define ubc_upl_map(u, a)               (*(a) = (vm_offset_t)(u)->mem, KERN_SUCCESS)
+#define ubc_upl_unmap(u)                ((void)0)
+#define ubc_upl_commit_range(u, o, n, f) ((void)((u)->committed = (n)))
+#define ubc_upl_abort_range(u, o, n, f) ((void)0)
+static int
+uiomove(const char *from, int n, struct uio *u)
+{
+	memcpy(u->to, from, (size_t)n);
+	u->to += n;
+	u->off += (uint64_t)n;
+	u->resid -= (uint64_t)n;
+	return 0;
+}
+#include "ramfs_reads.inc"
 
 /* ---- a mount, as ramfs_mount() makes one ---- */
 
@@ -429,7 +519,7 @@ bput(struct buf *b, const char *fmt, ...)
 
 	for (;;) {
 		va_start(ap, fmt);
-		k = vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap);
+		k = vsnprintf(b->p ? b->p + b->n : NULL, b->cap - b->n, fmt, ap);
 		va_end(ap);
 		if ((size_t)k < b->cap - b->n) {
 			b->n += (size_t)k;
@@ -660,7 +750,7 @@ some_why(void)
 }
 
 static int failures;
-#define CHECK(cond, ...) do { if (!(cond)) { quiet = false; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
+#define CHECK(cond, ...) do { if (!(cond)) { quiet = false; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); __atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED); } } while (0)
 
 static void
 fresh_device(void)
@@ -670,6 +760,102 @@ fresh_device(void)
 }
 
 /* ---- scenarios ---- */
+
+static void
+scenario_cache(void)
+{
+	uint32_t cache = (1u << 20) / RF_BSIZE, ahead = RF_RA_POOL_N * RF_READ_BATCH;
+	const struct {
+		uint32_t room;
+		bool refuse, cached, ra;
+	} cases[] = {
+		{ cache - 1,         false, false, false },
+		{ cache,             false, true,  false },
+		{ cache + ahead - 1, false, true,  false },
+		{ cache + ahead,     false, true,  true  },
+		{ cache + ahead,     true,  false, false },
+	};
+
+	fresh_device();
+	ramfs_rcache_mb = 1;
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		int error;
+		uint64_t start = ramfs_shared_cap(2) - cases[i].room - 2;  /* scratch and mbuf */
+		struct ramfs_mount *rm;
+		struct ramfs_flash *f;
+
+		ramfs_shared_pages = start;
+		refuse_pool = cases[i].refuse;
+		rm = t_mount(&error);
+		CHECK(rm != NULL, "mount with %u pages to spare (%d)", cases[i].room, error);
+		if (!rm) {
+			return;
+		}
+		f = rm->rm_flash;
+		CHECK(f->rcache_n == (cases[i].cached ? cache : 0), "cache with %u pages", cases[i].room);
+		CHECK((f->rcache_ra_pool != 0) == cases[i].ra, "read-ahead with %u pages", cases[i].room);
+		CHECK(ramfs_shared_pages == start + 2 + f->rcache_n + (f->rcache_ra_pool ? ahead : 0), "pool charges");
+		ramfs_flash_close(rm);
+		ramfs_flash_free(rm);
+		CHECK(ramfs_shared_pages == start, "pool charges returned");
+	}
+}
+
+/* A commit has dropped rm_lock to drain a reader. The fault must finish with that reader still out. */
+static void
+scenario_drain(void)
+{
+	int error;
+	struct ramfs_mount *rm;
+	struct ramfs_node *node;
+	uint8_t *mem = aligned_alloc(PAGE_SIZE, 2 * PAGE_SIZE);
+	typeof(*(upl_t)0) upl = { .mem = mem };
+	struct vnop_pagein_args a = { .a_pl = &upl, .a_size = 2 * PAGE_SIZE };
+
+	fresh_device();
+	ramfs_rcache_mb = 0;   /* force the reads through the device */
+	rm = t_mount(&error);
+	CHECK(rm != NULL, "mount (%d)", error);
+	if (!rm) {
+		return;
+	}
+	node = t_create(rm, rm->rm_root, "mapped", VREG, NULL);
+	a.a_vp = node;
+	t_write(node, 0, PAGE_SIZE + 37, 19);
+	CHECK(ramfs_flash_commit(rm, "timer") == 0, "first commit");
+	memset(mem, 0xff, 2 * PAGE_SIZE);
+	rm->rm_flash->rf_readers = 1;
+	rm->rm_flash->rf_committing = true;
+	held_for_pagein = &rm->rm_lock;
+	CHECK(ramfs_pagein(&a) == 0 && upl.committed == 2 * PAGE_SIZE, "pagein during reader drain");
+	held_for_pagein = NULL;
+	CHECK(rm->rm_flash->rf_readers == 1 && rm->rm_flash->rf_committing, "drain still pending");
+	for (unsigned i = 0; i < 2 * PAGE_SIZE; i++) {
+		uint8_t want = i < node->rn_size ? (uint8_t)(19 + i * 2654435761u) : 0;
+
+		CHECK(mem[i] == want, "pagein byte %u", i);
+		if (failures) {
+			break;
+		}
+	}
+	free(mem);
+}
+
+/* every block the read cache has is what the device has there */
+static void
+check_cache(struct ramfs_mount *rm, const char *when)
+{
+	struct ramfs_flash *f = rm->rm_flash;
+
+	for (uint32_t i = 0; i < f->rcache_n; i++) {
+		uint64_t b = f->rcache_ents[i].blk;
+
+		if (b != 0) {
+			CHECK(memcmp((void *)(f->rcache_pool + (vm_offset_t)i * RF_BSIZE), dev + b * RF_BSIZE, RF_BSIZE) == 0,
+			    "%s: block %llu in the read cache is not what the device has", when, (unsigned long long)b);
+		}
+	}
+}
 
 /* rounds of changes and commits; after each, power lost at a random write, the device mounted as it was there */
 static void
@@ -720,6 +906,7 @@ scenario_random(unsigned rounds, unsigned changes)
 			}
 		}
 		logging = false;
+		check_cache(rm, "random");
 
 		/* power lost after `cut` of the round's writes: the newest commit whose writes all went down is the tree */
 		cut = rnd(nwlog + 1);
@@ -757,6 +944,186 @@ scenario_random(unsigned rounds, unsigned changes)
 	quiet = false;
 	printf("random: %u rounds of %u changes: %llu full commits and %llu deltas, every cut read back as the last commit down\n",
 	    rounds, changes, (unsigned long long)fulls, (unsigned long long)deltas);
+	quiet = true;
+}
+
+/*
+ * RACE_FILES files; a page's words are all its stamp: file, page, version (a page's versions only go up). A page whose
+ * file was cut inside it and grew again would mix, so files are cut at whole pages, and a page grown over is zeros.
+ */
+#define RACE_FILES      6u
+#define RACE_PAGES      96u
+static struct ramfs_node *race_node[RACE_FILES];
+static uint32_t race_version[RACE_FILES][RACE_PAGES];   /* atomically; written before the page is */
+static uint32_t race_floor[RACE_FILES][RACE_PAGES];     /* the last whole write done; 0 while the page may be cut */
+static uint32_t race_cuts[RACE_FILES];                 /* how often the file was to be cut: zeros are right around one */
+static bool race_stop;
+static uint64_t race_reads, race_pages;
+#define FAILED()        (__atomic_load_n(&failures, __ATOMIC_RELAXED) != 0)
+
+static bool
+race_check(uint32_t file, uint32_t page, const uint8_t *p, uint32_t floor, const char *how)
+{
+	const uint64_t *w = (const uint64_t *)p;
+	uint32_t version = (uint32_t)w[0];
+
+	for (uint32_t i = 1; i < PAGE_SIZE / 8; i++) {
+		if (w[i] != w[0]) {
+			CHECK(false, "%s: file %u page %u is torn at word %u: %llx, %llx", how, file, page, i,
+			    (unsigned long long)w[0], (unsigned long long)w[i]);
+			return false;
+		}
+	}
+	if (w[0] == 0) {
+		CHECK(floor == 0, "%s: file %u page %u reads as zeros, version %u was there", how, file, page, floor);
+		return floor == 0;
+	}
+	CHECK((w[0] >> 32) == ((uint64_t)(file + 1) << 16 | page), "%s: file %u page %u has another's contents: %llx", how, file,
+	    page, (unsigned long long)w[0]);
+	CHECK(version >= floor, "%s: file %u page %u is old: version %u, %u was there", how, file, page, version, floor);
+	return !FAILED();
+}
+
+static void *
+race_reader(void *arg)
+{
+	uint64_t x = 0x9e3779b97f4a7c15ull * (uint64_t)(uintptr_t)arg;
+	uint8_t *mem = aligned_alloc(PAGE_SIZE, RACE_PAGES * PAGE_SIZE);
+	uint32_t floor[RACE_PAGES];
+
+	while (!__atomic_load_n(&race_stop, __ATOMIC_ACQUIRE) && !FAILED()) {
+		uint32_t file, first, n, got, cuts;
+		bool pagein;
+
+		x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+		file = (uint32_t)(x % RACE_FILES);
+		first = (uint32_t)((x >> 8) % RACE_PAGES);
+		n = 1 + (uint32_t)((x >> 20) % ((x >> 41) & 1 ? MIN(4u, RACE_PAGES - first) : RACE_PAGES - first));
+		pagein = (x >> 40) & 1;
+		cuts = __atomic_load_n(&race_cuts[file], __ATOMIC_ACQUIRE);
+		for (uint32_t k = 0; k < n; k++) {
+			floor[k] = __atomic_load_n(&race_floor[file][first + k], __ATOMIC_ACQUIRE);
+		}
+		if (pagein) {
+			typeof(*(upl_t)0) upl = { .mem = mem };
+			struct vnop_pagein_args a = { .a_vp = race_node[file], .a_pl = (void *)&upl,
+				.a_f_offset = (off_t)first * PAGE_SIZE, .a_size = (size_t)n * PAGE_SIZE };
+
+			(void)ramfs_pagein(&a);
+			got = upl.committed / PAGE_SIZE;
+		} else {
+			struct uio u = { .to = mem, .off = (uint64_t)first * PAGE_SIZE, .resid = (uint64_t)n * PAGE_SIZE };
+			struct vnop_read_args a = { .a_vp = race_node[file], .a_uio = &u };
+
+			CHECK(ramfs_read(&a) == 0, "read");
+			got = (uint32_t)((u.off - (uint64_t)first * PAGE_SIZE) / PAGE_SIZE);
+		}
+		for (uint32_t k = 0; k < got; k++) {
+			/* (cut while it was read, and maybe written again since: zeros are right) */
+			bool cut = __atomic_load_n(&race_cuts[file], __ATOMIC_ACQUIRE) != cuts;
+
+			if (!race_check(file, first + k, mem + (size_t)k * PAGE_SIZE, cut ? 0 : floor[k],
+			    pagein ? "pagein" : "read")) {
+				break;
+			}
+		}
+		__atomic_fetch_add(&race_reads, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&race_pages, got, __ATOMIC_RELAXED);
+	}
+	free(mem);
+	return NULL;
+}
+
+static void
+race_write(struct ramfs_mount *rm, uint32_t file, uint32_t page)
+{
+	struct ramfs_node *node = race_node[file];
+	uint32_t version = ++race_version[file][page];
+	uint64_t stamp = ((uint64_t)(file + 1) << 16 | page) << 32 | version, *w;
+
+	lck_mtx_lock(&rm->rm_lock);
+	t_write(node, (uint64_t)page * PAGE_SIZE, PAGE_SIZE, 0);
+	w = node->rn_pages[page];
+	for (uint32_t i = 0; i < PAGE_SIZE / 8; i++) {
+		w[i] = stamp;
+	}
+	lck_mtx_unlock(&rm->rm_lock);
+	__atomic_store_n(&race_floor[file][page], version, __ATOMIC_RELEASE);
+}
+
+static void
+scenario_race(unsigned steps)
+{
+	enum { READERS = 6 };
+	pthread_t th[READERS];
+	struct ramfs_mount *rm, *again;
+	uint64_t commits = 0;
+	char *a, *b;
+	int error;
+
+	fresh_device();
+	ramfs_rcache_mb = 2;                    /* (128 pages of RACE_FILES * RACE_PAGES: blocks leave it all the time) */
+	rm = t_mount(&error);
+	CHECK(rm != NULL && rm->rm_flash->rcache_n == 128, "a store with a read cache");
+	for (uint32_t i = 0; i < RACE_FILES; i++) {
+		char name[16];
+
+		snprintf(name, sizeof(name), "race%u", i);
+		race_node[i] = t_create(rm, rm->rm_root, name, VREG, NULL);
+		for (uint32_t p = 0; p < RACE_PAGES; p++) {
+			race_write(rm, i, p);
+		}
+	}
+	CHECK(ramfs_flash_commit(rm, "timer") == 0, "the first commit");
+	dev_slow = true;
+	for (uintptr_t i = 0; i < READERS; i++) {
+		pthread_create(&th[i], NULL, race_reader, (void *)(i + 1));
+	}
+	for (unsigned s = 0; s < steps && !FAILED(); s++) {
+		uint32_t file = (uint32_t)rnd(RACE_FILES), page = (uint32_t)rnd(RACE_PAGES), n = 1 + (uint32_t)rnd(12);
+
+		if (rnd(12) == 0) {
+			for (uint32_t p = page; p < RACE_PAGES; p++) {
+				__atomic_store_n(&race_floor[file][p], 0, __ATOMIC_RELEASE);
+			}
+			__atomic_fetch_add(&race_cuts[file], 1, __ATOMIC_RELEASE);
+			lck_mtx_lock(&rm->rm_lock);
+			t_truncate(race_node[file], (uint64_t)page * PAGE_SIZE);
+			lck_mtx_unlock(&rm->rm_lock);
+		} else {
+			for (uint32_t p = page; p < page + n && p < RACE_PAGES; p++) {
+				race_write(rm, file, p);
+			}
+		}
+		if (rnd(6) == 0) {
+			CHECK(ramfs_flash_commit(rm, some_why()) == 0, "commit");
+			commits++;
+			/* the blocks just given back are the next ones taken: what a late read of one would get wrong */
+			lck_mtx_lock(&rm->rm_lock);
+			rm->rm_flash->cursor = RF_FIRST;
+			lck_mtx_unlock(&rm->rm_lock);
+			usleep((useconds_t)rnd(2000));
+		}
+	}
+	__atomic_store_n(&race_stop, true, __ATOMIC_RELEASE);
+	for (unsigned i = 0; i < READERS; i++) {
+		pthread_join(th[i], NULL);
+	}
+	dev_slow = false;
+	CHECK(rm->rm_flash->rf_readers == 0 && !rm->rm_flash->rf_committing && rm->rm_flash->rcache_ra_busy == 0, "all given back");
+	check_cache(rm, "race");
+	CHECK(rm->rm_flash->rcache_hits > 0 && rm->rm_flash->rcache_ra_pages > 0, "the cache and the read-ahead were used");
+	CHECK(ramfs_flash_commit(rm, "sync") == 0, "the last commit");
+	a = snapshot(rm);
+	again = t_mount(&error);
+	b = again ? snapshot(again) : strdup("");
+	CHECK(strcmp(a, b) == 0, "the store reads back otherwise after the race");
+	free(a);
+	free(b);
+	ramfs_rcache_mb = 64;
+	quiet = false;
+	printf("race: %llu reads (%llu pages) in %d threads against %u changes and %llu commits, each page whole and none old\n",
+	    (unsigned long long)race_reads, (unsigned long long)race_pages, (int)READERS, steps, (unsigned long long)commits);
 	quiet = true;
 }
 
@@ -898,7 +1265,7 @@ int
 main(int argc, char **argv)
 {
 	if (argc < 2) {
-		puts("random chain");
+		puts("random chain cache drain race");
 		return 0;
 	}
 	if (argc > 3) {
@@ -908,6 +1275,12 @@ main(int argc, char **argv)
 		scenario_random(25, 300);
 	} else if (strcmp(argv[1], "chain") == 0) {
 		scenario_chain();
+	} else if (strcmp(argv[1], "cache") == 0) {
+		scenario_cache();
+	} else if (strcmp(argv[1], "drain") == 0) {
+		scenario_drain();
+	} else if (strcmp(argv[1], "race") == 0) {
+		scenario_race(3000);
 	} else if (strcmp(argv[1], "save") == 0 && argc > 2) {
 		scenario_save(argv[2]);
 	} else if (strcmp(argv[1], "load") == 0 && argc > 2) {

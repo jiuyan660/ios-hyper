@@ -12,6 +12,7 @@
  * which persists, and this file can go.
  * Lines on /dev/console: "rear-cc: ...".
  */
+#include <errno.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -428,6 +429,28 @@ draw_the_button(void)
 	return YES;
 }
 
+/* The applications that may use JIT, as Settings > Xiaomi > JIT left them: the kernel's list is empty after every start */
+#define JIT_FILE        "/var/mobile/Library/Preferences/com.ioshyper.jit-apps"
+
+static void
+send_jit_apps(void)
+{
+	char list[2048];
+	int fd = open(JIT_FILE, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0) {
+		return;
+	}
+	n = read(fd, list, sizeof(list) - 1);
+	close(fd);
+	if (n <= 0) {
+		return;
+	}
+	list[n] = 0;
+	rc_say("JIT list to the kernel: %s", sysctlbyname("kern.hakios.jit_apps", NULL, NULL, list, (size_t)n + 1) == 0 ? "ok" : strerror(errno));
+}
+
 __attribute__((constructor))
 static void
 hakios_sb_rear_init(void)
@@ -435,6 +458,7 @@ hakios_sb_rear_init(void)
 	if (strcmp(getprogname(), "SpringBoard") != 0) {
 		return;
 	}
+	send_jit_apps();                        /* (before the first application can be opened) */
 	install_hyperos_cc_repo_hooks();
 	BOOL drawn = draw_the_button();         /* (before Control Center makes its buttons) */
 	/* (never at constructor time: SpringBoard's frameworks are not up yet; 16.5 did it from its own init, later) */

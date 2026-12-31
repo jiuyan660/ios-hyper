@@ -38,6 +38,7 @@ bool ufshc_list_in(void);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);
+int ufshc_quiesce_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks);
 /* (core8 stage 2) writes: windows set once, writes turned on, then WRITE(10)+FUA and SYNCHRONIZE CACHE inside them only */
 int ufshc_windows_set(const struct ufshc_window *w, uint32_t n);
 const char *ufshc_windows_check(struct ufshc_window *w, uint32_t n);

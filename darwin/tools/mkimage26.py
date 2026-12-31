@@ -110,8 +110,9 @@ MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
 METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
     tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
 # --metal: the Metal libraries that stay out all the same, 0.14 GB of machine learning's and the GPU tools' that
-# nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
-# replayer)
+# nothing on the screen draws with (GESS's MLX, Espresso, the GPU trace replayer; MPSNeuralNetwork and MPSNDArray stay in:
+# Photos opens MPSNeuralNetwork compute pipelines when viewing a photo full-screen and aborts with
+# "metallib not found: default.metallib for identifier com.apple.MetalPerformanceShaders.MPSNeuralNetwork" without them)
 METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Library/PrivateFrameworks/Espresso.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False

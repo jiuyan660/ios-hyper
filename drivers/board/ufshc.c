@@ -2266,10 +2266,67 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
  * already stopped): nothing more is sent, what is in flight is waited for, UEFI's list put back.
  * No locks (a stopped processor may hold one).
  */
+extern void hakios_ufs_klog_quiesce(void) __attribute__((weak));
+
+int
+ufshc_quiesce_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
+{
+	uint64_t per = BLOCK != 0 ? hc_slot_buffer / BLOCK : 0, t;
+	struct hc_slot *s = &hc_slots[1];
+	uint32_t bit = 1u << 1;
+
+	if (!hc_usable || !hc_in || hc_dead || !hc_writes_on || per == 0) {
+		return ENXIO;
+	}
+	if (src == NULL || blocks == 0 || !hc_window_has(hc_win, hc_win_n, lun, lba, blocks)) {
+		return EPERM;
+	}
+	if (hc_read(UFSHC_UTRLBA) != hc_list_lo || hc_read(UFSHC_UTRLBAU) != hc_list_hi ||
+	    (hc_read(UFSHC_UTRLRSR) & 1) == 0) {
+		return ENXIO;
+	}
+	for (t = mach_absolute_time(); hc_read(UFSHC_UTRLDBR) != 0 && hc_us_since(t) < 500000;) {
+		__builtin_arm_yield();
+	}
+	if ((hc_read(UFSHC_UTRLDBR) & bit) != 0) {
+		return EBUSY;
+	}
+	while (blocks > 0) {
+		uint64_t k = blocks > per ? per : blocks;
+		struct hc_cmd c;
+		uint32_t cnr = hc_read(UFSHC_UTRLCNR) & bit;
+
+		if (cnr != 0) {
+			hc_write(UFSHC_UTRLCNR, cnr);
+		}
+		memcpy(s->data, src, (size_t)(k * BLOCK));
+		FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)(k * BLOCK));
+		hc_make_write(&c, lun, (uint8_t)s->number, (uint32_t)lba, (uint32_t)k);
+		if (hc_place(s, &c, (uint32_t)(k * BLOCK)) != 0) {
+			return EPERM;
+		}
+		hc_write(UFSHC_UTRLDBR, bit);
+		for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & bit) != 0 && hc_us_since(t) < 500000;) {
+			__builtin_arm_yield();
+		}
+		if ((hc_read(UFSHC_UTRLDBR) & bit) != 0 || (s->utrd[2] & 0xff) != OCS_SUCCESS) {
+			return EIO;
+		}
+		lba += k;
+		src += k * BLOCK;
+		blocks -= k;
+	}
+	return 0;
+}
+
 void
 hakios_ufs_quiesce(void)
 {
 	struct hc_put_back_result r;
+
+	if (hakios_ufs_klog_quiesce != NULL) {
+		hakios_ufs_klog_quiesce();
+	}
 
 	if (hc_kept_count != 0) {
 		hc_say_late("ufs: native: what happened in this run, again:\n");

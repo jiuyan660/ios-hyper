@@ -17,3 +17,6 @@ osfmk/arm64/user_exception_trace.c
 bsd/dev/board/net.c
 bsd/dev/board/bt_host.c
 bsd/kern/kern_minimac.c
+
+# mach/mach_vm.h, which the build makes with MIG
+bsd/dev/board/jit_apps.c

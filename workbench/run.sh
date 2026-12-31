@@ -49,6 +49,7 @@ run() {
 if [ "$TESTS" != arm ]; then
 echo "== the repository's own checks (tools/check-links.py, tools/components.py)"
 outdated tools_test || { python3 "$HERE/tools_test.py" 2>&1 | tail -3 || failed=1; }
+outdated exec_inject_test || { python3 "$HERE/exec_inject_test.py" 2>&1 | tail -3 || failed=1; }
 outdated maintainers_test || { python3 "$HERE/maintainers_test.py" 2>&1 | tail -3 || failed=1; }
 outdated logcheck_test || { python3 "$HERE/logcheck_test.py" 2>&1 | tail -3 || failed=1; }
 outdated phone_day_test || { python3 "$HERE/phone_day_test.py" 2>&1 | tail -3 || failed=1; }
@@ -121,6 +122,8 @@ echo "== the packages put into the prefix of tweaks (components/tweaks/tools/jb-
 outdated jb_preinstall_test || { python3 "$HERE/jb_preinstall_test.py" 2>&1 | tail -3 || failed=1; }
 # the order the tweak loader opens tweaks in, against ElleKit's (components/tweaks/tweak_order.h)
 run tweak_order_test "$HERE/tweak_order_test.c"
+# which heading each control of the Add a Control sheet goes under (components/rear/sb_gallery.c)
+run sb_gallery_test -w -fsanitize=address,undefined "$HERE/sb_gallery_test.c"
 # Choicy's settings in the tweak loader, read from sample preferences (components/tweaks/choicy.h)
 run choicy_test "$HERE/choicy_test.c"
 
@@ -224,8 +227,11 @@ if ! outdated ramfs_flash_test; then
 	: > "$WORK/ramfs/stub/kern/thread.h"
 	: > "$WORK/ramfs/stub/sys/sysctl.h"
 	sed -n '/^#define RAMFS_MAX_NAME/,/^#include "ramfs_flash.h"/p' "$HERE/../fs/ramfs/ramfs.c" | sed '$d' > "$WORK/ramfs/ramfs_nodes.inc"
+	# (its reads too, function by function)
+	awk '/^ramfs_fetch\(|^ramfs_flash_run_len\(|^ramfs_read\(|^ramfs_pagein\(/ { print prev; on = 1 } { prev = $0 } on { print } on && /^}/ { on = 0 }' \
+	    "$HERE/../fs/ramfs/ramfs.c" > "$WORK/ramfs/ramfs_reads.inc"
 	echo "== ramfs_flash_test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" -std=gnu11 -Wall -Wextra -O1 "${SANITIZE[@]}" -I"$WORK/ramfs/stub" -I"$WORK/ramfs" -I"$HERE/../fs/ramfs" \
+	if "$CC" -std=gnu11 -Wall -Wextra -O1 -pthread "${SANITIZE[@]}" -I"$WORK/ramfs/stub" -I"$WORK/ramfs" -I"$HERE/../fs/ramfs" \
 	    "$HERE/ramfs_flash_test.c" -o "$WORK/ramfs_flash_test"; then
 		scenarios "" "$WORK/ramfs_flash_test"
 	else
@@ -239,6 +245,16 @@ if ! outdated awdl_engine_test; then
 	if "$CC" -std=c11 -Wall -Wextra -O1 "${SANITIZE[@]}" -I"$SRC/board" "$HERE/awdl_engine_test.c" \
 	    "$SRC"/board/awdl_{core,data,radio,schedule,services,tx,wire}.c -o "$WORK/awdl_engine_test"; then
 		timeout 300 "$WORK/awdl_engine_test" | tail -1 || failed=1
+	else
+		failed=1
+	fi
+fi
+
+# which programs may have JIT, and how the requests they make of a debugger are answered (drivers/board/jit_list.h)
+if ! outdated jit_list_test; then
+	echo "== jit_list_test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" -std=gnu11 -Wall -Wextra -Werror "${SANITIZE[@]}" "$HERE/jit_list_test.c" -o "$WORK/jit_list_test"; then
+		"$WORK/jit_list_test" || failed=1
 	else
 		failed=1
 	fi

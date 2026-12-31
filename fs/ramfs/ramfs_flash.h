@@ -69,8 +69,15 @@ int hakios_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write);
 #define RF_DEV_UFS      1
 #define RF_BATCH        64                      /* pages a commit writes in one request, at most (1 MB) */
 #define RF_READ_BATCH   64                      /* pages a batched flash read fetches at most (1 MB) */
-#define RF_RA_PAGES     16                      /* contiguous pages to read ahead on cache miss (256 KB = 1 UFS slot) */
+#define RF_RA_PAGES     16                      /* contiguous pages to read ahead on regular read miss (256 KB) */
+#define RF_PAGEIN_RA    32                      /* contiguous pages to read ahead on pagein miss (512 KB = 2 UFS slots) */
 #define RF_RA_POOL_N    8                       /* preallocated reusable RA scratch slots (8 * 1 MB = 8 MB) */
+
+enum rf_rcache_mode {
+	RF_RCACHE_NONE    = 0,                  /* serve hits; bypass cache insertion and read-ahead */
+	RF_RCACHE_ALL     = 1,                  /* regular reads: populate requested + RA tail */
+	RF_RCACHE_RA_ONLY = 2,                  /* pagein: consume-on-hit + populate ONLY ahead tail (no double-buffer) */
+};
 
 struct rf_rcache_ent {
 	uint64_t blk;                           /* 0 = unused; superblocks (0, 1) are never cached */
@@ -385,9 +392,9 @@ static void
 rf_rcache_init(struct ramfs_flash *f)
 {
 	uint32_t mb = ramfs_rcache_mb;
-	uint32_t nslots, nbuckets;
+	uint32_t nslots = 0, nbuckets = 0;
 	vm_offset_t pool = 0;
-	kern_return_t kr;
+	kern_return_t kr = KERN_FAILURE;
 
 	if (mb == 0) {
 		return;
@@ -395,17 +402,25 @@ rf_rcache_init(struct ramfs_flash *f)
 	if (mb > 256u) {
 		mb = 256u;
 	}
-	nslots = (mb << 20) / RF_BSIZE;
-	if (nslots < 64u) {
-		return;
+	/* r80: step down (256 -> 128 -> 64 MB) if the shared budget is tight, never degrading to 0 MB. */
+	for (; mb >= 64u; mb >>= 1) {
+		nslots = (mb << 20) / RF_BSIZE;
+		if (nslots < 64u) {
+			return;
+		}
+		nbuckets = 1u;
+		while (nbuckets < nslots * 2u) {
+			nbuckets <<= 1;
+		}
+		pool = 0;
+		kr = rf_pool_alloc(&pool, nslots);
+		if (kr == KERN_SUCCESS) {
+			break;
+		}
+		printf("ramfs-flash: read cache (%u MB) rf_pool_alloc failed (%d), stepping down\n", mb, kr);
 	}
-	nbuckets = 1u;
-	while (nbuckets < nslots * 2u) {
-		nbuckets <<= 1;
-	}
-	kr = rf_pool_alloc(&pool, nslots);
 	if (kr != KERN_SUCCESS) {
-		printf("ramfs-flash: read cache (%u MB) skipped: rf_pool_alloc failed (%d)\n", mb, kr);
+		printf("ramfs-flash: read cache skipped after step-down (last kr=%d)\n", kr);
 		return;
 	}
 	f->rcache_ents = kalloc_data((size_t)nslots * sizeof(struct rf_rcache_ent), Z_WAITOK | Z_ZERO);
@@ -490,7 +505,7 @@ rf_io_raw(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write
  */
 static int
 rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want, uint64_t ra_total,
-    bool populate_cache)
+    enum rf_rcache_mode mode)
 {
 	uint8_t *dst = (uint8_t *)buf;
 
@@ -500,7 +515,7 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 	if (blk >= f->nblocks || want > f->nblocks - blk) {
 		return EINVAL;
 	}
-	if (!populate_cache || ra_total < want) {
+	if (mode == RF_RCACHE_NONE || ra_total < want) {
 		ra_total = want;
 	}
 	if (ra_total > f->nblocks - blk) {
@@ -522,7 +537,12 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 			if (idx >= 0) {
 				memcpy(dst + (size_t)(k * RF_BSIZE),
 				    (const void *)(f->rcache_pool + (vm_offset_t)idx * RF_BSIZE), RF_BSIZE);
-				if (idx != f->rcache_lru_head) {
+				if (mode == RF_RCACHE_RA_ONLY) {
+					/* Consume-on-hit: XNU VM now caches this page, release rcache slot */
+					rf_rcache_hash_remove(f, idx);
+					rf_rcache_lru_remove(f, idx);
+					rf_rcache_lru_push_tail(f, idx);
+				} else if (idx != f->rcache_lru_head) {
 					rf_rcache_lru_remove(f, idx);
 					rf_rcache_lru_push_head(f, idx);
 				}
@@ -539,12 +559,13 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 		lck_mtx_unlock(&f->rcache_lock);
 
 		if (misses > 0) {
-			/* On populating reads with contiguous blocks ahead, append up to RF_RA_PAGES (capped at RF_READ_BATCH) */
-			uint64_t ra_limit = MIN((uint64_t)RF_READ_BATCH, chunk + (uint64_t)RF_RA_PAGES);
+			/* On RA-enabled reads with contiguous blocks ahead, append ahead pages (capped at RF_READ_BATCH) */
+			uint64_t ra_extra = (mode == RF_RCACHE_RA_ONLY) ? (uint64_t)RF_PAGEIN_RA : (uint64_t)RF_RA_PAGES;
+			uint64_t ra_limit = MIN((uint64_t)RF_READ_BATCH, chunk + ra_extra);
 			uint64_t ra_end = MIN(ra_total, ra_limit);
 			bool did_ra = false;
 
-			if (populate_cache && want <= chunk && ra_end > chunk && first_miss < chunk) {
+			if (mode != RF_RCACHE_NONE && want <= chunk && ra_end > chunk && first_miss < chunk) {
 				uint64_t fetch_n = ra_end - first_miss;
 				int ra_slot = -1;
 				uint8_t *tmp = NULL;
@@ -580,7 +601,8 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 						}
 					}
 					lck_mtx_lock(&f->rcache_lock);
-					for (uint64_t k = 0; k < fetch_n; k++) {
+					uint64_t put_start = (mode == RF_RCACHE_RA_ONLY) ? (chunk - first_miss) : 0;
+					for (uint64_t k = put_start; k < fetch_n; k++) {
 						rf_rcache_put_locked(f, blk + first_miss + k,
 						    tmp + (size_t)(k * RF_BSIZE));
 					}
@@ -611,7 +633,7 @@ rf_read_cached_ra(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t want,
 					if (err != 0) {
 						return err;
 					}
-					if (populate_cache) {
+					if (mode == RF_RCACHE_ALL) {
 						lck_mtx_lock(&f->rcache_lock);
 						for (uint64_t j = 0; j < mn; j++) {
 							rf_rcache_put_locked(f, blk + ms + j,
@@ -638,13 +660,13 @@ rf_io_n(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n, bool write)
 		rf_rcache_inval(f, blk, n);
 		return rf_io_raw(f, blk, buf, n, true);
 	}
-	return rf_read_cached_ra(f, blk, buf, n, n, true);
+	return rf_read_cached_ra(f, blk, buf, n, n, RF_RCACHE_ALL);
 }
 
 static int
 rf_read_nocache(struct ramfs_flash *f, uint64_t blk, void *buf, uint64_t n)
 {
-	return rf_read_cached_ra(f, blk, buf, n, n, false);
+	return rf_read_cached_ra(f, blk, buf, n, n, RF_RCACHE_NONE);
 }
 
 static int

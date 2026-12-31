@@ -312,7 +312,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-edgeback.dylib SpringBoard
 /hakios/lib/libhakios-clock.dylib SpringBoard chronod /Applications/
 /hakios/lib/libhakios-sbstyle.dylib SpringBoard
-/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
+/hakios/lib/libhakios-edgeback-app.dylib +edgeback Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
@@ -745,6 +745,8 @@ echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 # (2026-11-28) poster snapshots as PNG, not ATX, in every process that writes or reads them (src:
 # components/wallpaper/inject_snapformat.c; boot-arg poster_atx=1: Apple's ATX)
 echo "/hakios/lib/libhakios-snapformat.dylib PosterBoard Preferences SpringBoard CollectionsPoster EmojiPosterExtension GradientPosterExtension MercuryPosterExtension PhotosPosterProvider AegirPoster ClockPosterExtension InfographPoster AmbientPhotoFramePosterProvider AvatarPosterExtension" >> $T/etc/inject.conf
+# (r80) SplashBoard: LaunchScreen snapshots written as JPEG/PNG (src: components/wallpaper/inject_xbsnap.c; r80)
+echo "/hakios/lib/libhakios-xbsnap.dylib splashboardd" >> $T/etc/inject.conf
 # (2026-12-27) Weather: the astronomy view sets an extended-range CAMetalLayer pixel format
 echo "/hakios/lib/libhakios-weather-xr.dylib Weather" >> $T/etc/inject.conf
 # (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:

@@ -1054,10 +1054,22 @@ index b6b8ba7e2..0e5fe64b5 100644
     va_list ap;
     va_start(ap, msg);
 diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
-index e5eb1346f..04ab0d5c4 100644
+index e5eb134..211e94d 100644
 --- a/src/vulkan/runtime/vk_sync.c
 +++ b/src/vulkan/runtime/vk_sync.c
-@@ -411,9 +411,11 @@ __vk_sync_wait_many(struct vk_device *device,
+@@ -24,7 +24,11 @@
+ #include "vk_sync.h"
+ 
+ #include <assert.h>
++#include <stdlib.h>
+ #include <string.h>
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#endif
+ 
+ #include "util/u_debug.h"
+ #include "util/macros.h"
+@@ -411,9 +415,11 @@ __vk_sync_wait_many(struct vk_device *device,
                                              wait_flags, abs_timeout_ns);
     } else if (wait_flags & VK_SYNC_WAIT_ANY) {
        /* If we have multiple syncs and they don't support wait_any or they're
@@ -1071,7 +1083,7 @@ index e5eb1346f..04ab0d5c4 100644
           for (uint32_t i = 0; i < wait_count; i++) {
              VkResult result = __vk_sync_wait(device, waits[i].sync,
                                               waits[i].wait_value,
-@@ -422,9 +424,20 @@ __vk_sync_wait_many(struct vk_device *device,
+@@ -422,9 +428,43 @@ __vk_sync_wait_many(struct vk_device *device,
              if (result != VK_TIMEOUT)
                 return result;
           }
@@ -1085,6 +1097,29 @@ index e5eb1346f..04ab0d5c4 100644
 +         const uint64_t now = os_time_get_nano();
 +         if (now >= abs_timeout_ns)
 +            return VK_TIMEOUT;
++#ifdef __APPLE__
++         static int gpu_irq_cached = -1;
++         int gpu_irq = __atomic_load_n(&gpu_irq_cached, __ATOMIC_RELAXED);
++         if (gpu_irq < 0) {
++            char bargs[1024] = "";
++            size_t blen = sizeof(bargs) - 1;
++            gpu_irq = 0;
++            if (sysctlbyname("kern.bootargs", bargs, &blen, NULL, 0) == 0) {
++               for (const char *p = bargs; (p = strstr(p, "gpu_irq=")) != NULL; p += 8) {
++                  if (p == bargs || p[-1] == ' ' || p[-1] == '\t') {
++                     gpu_irq = strtol(p + 8, NULL, 0) != 0 ? 1 : 0;
++                     break;
++                  }
++               }
++            }
++            __atomic_store_n(&gpu_irq_cached, gpu_irq, __ATOMIC_RELAXED);
++         }
++         if (!gpu_irq && wait_count > 1) {
++            uint64_t rem_us = (abs_timeout_ns - now) / 1000ull;
++            os_time_sleep(rem_us == 0 ? 1 : (rem_us < 150 ? (int64_t)rem_us : 150));
++            continue;
++         }
++#endif
 +         VkResult result = __vk_sync_wait(device, waits[0].sync,
 +                                          waits[0].wait_value,
 +                                          wait_flags & ~VK_SYNC_WAIT_ANY,
@@ -1408,10 +1443,10 @@ index 000000000..74e97e638
 +#endif
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 new file mode 100644
-index 000000000..548321cc7
+index 0000000..6dabbf0
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -0,0 +1,1187 @@
+@@ -0,0 +1,1218 @@
 +/*
 + * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
 + * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
@@ -1423,6 +1458,7 @@ index 000000000..548321cc7
 +#include <pthread.h>
 +#include <string.h>
 +#include <sys/mman.h>
++#include <sys/sysctl.h>
 +#include <unistd.h>
 +
 +#include <IOKit/IOKitLib.h>
@@ -2254,18 +2290,48 @@ index 000000000..548321cc7
 +      return VK_SUCCESS;
 +
 +   if (wait_flags & VK_SYNC_WAIT_ANY) {
-+      /* Poll every sync in turn until one is done or the deadline passes. */
++      if (wait_count == 1) {
++         struct vk_darwin_sync *s = container_of(waits[0].sync, struct vk_darwin_sync, vk);
++         return darwin_sync_wait(device, s, abs_timeout_ns);
++      }
++      static int gpu_irq_cached = -1;
++      int gpu_irq = __atomic_load_n(&gpu_irq_cached, __ATOMIC_RELAXED);
++      if (gpu_irq < 0) {
++         char bargs[1024] = "";
++         size_t blen = sizeof(bargs) - 1;
++         gpu_irq = 0;
++         if (sysctlbyname("kern.bootargs", bargs, &blen, NULL, 0) == 0) {
++            for (const char *p = bargs; (p = strstr(p, "gpu_irq=")) != NULL; p += 8) {
++               if (p == bargs || p[-1] == ' ' || p[-1] == '\t') {
++                  gpu_irq = strtol(p + 8, NULL, 0) != 0 ? 1 : 0;
++                  break;
++               }
++            }
++         }
++         __atomic_store_n(&gpu_irq_cached, gpu_irq, __ATOMIC_RELAXED);
++      }
 +      for (;;) {
++         struct vk_darwin_sync *first_fence = NULL;
 +         for (uint32_t i = 0; i < wait_count; i++) {
 +            struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
-+            if (darwin_sync_wait(device, s, 0) == VK_SUCCESS ||
-+                (s->state == DARWIN_SYNC_FENCE &&
-+                 dw_wait_fence_locked_free(device, s->fence, 0) == VK_SUCCESS))
-+               return VK_SUCCESS;
++            VkResult result = darwin_sync_wait(device, s, 0);
++            if (result != VK_TIMEOUT)
++               return result;
++            if (!first_fence && s->state == DARWIN_SYNC_FENCE)
++               first_fence = s;
 +         }
-+         if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
++         uint64_t now = os_time_get_nano();
++         if (now >= abs_timeout_ns)
 +            return VK_TIMEOUT;
-+         usleep(200);
++         if (gpu_irq && first_fence) {
++            uint64_t slice = abs_timeout_ns - now > 1000000ull ? now + 1000000ull : abs_timeout_ns;
++            VkResult result = darwin_sync_wait(device, first_fence, slice);
++            if (result != VK_TIMEOUT)
++               return result;
++         } else {
++            uint64_t rem_us = (abs_timeout_ns - now) / 1000ull;
++            os_time_sleep(rem_us == 0 ? 1 : (rem_us < 150 ? (int64_t)rem_us : 150));
++         }
 +      }
 +   }
 +

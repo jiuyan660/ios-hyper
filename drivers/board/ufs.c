@@ -255,7 +255,7 @@ static bool ufs_dsu_native;                     /* its reads go through the exte
 extern void loader_log_line(const char *line);
 #define ufs_say(...) do { char say_[512]; printf(__VA_ARGS__); snprintf(say_, sizeof(say_), __VA_ARGS__); loader_log_line(say_); } while (0)
 static uint32_t ufs_nw, ufs_nwr, ufs_nw_verify = 2, ufs_own, ufs_klog, ufs_klog_secs = 5, ufs_c8;   /* (ufs_c8: boot-arg c8=, see hakios_ufs_init) */
-static bool ufs_nwr_on, ufs_own_on, ufs_poller = true;
+static bool ufs_nwr_on, ufs_own_on, ufs_poller = true, ufs_klog_secs_given;
 static struct ufshc_window *ufs_plan;            /* the var store's windows, as a ufs_nwr=1 run has them (sorted) */
 static uint32_t ufs_plan_n;
 static uint64_t ufs_nw_planned, ufs_nw_pieces, ufs_nw_refused, ufs_nw_native, ufs_nw_native_bytes, ufs_nw_bad;
@@ -2688,7 +2688,16 @@ static void
 ufs_klog_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	for (;;) {
-		IOSleep(ufs_klog_secs * 1000);
+		uint64_t up_ns = 0;
+		uint32_t wait_ms = ufs_klog_secs * 1000;
+
+		if (!ufs_klog_secs_given && ufs_klog_boot != 0) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - ufs_klog_boot, &up_ns);
+			if (up_ns < 120ULL * NSEC_PER_SEC && wait_ms > 1000) {
+				wait_ms = 1000;
+			}
+		}
+		IOSleep(wait_ms);
 		if (ufs_closing) {
 			return;
 		}
@@ -2696,6 +2705,53 @@ ufs_klog_thread(__unused void *arg, __unused wait_result_t wr)
 		ufs_klog_round(1);
 		lck_mtx_unlock(&ufs_klog_mtx);
 	}
+}
+
+void hakios_ufs_klog_quiesce(void);
+void
+hakios_ufs_klog_quiesce(void)
+{
+	struct ufs_klog_header h;
+	uint32_t len, head_len, ring_at, wrapped;
+	uint64_t now_ns = 0;
+
+	if (!ufs_klog_writing || ufs_klog_part == BLOCK_MAX_PARTS || ufs_klog_stage == NULL ||
+	    loader_live.magic != 0x214556494c554e58ULL || loader_live.log == NULL) {
+		return;
+	}
+	len = *loader_live.log_len;
+	ring_at = *loader_live.log_ring_at;
+	wrapped = *loader_live.log_wrapped;
+	head_len = len < UFS_KLOG_HEAD ? len : UFS_KLOG_HEAD;
+	if (ring_at >= UFS_KLOG_RING) {
+		ring_at = 0;
+	}
+	memset(ufs_klog_stage, 0, UFS_KLOG_USED);
+	memcpy(ufs_klog_stage + 4096, loader_live.log, head_len);
+	if (len > UFS_KLOG_HEAD || wrapped) {
+		memcpy(ufs_klog_stage + 4096 + UFS_KLOG_HEAD, loader_live.log + UFS_KLOG_HEAD, wrapped ? UFS_KLOG_RING : ring_at);
+	}
+	if (ufshc_quiesce_write(ufs_klog_lun, ufs_klog_lba + 1, ufs_klog_stage + 4096, (UFS_KLOG_USED - 4096) / 4096) != 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - ufs_klog_boot, &now_ns);
+	memset(&h, 0, sizeof(h));
+	memcpy(h.magic, UFS_KLOG_MAGIC, 8);
+	h.version = 1;
+	h.header_bytes = sizeof(h);
+	h.boot_id = ufs_klog_boot;
+	h.seq = ufs_klog_seq + 1;
+	h.head_size = UFS_KLOG_HEAD;
+	h.ring_size = UFS_KLOG_RING;
+	h.head_len = head_len;
+	h.ring_at = ring_at;
+	h.wrapped = wrapped;
+	h.state = 3;
+	h.uptime_ms = now_ns / 1000000;
+	h.written = ufs_klog_written + UFS_KLOG_USED / 4096;
+	h.crc = ufs_klog_crc(&h);
+	memcpy(ufs_klog_stage, &h, sizeof(h));
+	(void)ufshc_quiesce_write(ufs_klog_lun, ufs_klog_lba, ufs_klog_stage, 1);
 }
 
 /* the run ending in order: one round more, saying so */
@@ -3028,6 +3084,9 @@ ufs_stage2_setup(void)
 	if (ufs_klog != 0) {
 		thread_t thread;
 
+		lck_mtx_lock(&ufs_klog_mtx);
+		ufs_klog_round(1);
+		lck_mtx_unlock(&ufs_klog_mtx);
 		if (kernel_thread_start(ufs_klog_thread, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}
@@ -3593,7 +3652,7 @@ hakios_ufs_init(void)
 			}
 			PE_parse_boot_argn("ufs_own", &ufs_own, sizeof(ufs_own));
 			PE_parse_boot_argn("ufs_klog", &ufs_klog, sizeof(ufs_klog));
-			PE_parse_boot_argn("ufs_klog_secs", &ufs_klog_secs, sizeof(ufs_klog_secs));
+			ufs_klog_secs_given = PE_parse_boot_argn("ufs_klog_secs", &ufs_klog_secs, sizeof(ufs_klog_secs));
 			if (ufs_klog_secs < 1 || ufs_klog_secs > 600) {
 				ufs_klog_secs = 5;
 			}

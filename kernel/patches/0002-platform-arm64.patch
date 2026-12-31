@@ -1598,7 +1598,15 @@ diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -168,6 +168,7 @@ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
+@@ -144,6 +144,7 @@ void panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss) __ab
+ 
+ void sleh_synchronous_sp1(arm_context_t *, uint64_t, vm_offset_t) __abortlike;
+ void sleh_synchronous(arm_context_t *, uint64_t, vm_offset_t, bool);
++extern bool hakios_jit_brk(arm_saved_state_t *state, uint16_t brk);     /* drivers/board/jit_apps.c */
+ 
+ 
+ 
+@@ -168,6 +169,7 @@ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
  extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
  
  static void handle_uncategorized(arm_saved_state_t *);
@@ -1606,7 +1614,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  
  static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
  
-@@ -766,6 +767,8 @@ is_platform_error(uint64_t esr)
+@@ -766,6 +768,8 @@ is_platform_error(uint64_t esr)
  	       is_table_walk_error(fault_code);
  }
  
@@ -1615,7 +1623,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  void
  sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
  {
-@@ -804,6 +807,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -804,6 +808,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  
@@ -1639,7 +1647,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  #if CONFIG_SPTM
  	// Lockdown should only be initiated for kernel exceptions
  	assert(!(is_user && did_initiate_panic_lockdown));
-@@ -1010,6 +1030,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -1010,6 +1031,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  			break;
  		}
  #endif /* CONFIG_XNUPOST */
@@ -1650,7 +1658,18 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  		handle_uncategorized(&context->ss);
  		break;
  
-@@ -2989,7 +3013,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+@@ -1031,6 +1056,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 			handle_kernel_breakpoint(state, esr);
+ 			break;
+ 		} else {
++			/* hakios: a request for JIT memory, from an application the owner allowed it (drivers/board/jit_apps.c) */
++			if (hakios_jit_brk(state, ISS_BRK_COMMENT(esr))) {
++				break;
++			}
+ 			handle_user_breakpoint(state, esr);
+ 			__builtin_unreachable();
+ 		}
+@@ -2989,7 +3018,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
  	uint32_t                   instr     = 0;
  
  	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
@@ -1662,7 +1681,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	}
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
-@@ -3236,12 +3263,23 @@ sleh_interrupt_handler_epilogue(void)
+@@ -3236,12 +3268,23 @@ sleh_interrupt_handler_epilogue(void)
  	recount_leave_interrupt();
  }
  

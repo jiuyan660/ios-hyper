@@ -229,7 +229,6 @@ static const char *const counted[COUNT_last] = {
 	"-[AMSMutablePromise finishWithResult:error:]", "-[AMSMutablePromise thenWithBlock:]",
 	"-[AMSMutablePromise continueWithBlock:]", "-[AMSBagValue valueWithError:]",
 	"-[AMSPromise resultBeforeDate:error:]",
-	"-[AMSBagValue valueWithError:]", "-[AMSPromise resultBeforeDate:error:]",
 	"-[ACAccountStore _ams_localiTunesAccountAfterUpdatingStorefront:]",
 	"ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:",
 	"-[AMSUserAgent _sharedComponentFairPlayDeviceType]",
@@ -7150,6 +7149,39 @@ new_look_up3(mach_port_t bp, const char *name, mach_port_t *sp, pid_t pid, const
 	return old_look_up3(bp, name, sp, pid, instance, flags);
 }
 
+extern kern_return_t bootstrap_look_up3(mach_port_t bp, const char *name, mach_port_t *sp, pid_t pid,
+    const unsigned char *instance, uint64_t flags);
+
+static kern_return_t
+ip_look_up3(mach_port_t bp, const char *name, mach_port_t *sp, pid_t pid, const unsigned char *instance,
+    uint64_t flags)
+{
+	static int told;
+	const char *on = knob("HAKIOS_NO_FAIRPLAYD");
+
+	if (!in_look_up3 && on != NULL && *on != '0' && is_fairplayd_service(name)) {
+		in_look_up3 = true;
+		if (told < 30) {
+			told++;
+			say("hakios: store(%s): interpose lookup of %s REFUSED (fairplayd never answers here)\n",
+			    who_i_am(), name);
+		}
+		in_look_up3 = false;
+		if (sp != NULL) {
+			*sp = MACH_PORT_NULL;
+		}
+		return 1102;    /* BOOTSTRAP_UNKNOWN_SERVICE */
+	}
+	return bootstrap_look_up3(bp, name, sp, pid, instance, flags);
+}
+
+__attribute__((used)) static const struct {
+	const void *replacement;
+	const void *replacee;
+} _interpose_look_up3 __attribute__((section("__DATA,__interpose"))) = {
+	(const void *)(uintptr_t)ip_look_up3, (const void *)(uintptr_t)bootstrap_look_up3
+};
+
 static void
 hook_no_fairplayd(void)
 {
@@ -7161,7 +7193,7 @@ hook_no_fairplayd(void)
 		return;
 	}
 	if (hook == NULL || target == NULL) {
-		say("hakios: store: NO_FAIRPLAYD: %s\n", hook == NULL ? "no substrate" : "no bootstrap_look_up3");
+		say("hakios: store: NO_FAIRPLAYD: interpose active (%s)\n", hook == NULL ? "no substrate" : "no bootstrap_look_up3");
 		return;
 	}
 	hook(target, (void *)new_look_up3, (void **)&old_look_up3);

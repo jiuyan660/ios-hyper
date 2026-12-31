@@ -35,6 +35,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <mach/mach_time.h>
 #include <math.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1406,59 +1407,78 @@ static int get_app_locked(NSString *bid, long long size)
 	 * 1. download (1-74 %; the parts of the ring are what each step takes for an app of 1 GB: 111, 30 and 8 s). The parts land in
 	 * TMPDIR = dir, so what has arrived is the size of the folder. ipatool asks the store first, takes the file in parts, joins
 	 * them (its folder of parts goes away) and writes the package once more with its licence: each said in the log with its time.
+	 * r80: auto-retry once after 2s on non-login transient failures (e.g. cellular <-> Wi-Fi route switch).
 	 */
-	NSDate *began = [NSDate date];
-	BOOL first_said = NO, parts_seen = NO, parts_done = NO;
-	long long received = 0;
+	NSString *o = @"";
+	NSString *enc = nil;
+	int st = 0, last = -1;
 	printf("progress 1 %s\n", HTEXTC("正在下载", "Downloading"));
-	pid_t pid = start_to_file(@[ ipatool, @"download", @"--bundle-identifier", bid, @"--output", dir, @"--purchase",
-		@"--non-interactive", @"--format", @"json" ], log, dir, nil);
-	if (pid < 0) {
-		printf("error %s\n", HTEXTC("无法启动下载工具 ipatool", "Could not start ipatool, the download tool"));
-		return 1;
-	}
-	int st = 0, last = -1, lead = 1;
-	for (;;) {
-		pid_t w = waitpid(pid, &st, WNOHANG);
-		if (w == pid || (w < 0 && errno != EINTR)) break;
-		long long got = 0;
-		BOOL parts_now = NO;
-		NSDirectoryEnumerator *en = [fm enumeratorAtPath:dir];
-		for (NSString *n in en) {
-			if ([n hasPrefix:@".ipatool"]) continue;
-			if ([n hasSuffix:@".ipatool-parts"]) parts_now = YES;
-			got += [en.fileAttributes fileSize];
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (attempt > 0) {
+			[fm removeItemAtPath:dir error:nil];
+			[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
 		}
-		double after = -began.timeIntervalSinceNow;
-		if (!first_said && got > 0) {
-			first_said = YES;
-			say("get: the store answered, first bytes after %.1f s (%.1f s of it work)", after, work_of(pid));
+		NSDate *began = [NSDate date];
+		BOOL first_said = NO, parts_seen = NO, parts_done = NO;
+		long long received = 0;
+		int lead = 1;
+		pid_t pid = start_to_file(@[ ipatool, @"download", @"--bundle-identifier", bid, @"--output", dir, @"--purchase",
+			@"--non-interactive", @"--format", @"json" ], log, dir, nil);
+		if (pid < 0) {
+			printf("error %s\n", HTEXTC("无法启动下载工具 ipatool", "Could not start ipatool, the download tool"));
+			return 1;
 		}
-		if (parts_now) {
-			parts_seen = YES;
-			received = MAX(received, got);
-		} else if (parts_seen && !parts_done) {
-			parts_done = YES;
-			say("get: received and joined after %.1f s (%lld MB)", after, received >> 20);
+		st = 0;
+		for (;;) {
+			pid_t w = waitpid(pid, &st, WNOHANG);
+			if (w == pid || (w < 0 && errno != EINTR)) break;
+			long long got = 0;
+			BOOL parts_now = NO;
+			NSDirectoryEnumerator *en = [fm enumeratorAtPath:dir];
+			for (NSString *n in en) {
+				if ([n hasPrefix:@".ipatool"]) continue;
+				if ([n hasSuffix:@".ipatool-parts"]) parts_now = YES;
+				got += [en.fileAttributes fileSize];
+			}
+			double after = -began.timeIntervalSinceNow;
+			if (!first_said && got > 0) {
+				first_said = YES;
+				say("get: the store answered, first bytes after %.1f s (%.1f s of it work)", after, work_of(pid));
+			}
+			if (parts_now) {
+				parts_seen = YES;
+				received = MAX(received, got);
+			} else if (parts_seen && !parts_done) {
+				parts_done = YES;
+				say("get: received and joined after %.1f s (%lld MB)", after, received >> 20);
+			}
+			/* before the first bytes, up to 12 %, slower and slower: a ring that stands at 1 % for ten seconds looks stuck */
+			if (!first_said) lead = 1 + (int)(11 * (1 - exp(-after / 10)));
+			int pct = lead + (int)(size > 0 ? MIN(74 - lead, got * (74 - lead) / size) : (74 - lead) * got / (got + (400ll << 20)));
+			if (pct > last) {       /* (never back: joining the parts and writing the package remove files) */
+				printf("progress %d %s\n", pct, HTEXTC("正在下载", "Downloading"));
+				last = pct;
+			}
+			usleep(400000);
 		}
-		/* (no size from the catalog: it still moves, slower and slower) */
-		/* before the first bytes, up to 12 %, slower and slower: a ring that stands at 1 % for ten seconds looks stuck */
-		if (!first_said) lead = 1 + (int)(11 * (1 - exp(-after / 10)));
-		int pct = lead + (int)(size > 0 ? MIN(74 - lead, got * (74 - lead) / size) : (74 - lead) * got / (got + (400ll << 20)));
-		if (pct > last) {       /* (never back: joining the parts and writing the package remove files) */
-			printf("progress %d %s\n", pct, HTEXTC("正在下载", "Downloading"));
-			last = pct;
+		o = [NSString stringWithContentsOfFile:log encoding:NSUTF8StringEncoding error:nil] ?: @"";
+		id outPath = json_field(o, @"output");
+		enc = [outPath isKindOfClass:[NSString class]] ? outPath : nil;
+		if (wait_status(st) == 0 && enc != nil && [fm fileExistsAtPath:enc]) {
+			break;
 		}
-		usleep(400000);
-	}
-	NSString *o = [NSString stringWithContentsOfFile:log encoding:NSUTF8StringEncoding error:nil] ?: @"";
-	id outPath = json_field(o, @"output");
-	NSString *enc = [outPath isKindOfClass:[NSString class]] ? outPath : nil;
-	if (wait_status(st) != 0 || enc == nil || ![fm fileExistsAtPath:enc]) {
-		fprintf(stderr, "installerd: ipatool download %s: %s\n", bid.UTF8String, reason_of(o).UTF8String);
-		printf("error %s\n", says_not_signed_in(o) ? "needlogin" : reason_of(o).UTF8String);
-		[fm removeItemAtPath:dir error:nil];
-		return 1;
+		NSString *why = reason_of(o);
+		NSString *tail = o.length > 200 ? [o substringFromIndex:o.length - 200] : o;
+		tail = [tail stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+		say("ipatool download %s failed (try %d, rc=%d): %s [raw: %s]",
+		    bid.UTF8String, attempt + 1, wait_status(st), why.UTF8String, tail.UTF8String);
+		if (says_not_signed_in(o) || attempt >= 1) {
+			printf("error %s\n", says_not_signed_in(o) ? "needlogin" : why.UTF8String);
+			[fm removeItemAtPath:dir error:nil];
+			return 1;
+		}
+		say("ipatool download %s: retrying once in 2 s", bid.UTF8String);
+		sleep(2);
 	}
 	say("downloaded %s (%lld bytes), kernel_fp=%d", enc.lastPathComponent.UTF8String,
 	    [[fm attributesOfItemAtPath:enc error:nil] fileSize], kernelFpAvail ? 1 : 0);
@@ -1619,33 +1639,125 @@ static int kick_appstored(void)
 	return k;
 }
 
-static void run_worker(int s, char *const argv[], NSData *secret)
+static bool
+send_line_safe(int s, const char *line, size_t len, BOOL droppable, BOOL *clientDead)
+{
+	if (*clientDead || len == 0) {
+		return false;
+	}
+	ssize_t w = send(s, line, len, MSG_DONTWAIT);
+	if (w == (ssize_t)len) {
+		return true;
+	}
+	if (w < 0) {
+		if (errno == EINTR) {
+			w = 0;
+		} else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			if (droppable) {
+				/* Whole progress line dropped cleanly (0 bytes written -> no partial-line corruption). */
+				return false;
+			}
+			w = 0;
+		} else {
+			*clientDead = YES;
+			return false;
+		}
+	}
+	/* Finish remaining bytes of this line (partial write or non-droppable done/error line). */
+	size_t off = (size_t)w;
+	int tries = droppable ? 4 : 20;
+	while (off < len && tries-- > 0) {
+		struct pollfd p = { .fd = s, .events = POLLOUT };
+		int pr = poll(&p, 1, 100);
+		if (pr < 0 && errno == EINTR) continue;
+		if (pr <= 0) continue;
+		ssize_t nw = send(s, line + off, len - off, MSG_DONTWAIT);
+		if (nw > 0) {
+			off += (size_t)nw;
+		} else if (nw < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+			continue;
+		} else {
+			*clientDead = YES;
+			return false;
+		}
+	}
+	if (off < len) {
+		if (off > 0) *clientDead = YES;
+		return false;
+	}
+	return true;
+}
+
+static int run_worker(int s, char *const argv[], NSData *secret)
 {
 	int in[2] = { -1, -1 };
+	int outp[2] = { -1, -1 };
+	int sndbuf = 65536;
+	(void)setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+	BOOL usePipe = (pipe(outp) == 0);
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
 	if (secret != nil && pipe(in) == 0) {
 		posix_spawn_file_actions_adddup2(&fa, in[0], 0);
 		posix_spawn_file_actions_addclose(&fa, in[1]);
 	}
-	posix_spawn_file_actions_adddup2(&fa, s, 1);
-	posix_spawn_file_actions_adddup2(&fa, s, 2);
+	if (usePipe) {
+		posix_spawn_file_actions_adddup2(&fa, outp[1], 1);
+		posix_spawn_file_actions_adddup2(&fa, outp[1], 2);
+		posix_spawn_file_actions_addclose(&fa, outp[0]);
+		posix_spawn_file_actions_addclose(&fa, outp[1]);
+	} else {
+		posix_spawn_file_actions_adddup2(&fa, s, 1);
+		posix_spawn_file_actions_adddup2(&fa, s, 2);
+	}
 	pid_t pid;
 	int r = posix_spawn(&pid, SELF, &fa, NULL, argv, environ);
 	posix_spawn_file_actions_destroy(&fa);
 	if (in[0] >= 0) close(in[0]);
+	if (usePipe) close(outp[1]);
 	if (r != 0) {
 		if (in[1] >= 0) close(in[1]);
+		if (usePipe) close(outp[0]);
 		dprintf(s, "error Could not start the installer: %s\n", strerror(r));
-		return;
+		return 1;
 	}
 	if (in[1] >= 0) {
 		write_all(in[1], (const uint8_t *)secret.bytes, secret.length);
 		close(in[1]);
 	}
+	/* r80: line-oriented non-blocking relay; only whole `progress ` lines may drop on EAGAIN,
+	 * never partial lines or terminal `done`/`error` lines, and worker never stalls if AppStore suspends. */
+	if (usePipe) {
+		char rbuf[4096];
+		char lbuf[4096];
+		size_t llen = 0;
+		BOOL clientDead = NO;
+		for (;;) {
+			ssize_t n = read(outp[0], rbuf, sizeof(rbuf));
+			if (n < 0 && errno == EINTR) continue;
+			if (n <= 0) break;
+			for (ssize_t i = 0; i < n; i++) {
+				if (llen + 1 < sizeof(lbuf)) {
+					lbuf[llen++] = rbuf[i];
+				}
+				if (rbuf[i] == '\n') {
+					BOOL droppable = (llen >= 9 && strncmp(lbuf, "progress ", 9) == 0);
+					send_line_safe(s, lbuf, llen, droppable, &clientDead);
+					llen = 0;
+				}
+			}
+		}
+		if (llen > 0) {
+			BOOL droppable = (llen >= 9 && strncmp(lbuf, "progress ", 9) == 0);
+			send_line_safe(s, lbuf, llen, droppable, &clientDead);
+		}
+		close(outp[0]);
+	}
 	int st = 0;
 	waitpid(pid, &st, 0);
-	say("%s finished: %d", argv[1], WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+	int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+	say("%s %s finished: %d", argv[1], argv[2] ? argv[2] : "", rc);
+	return rc;
 }
 
 static void serve_one(int s, dispatch_queue_t workQ)
@@ -1715,16 +1827,25 @@ static void serve_one(int s, dispatch_queue_t workQ)
 	}
 	if (serialize && workQ != nil) {
 		char *const *ap = argv;
-		dispatch_sync(workQ, ^{ run_worker(s, ap, secret); });
+		dispatch_sync(workQ, ^{ (void)run_worker(s, ap, secret); });
 	} else if (limitGet) {
 		static dispatch_semaphore_t dlSem;
 		static dispatch_once_t once;
 		dispatch_once(&once, ^{ dlSem = dispatch_semaphore_create(2); });
 		dispatch_semaphore_wait(dlSem, DISPATCH_TIME_FOREVER);
-		run_worker(s, argv, secret);
+		int rc = run_worker(s, argv, secret);
 		dispatch_semaphore_signal(dlSem);
+		if (rc == 0) {
+			/* r80: self-kick appstored 2s after a background/lock-screen install succeeds
+			 * so App Store status refreshes even if AppStore was suspended or jettisoned. */
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+			    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				int k = kick_appstored();
+				say("auto-KICKSTORE after get: appstored ended (%d)", k);
+			});
+		}
 	} else {
-		run_worker(s, argv, secret);
+		(void)run_worker(s, argv, secret);
 	}
 }
 
@@ -2587,6 +2708,28 @@ static void prefix_watch(void)
 static int serve(void)
 {
 	signal(SIGPIPE, SIG_IGN);
+	/* r80: one-time cleanup of stale ATX/ASTC SplashBoard launch snapshots so existing installed apps
+	 * rebuild clean JPEG/PNG snapshots through libhakios-xbsnap.dylib (fixes cold-launch black screen). */
+	{
+		NSFileManager *fm = [NSFileManager defaultManager];
+		NSString *flag = @"/private/var/hakios/.xbsnap_r80_cleared";
+		if (![fm fileExistsAtPath:flag]) {
+			NSString *sbDir = @"/private/var/mobile/Library/SplashBoard/Snapshots";
+			NSDirectoryEnumerator *en = [fm enumeratorAtPath:sbDir];
+			unsigned removed = 0;
+			for (NSString *rel in en) {
+				NSString *low = rel.lowercaseString;
+				if ([low hasSuffix:@".ktx"] || [low hasSuffix:@".atx"] || [low hasSuffix:@".ktx2"]) {
+					if ([fm removeItemAtPath:[sbDir stringByAppendingPathComponent:rel] error:nil]) {
+						removed++;
+					}
+				}
+			}
+			[fm createDirectoryAtPath:@"/private/var/hakios" withIntermediateDirectories:YES attributes:nil error:nil];
+			[@"r80\n" writeToFile:flag atomically:YES encoding:NSUTF8StringEncoding error:nil];
+			say("xbsnap r80 migration: cleared %u stale ATX/KTX SplashBoard snapshots", removed);
+		}
+	}
 	/* (20:40) pubg_probe() done (all201-203): the gap was 28 old-libstdc++ functions, now in /hakios/lib/libstdc++.6.dylib */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 		@autoreleasepool { cleanup_stale(); }
@@ -2642,6 +2785,7 @@ static int serve(void)
 
 int main(int argc, char **argv)
 {
+	signal(SIGPIPE, SIG_IGN);
 	@autoreleasepool {
 		setvbuf(stdout, NULL, _IOLBF, 0);
 		if (argc == 2 && strcmp(argv[1], "serve") == 0) return serve();

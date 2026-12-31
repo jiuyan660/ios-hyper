@@ -750,7 +750,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7036,213 @@ bad:
+@@ -6724,16 +7036,226 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -772,11 +772,17 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + *           looked for both as the program was asked for (exec_save_path) and as the lookup found it, links
 + *           followed (/var/jb/Applications/... is /private/preboot/jb-rw/procursus/Applications/... there).
 + *   !NAME   never the program of that file name, even where a path word takes it (one application left out).
++ * (2026-12-30) and one that holds for the whole group:
++ *   +edgeback  only while the Back gesture is on (exec_inject_edgeback, set by drivers/board/edgeback.c; off by default). dyld
++ *           starts a program with any library inserted without its saved PrebuiltLoaderSet, binding everything afresh --
++ *           seconds, for a big application -- and this library does nothing while the gesture is off.
 + * An older kernel takes either as a name no program has: nothing is inserted where it is not understood.
 + */
 +static char exec_inject_conf[16384];   /* (12-08: 16 KB; init reads as much, all206's file was 4103 bytes) */
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
 +    "LIBRARY NAME|/PATHPART|!NAME... [; LIBRARY ...]: programs started with the library inserted");
++
++uint32_t exec_inject_edgeback;          /* the Back gesture is on: see +edgeback above */
 +
 +/* Has the path (at most max bytes, or NULL) the piece part[0..partlen) in it? */
 +static bool
@@ -847,6 +853,13 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			if (word[0] == '!') {
 +				if (wordlen - 1 == namelen && strncmp(word + 1, name, namelen) == 0) {
 +					excluded = true;        /* this program never gets this group's library */
++				}
++			} else if (word[0] == '+') {
++				static const char edgeback[] = "+edgeback";
++
++				if (wordlen == sizeof(edgeback) - 1 && strncmp(word, edgeback, wordlen) == 0 &&
++				    os_atomic_load(&exec_inject_edgeback, relaxed) == 0) {
++					excluded = true;        /* nobody gets this library now */
 +				}
 +			} else if (word[0] == '/') {
 +				if (!matched && (exec_inject_path_has(asked, MAXPATHLEN, word, wordlen) ||
@@ -964,7 +977,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7406,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7419,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1079,7 +1092,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8406,33 @@ handle_mac_transition:
+@@ -7789,11 +8419,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1118,7 +1131,16 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9406,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8558,6 +9210,8 @@ allow_unrestricted_subsystem_root(void)
+ #endif
+ }
+ 
++extern void hakios_jit_exec(struct proc *p);
++
+ static int
+ process_signature(proc_t p, struct image_params *imgp)
+ {
+@@ -8767,6 +9421,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1130,6 +1152,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (0 == error) {
  		/*
  		 * Update the new process's signature-dependent process state.
+@@ -8792,6 +9451,8 @@ done:
+ 	}
+ 
+ 	if (0 == error) {
++		hakios_jit_exec(p);     /* hakios: an application the owner allowed JIT (drivers/board/jit_apps.c) */
++
+ 		/* The process's code signature related properties are
+ 		 * fully set up, so this is an opportune moment to log
+ 		 * platform binary execution, if desired. */
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c

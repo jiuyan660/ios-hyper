@@ -269,8 +269,15 @@ tags yet, so the current work is one section.
 - Bluetooth no longer crashes at the start on some builds (#52, csca-668)
 - A long system install keeps going when the USB connection drops (#52, csca-668)
 - A fresh build makes the pieces for screen recording, Siri and sign-in by itself (#53)
+- Apps from the App Store start with iOS's own saved start data again, unless Back gesture is on
+
+## 2026-12-31
+
+- JIT for the apps you pick (Settings > Xiaomi > JIT), which emulators need; off until you turn an app on
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
+
+- Control Center: the controls for the rear screen and HyperOS are together under "Xiaomi"; Headphone Levels is there once
 
 ### For whoever brings up a phone
 

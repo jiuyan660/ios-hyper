@@ -487,6 +487,11 @@ ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
 	return 0;
 }
 int
+ufshc_quiesce_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
+{
+	return ufshc_write(lun, lba, src, blocks);
+}
+int
 ufshc_sync(uint8_t lun __unused)
 {
 	native_syncs++;
@@ -1826,10 +1831,7 @@ s2_klog(void)
 	CHECK(ufs_klog_part == BOOTB && ufs_klog_writing && win_sealed && win_n == 1 && win[0].first == KLOG_BLOCK && win[0].blocks == 512,
 	    "the window: %s", log_text);
 	CHECK(logged("blank; written every few seconds"), "said: %s", log_text);
-	lck_mtx_lock(&ufs_klog_mtx);
-	ufs_klog_round(1);
-	lck_mtx_unlock(&ufs_klog_mtx);
-	CHECK(unit_read(KLOG_BLOCK * 4096, blk, 4096) && memcmp(blk, "IOSHKLG1", 8) == 0, "the header");
+	CHECK(unit_read(KLOG_BLOCK * 4096, blk, 4096) && memcmp(blk, "IOSHKLG1", 8) == 0, "the header flushed at stage2 setup");
 	memcpy(&h, blk, sizeof(h));
 	CHECK(h.crc == ufs_klog_crc(&h) && h.state == 1 && h.head_len == live_len && h.seq == 1, "its fields");
 	CHECK(unit_read((KLOG_BLOCK + 1) * 4096, blk, 4096) && memcmp(blk, live_log, live_len) == 0, "the head");
@@ -1857,6 +1859,13 @@ s2_klog(void)
 	CHECK(unit_read(KLOG_BLOCK * 4096, blk, 4096), "read");
 	memcpy(&h, blk, sizeof(h));
 	CHECK(h.state == 2 && h.crc == ufs_klog_crc(&h) && logged("rounds,"), "ended in order: %s", log_text);
+	live_say("== PANIC ==\n");
+	hakios_ufs_klog_quiesce();
+	CHECK(unit_read(KLOG_BLOCK * 4096, blk, 4096), "read quiesce header");
+	memcpy(&h, blk, sizeof(h));
+	CHECK(h.state == 3 && h.crc == ufs_klog_crc(&h) && h.head_len == live_len && native_w_outside == 0, "quiesce dump");
+	CHECK(unit_read((KLOG_BLOCK + 1) * 4096 + live_len - 12, blk, 12) && memcmp(blk, "== PANIC ==\n", 12) == 0,
+	    "quiesce log bytes");
 }
 
 /* the log window not blank and not this log's, or this log's from a run before, or looked at only, or no boot_b as expected */

@@ -1448,12 +1448,46 @@ install_retry(void)
 
 /* ======================================================================== GET */
 
+static void (^hold_bg_task(void))(void)
+{
+	__block UIBackgroundTaskIdentifier tid = UIBackgroundTaskInvalid;
+	void (^endBg)(void) = ^{
+		UIBackgroundTaskIdentifier cur;
+		@synchronized (running) {
+			cur = tid;
+			tid = UIBackgroundTaskInvalid;
+		}
+		if (cur != UIBackgroundTaskInvalid) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				[[UIApplication sharedApplication] endBackgroundTask:cur];
+			});
+		}
+	};
+	void (^startBg)(void) = ^{
+		UIApplication *app = [UIApplication sharedApplication];
+		if (app == nil) return;
+		UIBackgroundTaskIdentifier n = [app beginBackgroundTaskWithName:@"hakios.store.get" expirationHandler:^{
+			endBg();
+		}];
+		@synchronized (running) {
+			tid = n;
+		}
+	};
+	if ([NSThread isMainThread]) {
+		startBg();
+	} else {
+		dispatch_sync(dispatch_get_main_queue(), startBg);
+	}
+	return endBg;
+}
+
 static void
-run_get(NSString *bid, NSString *item, NSString *name)
+run_get_with_bg(NSString *bid, NSString *item, NSString *name, void (^endBg)(void))
 {
 	@synchronized (running) {
 		if ([running containsObject:bid]) {
 			say_get(@"%@ is already being fetched: tap ignored", bid);
+			if (endBg) endBg();
 			return;
 		}
 		[running addObject:bid];
@@ -1462,6 +1496,9 @@ run_get(NSString *bid, NSString *item, NSString *name)
 	NSProgress *progress = [NSProgress progressWithTotalUnitCount:100];
 	__block NSString *failure = @"The installer stopped without an answer";
 	__block int last = -1;
+	if (endBg == nil) {
+		endBg = hold_bg_task();
+	}
 
 	@synchronized (our_apps) {
 		id a = make_app(bid, item, name, STATUS_PLACEHOLDER | STATUS_STORE_APP, progress);
@@ -1473,9 +1510,9 @@ run_get(NSString *bid, NSString *item, NSString *name)
 	push_state(@"get started");
 	/*
 	 * (a167) the size first: without it installerd's download part stays at 5 % ("GET BID 0"), and the ring with it.
-	 * Apple's public lookup has fileSizeBytes; no answer within 6 s = go without.
+	 * Apple's public lookup has fileSizeBytes; r80: cap at 2 s so locking the screen hands off to installerd promptly.
 	 */
-	lookup_apps([NSString stringWithFormat:item.length ? @"id=%@" : @"bundleId=%@", item.length ? item : bid], 1, 6,
+	lookup_apps([NSString stringWithFormat:item.length ? @"id=%@" : @"bundleId=%@", item.length ? item : bid], 1, 2,
 	    ^(NSArray<NSDictionary *> *results, NSError *e) {
 		id bytes = results.firstObject[@"fileSizeBytes"];
 		long long size = [bytes respondsToSelector:@selector(longLongValue)] ? [bytes longLongValue] : 0;
@@ -1513,6 +1550,12 @@ run_get(NSString *bid, NSString *item, NSString *name)
 		}
 	}, ^(NSString *unreachable) {
 		NSString *why = unreachable ?: failure;
+		/* r80: if AppStore was suspended/disconnected while installerd finished cleanly in background,
+		 * verify LaunchServices before reporting a false error. */
+		if (why != nil && app_record(bid) != nil) {
+			say_get(@"%@: socket ended (%@) but LaunchServices already has app -> installed", bid, why);
+			why = nil;
+		}
 
 		@synchronized (running) {
 			[running removeObject:bid];
@@ -1555,15 +1598,16 @@ run_get(NSString *bid, NSString *item, NSString *name)
 		} else if (why != nil) {
 			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), label], why);
 		}
+		endBg();
 	});
 	});
 }
 
 /* the item ID or the bundle ID may be missing: Apple's public lookup has the other */
 static void
-get_item(NSString *item, NSString *name)
+get_item(NSString *item, NSString *name, void (^endBg)(void))
 {
-	lookup_apps([@"id=" stringByAppendingString:item], 1, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
+	lookup_apps([@"id=" stringByAppendingString:item], 1, 8, ^(NSArray<NSDictionary *> *results, NSError *e) {
 		NSDictionary *first = results.firstObject;
 		NSString *bid = first[@"bundleId"];
 
@@ -1571,20 +1615,23 @@ get_item(NSString *item, NSString *name)
 			say_get(@"item %@: no bundle ID from the lookup (%@)", item, e.localizedDescription ?: @"empty answer");
 			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), name.length ? name : item],
 			    HTEXT(@"在商店中未找到此应用。", @"This app was not found in the store."));
+			if (endBg) endBg();
 			return;
 		}
-		run_get(bid, item, name.length ? name : first[@"trackName"]);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			run_get_with_bg(bid, item, name.length ? name : first[@"trackName"], endBg);
+		});
 	});
 }
 
 static void
-get_bundle(NSString *bid, NSString *name)
+get_bundle(NSString *bid, NSString *name, void (^endBg)(void))
 {
 	lookup_items(@[ bid ], ^(NSDictionary *found) {
 		NSString *item = found[bid];
 
 		dispatch_async(dispatch_get_main_queue(), ^{
-			run_get(bid, item.length ? item : nil, name);
+			run_get_with_bg(bid, item.length ? item : nil, name, endBg);
 		});
 	});
 }
@@ -1618,11 +1665,11 @@ take_one(id purchase)
 	say_get(@"purchase taken: bundle %@ item %@ name %@ (%@)", bid ?: @"-", item ?: @"-", name ?: @"-",
 	    NSStringFromClass([purchase class]));
 	if (bid.length && item.length) {
-		run_get(bid, item, name);
+		run_get_with_bg(bid, item, name, hold_bg_task());
 	} else if (bid.length) {
-		get_bundle(bid, name);
+		get_bundle(bid, name, hold_bg_task());
 	} else if (item.length) {
-		get_item(item, name);
+		get_item(item, name, hold_bg_task());
 	} else {
 		say_get(@"nothing to get from %@", [purchase description]);
 		hakios_alert(HTEXT(@"无法获取此应用", @"Couldn’t Get This App"), HTEXT(@"App Store 未返回该应用的标识信息。", @"The App Store did not say which app this is."));

@@ -33,6 +33,9 @@
 
 #include "redwood_edgeback_core.h"
 
+/* bsd/kern/kern_exec.c: a program started from now on gets the gesture's library (etc/inject.conf's +edgeback), or not */
+extern uint32_t exec_inject_edgeback;
+
 #define RW_EB_UI_RING_CAP       64u
 
 static LCK_GRP_DECLARE(eb_lck_grp, "redwood-edgeback");
@@ -340,6 +343,7 @@ eb_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unused struc
 		}
 		lck_mtx_lock(&eb_lock);
 		rw_eb_set_config(&g_eb, &cfg_in, mach_absolute_time(), eb_now_us(), &act);
+		os_atomic_store(&exec_inject_edgeback, g_eb.cfg.enabled != 0 ? 1u : 0u, relaxed);
 		eb_inject_actions_locked(&act, NULL);
 		have_act = true;
 		lck_mtx_unlock(&eb_lock);
@@ -444,6 +448,7 @@ sysctl_nx789j_edgeback_enable(__unused struct sysctl_oid *oidp, __unused void *a
 		struct rw_edgeback_config cfg = g_eb.cfg;
 		cfg.enabled = (val != 0) ? 1u : 0u;
 		rw_eb_set_config(&g_eb, &cfg, mach_absolute_time(), eb_now_us(), &act);
+		os_atomic_store(&exec_inject_edgeback, g_eb.cfg.enabled != 0 ? 1u : 0u, relaxed);
 		eb_inject_actions_locked(&act, NULL);
 		have_act = true;
 	}
