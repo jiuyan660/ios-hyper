@@ -194,7 +194,11 @@ bl_choose(void)
 static volatile uint32_t user_level = 600;      /* the slider */
 static volatile uint32_t automatic;             /* automatic brightness */
 static volatile uint32_t power = 1;             /* the display: 0 off, 1 on, 2 dimmed (hw.backlight.power) */
-static volatile uint32_t aod_enabled = 0;       /* legacy mock /dev/hakios-aod overlay (default 0 so native iOS AOD shows) */
+static volatile uint32_t aod_enabled = 0;       /* legacy mock /dev/hakios-aod overlay (kept 0; native iOS AOD used) */
+static volatile uint32_t native_aod_enabled = 1;/* native iOS Always-On Display (hw.backlight.native_aod; 0 forces screen off) */
+static volatile uint32_t aod_timeout_s = 30;    /* native AOD auto-off timeout in seconds (hw.backlight.aod_timeout; 0 = always on) */
+static volatile bool aod_timed_out = false;     /* true once native AOD auto-off darkened the panel */
+static volatile uint32_t aod_reset_gen;         /* bumped on every power=2 entry or AOD timeout/enable change */
 static volatile uint32_t aod_hide;              /* pocket / face-down hide (hw.backlight.aod_hide) */
 static volatile uint32_t aod_level = 380;       /* soft AOD panel level 10..600 (hw.backlight.aod_level; ~12% linear light) */
 static volatile uint32_t aod_1hz_enabled;        /* opt-in only (default 0): clearing INTF_1 AUTOREFRESH stalled DPU CTL0 to 0 Hz on p2_42_0d_0b */
@@ -1641,6 +1645,8 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
 	bool dark = false;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
+	uint64_t aod_entered_ns = 0;
+	uint32_t last_aod_gen = __atomic_load_n(&aod_reset_gen, __ATOMIC_ACQUIRE);
 
 	for (;;) {
 		/*
@@ -1649,8 +1655,50 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		 * and the next turn sees it).
 		 */
 		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
+		uint32_t aod_gen = __atomic_load_n(&aod_reset_gen, __ATOMIC_ACQUIRE);
 		bool by_hand = automatic == 0;
+		uint64_t aod_rem_ms = 0;
 
+		if (aod_gen != last_aod_gen) {
+			last_aod_gen = aod_gen;
+			aod_entered_ns = 0;
+			aod_timed_out = false;
+		}
+
+		if (on == 2 && !native_aod_enabled) {
+			on = 0;
+			aod_entered_ns = 0;
+			aod_timed_out = false;
+		} else if (on == 2) {
+			uint64_t up_ticks, now_ns = 0;
+			uint32_t tmo = aod_timeout_s;
+
+			clock_get_uptime(&up_ticks);
+			absolutetime_to_nanoseconds(up_ticks, &now_ns);
+			if (aod_entered_ns == 0) {
+				aod_entered_ns = now_ns;
+			}
+			if (tmo > 0) {
+				uint64_t tmo_ns = (uint64_t)tmo * NSEC_PER_SEC;
+				uint64_t elapsed = now_ns >= aod_entered_ns ? now_ns - aod_entered_ns : 0;
+
+				if (elapsed >= tmo_ns) {
+					if (!aod_timed_out) {
+						say("backlight: native AOD auto-off after %u s\n", tmo);
+					}
+					aod_timed_out = true;
+					on = 0;
+				} else {
+					aod_timed_out = false;
+					aod_rem_ms = (tmo_ns - elapsed + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC;
+				}
+			} else {
+				aod_timed_out = false;
+			}
+		} else {
+			aod_entered_ns = 0;
+			aod_timed_out = false;
+		}
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
 		if (on == 0) {
 #ifndef FAKEKERNEL_H
@@ -1745,7 +1793,12 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		}
 		/* asleep until poked only with nothing more to do: a send that failed is tried again at the next tick */
 		if (now == goal << 10 && by_hand && (!behind || broken)) {
-			assert_wait(&poke, THREAD_UNINT);
+			if (on == 2 && aod_rem_ms > 0) {
+				uint32_t wait_ms = aod_rem_ms > 60000 ? 60000 : (uint32_t)aod_rem_ms;
+				assert_wait_timeout(&poke, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			} else {
+				assert_wait(&poke, THREAD_UNINT);
+			}
 		} else {
 			assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
 		}
@@ -1784,7 +1837,11 @@ uint32_t hakios_backlight_power(void);
 uint32_t
 hakios_backlight_power(void)
 {
-	return power;
+	uint32_t p = power;
+	if (p == 2 && (!native_aod_enabled || aod_timed_out)) {
+		return 0;
+	}
+	return p;
 }
 
 void
@@ -1900,7 +1957,11 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		}
 		automatic = value;
 	} else if (arg1 == &power) {
-		power = value > 2 ? 1 : value;
+		uint32_t np = value > 2 ? 1 : value;
+		power = np;
+		if (np == 2) {
+			__atomic_add_fetch(&aod_reset_gen, 1u, __ATOMIC_RELEASE);
+		}
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
@@ -1955,12 +2016,20 @@ sysctl_aod_u32 SYSCTL_HANDLER_ARGS
 	if (slot == &aod_level) {
 		if (value < 10) value = 10;
 		if (value > 600) value = 600;
+	} else if (slot == &aod_timeout_s) {
+		if (value > 3600) value = 3600;
 	} else {
 		value = value != 0 ? 1 : 0;
 	}
 	*slot = value;
 	if (slot == &aod_1hz_enabled || slot == &aod_1hz_cmd) {
 		say("backlight: aod-1hz: %s = %u\n", slot == &aod_1hz_enabled ? "aod_1hz" : "aod_1hz_cmd", value);
+	} else if (slot == &native_aod_enabled) {
+		__atomic_add_fetch(&aod_reset_gen, 1u, __ATOMIC_RELEASE);
+		say("backlight: native_aod = %u\n", value);
+	} else if (slot == &aod_timeout_s) {
+		__atomic_add_fetch(&aod_reset_gen, 1u, __ATOMIC_RELEASE);
+		say("backlight: aod_timeout = %u s\n", value);
 	}
 	bl_poke();
 	return 0;
@@ -1968,6 +2037,10 @@ sysctl_aod_u32 SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw_backlight, OID_AUTO, aod, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &aod_enabled), 0, sysctl_aod_u32, "IU", "front-screen AOD enabled");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, native_aod, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &native_aod_enabled), 0, sysctl_aod_u32, "IU", "native iOS Always-On Display enabled");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_timeout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &aod_timeout_s), 0, sysctl_aod_u32, "IU", "native iOS AOD auto-off timeout in seconds (0 = always on)");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_hide, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &aod_hide), 0, sysctl_aod_u32, "IU", "front-screen AOD hidden (pocket/face-down)");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,

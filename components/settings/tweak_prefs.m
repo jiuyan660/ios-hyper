@@ -1475,35 +1475,37 @@ push_ours(UIViewController *from, UIViewController *page)
 {
 	BOOL zh = _zh;
 	NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE];
-	int style = dict[@"frontAodStyle"] != nil ? [dict[@"frontAodStyle"] intValue] : 0;
-	HKRow *on = [self row:zh ? @"旧版自绘息屏（备用）" : @"Legacy mock AOD" on:rear_option(@"legacyFrontAod", NO) changed:^(BOOL v) {
-		rear_option_set(@"legacyFrontAod", v);
-		rear_sysctl_set("hw.backlight.aod", v ? 1 : 0);
+	BOOL nativeOn = rear_option(@"nativeFrontAod", YES);
+	int aodTimeout = [dict[@"frontAodTimeout"] isKindOfClass:[NSNumber class]] ? [dict[@"frontAodTimeout"] intValue] : 30;
+	/* Ensure legacy mock AOD overlay stays disabled and cleared. */
+	if (rear_option(@"legacyFrontAod", NO)) {
+		rear_option_set(@"legacyFrontAod", NO);
+	}
+	rear_sysctl_set("hw.backlight.aod", 0);
+	HKRow *on = [self row:zh ? @"息屏显示" : @"Always-On Display" on:nativeOn changed:^(BOOL v) {
+		rear_option_set(@"nativeFrontAod", v);
+		rear_option_set(@"legacyFrontAod", NO);
+		rear_sysctl_set("hw.backlight.aod", 0);
+		rear_sysctl_set("hw.backlight.native_aod", v ? 1 : 0);
 		notify_post("com.ioshyper.front_aod.changed");
 	}];
-	HKRow *stRow = [self row:zh ? @"时钟样式" : @"Clock style" value:style of:@[ @0, @1 ] text:^NSString *(int s) {
-		return s == 1 ? (zh ? @"双层大字" : @"Stacked") : (zh ? @"经典横排" : @"Classic");
-	} chosen:^(int s) {
-		rear_option_set_val(@"frontAodStyle", @(s));
-		notify_post("com.ioshyper.front_aod.changed");
-	}];
-	HKRow *bat = [self row:zh ? @"显示电量与充电状态" : @"Show battery" on:rear_option(@"frontAodBattery", YES) changed:^(BOOL v) {
-		rear_option_set(@"frontAodBattery", v);
-		notify_post("com.ioshyper.front_aod.changed");
-	}];
-	HKRow *mus = [self row:zh ? @"显示正在播放" : @"Show Now Playing" on:rear_option(@"frontAodMusic", YES) changed:^(BOOL v) {
-		rear_option_set(@"frontAodMusic", v);
-		notify_post("com.ioshyper.front_aod.changed");
-	}];
-	HKRow *smart = [self row:zh ? @"口袋与反扣自动灭屏" : @"Hide when covered" on:rear_option(@"frontAodSmartOff", YES) changed:^(BOOL v) {
-		rear_option_set(@"frontAodSmartOff", v);
+	__weak HKRearController *me = self;
+	HKRow *after = [self row:zh ? @"定时自动黑屏" : @"Auto turn off" value:aodTimeout of:@[ @10, @15, @30, @60, @180, @300, @0 ]
+	    text:^NSString *(int secs) {
+		if (secs == 0) {
+			return zh ? @"永不（全天候）" : @"Never (All-day)";
+		}
+		return [me secondsText:secs];
+	} chosen:^(int secs) {
+		rear_option_set_val(@"frontAodTimeout", @(secs));
+		rear_sysctl_set("hw.backlight.aod_timeout", secs);
 		notify_post("com.ioshyper.front_aod.changed");
 	}];
 	return @[
-		[self drawing:HKDrawFrontAod text:zh ? @"锁屏后在正面屏幕以柔和低亮度显示时间与状态，内置防烧屏位移；轻点、抬腕或按电源键即可唤醒。"
-		                                      : @"Shows time and status softly while locked with burn-in pixel shift. Tap, raise, or press power to wake."],
-		[self group:@[ on ] header:nil footer:nil],
-		[self group:@[ stRow, bat, mus, smart ] header:zh ? @"显示内容与保护" : @"Display & Protection" footer:nil],
+		[self drawing:HKDrawFrontAod text:zh ? @"控制原生 iOS 锁屏息屏显示。可设置定时自动黑屏以兼顾看时间与省电，无需全天候常亮。"
+		                                      : @"Controls native iOS Always-On Display. Set an auto-off timer to turn the panel fully dark instead of staying on all day."],
+		[self group:@[ on, after ] header:nil footer:zh ? @"息屏后按设定时间自动完全灭屏；轻点屏幕或按电源键即可再次唤醒。选择“永不”则保持全天候息屏显示。"
+		                                                 : @"Automatically turns the OLED panel fully off after the chosen duration in AOD; tap or press the side button to wake."],
 	];
 }
 

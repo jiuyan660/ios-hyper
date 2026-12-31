@@ -113,7 +113,8 @@ METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPS
 # nothing on the screen draws with (GESS's MLX, Espresso, the GPU trace replayer; MPSNeuralNetwork and MPSNDArray stay in:
 # Photos opens MPSNeuralNetwork compute pipelines when viewing a photo full-screen and aborts with
 # "metallib not found: default.metallib for identifier com.apple.MetalPerformanceShaders.MPSNeuralNetwork" without them)
-METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Library/PrivateFrameworks/Espresso.framework/',
+# Keep Espresso.framework/default.metallib (~30 MB) so Vision/Depth Effect can run Espresso on Metal/MPS.
+METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
 
@@ -687,6 +688,32 @@ def main():
         if v165 != 'none' and added != 4:
             raise SystemExit(f'mkimage26: {added} of the 4 face models for Face ID found in {v165}: '
                              'external/faceid/build.sh makes them')
+        # (2027-01-01) Non-ANE CPU/GPU weights for Lock Screen 2D Depth Effect (iOS 16.5, layer-verified identical to iOS 27):
+        # shotflow-8k6zuzd9wy_46860_opt_quantized (3.8 MB) and pet_v1_md2_fp16 (4.2 MB).
+        d165 = os.environ.get('DEPTH_V165') or os.path.join(
+            os.environ.get('EXT') or os.path.join(os.environ.get('XNUDEPS', '/nonexistent'), 'external'),
+            'depth/Vision.framework')
+        if d165 != 'none' and os.path.isdir(d165) and os.path.isdir(vision):
+            d_added = 0
+            for name in sorted(os.listdir(vision)):
+                if not (name.endswith('.espresso.net') and re.match(r'(shotflow-8k6zuzd9wy_46860_opt_quantized|pet_v1_md2_fp16)\.espresso\.net$', name)):
+                    continue
+                try:
+                    with open(os.path.join(vision, name)) as f:
+                        storage = json.load(f).get('storage') or ''
+                except (OSError, ValueError):
+                    continue
+                if not storage or '/' in storage or os.path.exists(os.path.join(vision, storage)):
+                    continue
+                stem = storage.split('.espresso.')[0]
+                for suffix in ('.espresso.weights_nonane', '.espresso.weights'):
+                    cand = os.path.join(d165, stem + suffix)
+                    if os.path.isfile(cand):
+                        shutil.copyfile(cand, os.path.join(vision, storage))
+                        os.chmod(os.path.join(vision, storage), 0o644)
+                        d_added += 1
+                        break
+            print(f'mkimage26: {d_added} depth model weights of 16.5 in Vision.framework (2D Depth Effect)')
     if PRUNE:
         trim_emoji()
     if not minimal:

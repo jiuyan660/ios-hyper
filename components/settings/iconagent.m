@@ -44,10 +44,16 @@ say(const char *format, ...)
 	va_end(ap);
 	if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
 	line[n++] = '\n';
-	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
-	if (fd >= 0) {
-		write(fd, line, (size_t)n);
-		close(fd);
+	/* r87: one console fd kept for the process (was open+write+close per line) */
+	static int console = -1;
+	if (console < 0) {
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+		if (fd >= 0) {
+			console = fd;
+		}
+	}
+	if (console >= 0) {
+		(void)write(console, line, (size_t)n);
 	}
 }
 

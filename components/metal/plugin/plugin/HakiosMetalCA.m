@@ -2517,12 +2517,59 @@ hm_boot_arg_set(const char *what)
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
 }
 
+#define HM_NM_APP_NOT "Aweme,TikTok,AMapiPhone,SpringBoard"
+
+/*
+ * Hot-override exclusion list at /private/var/tmp/hakios_nm_not (comma, space, semicolon or newline separated
+ * process names, or "*" / "all" to fall back every readable process to metal2vulkan without reflashing boot_b).
+ */
+static bool
+hm_nm_not_file_listed(const char *name)
+{
+	char buf[1024];
+	int fd = open("/private/var/tmp/hakios_nm_not", O_RDONLY);
+	ssize_t n;
+	size_t i, w, nlen;
+
+	if (fd < 0) {
+		return false;
+	}
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		return false;
+	}
+	buf[n] = '\0';
+	nlen = name != NULL ? strlen(name) : 0;
+	for (i = 0; i < (size_t)n; ) {
+		while (i < (size_t)n && (buf[i] == ',' || buf[i] == ';' || buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+			i++;
+		}
+		if (i >= (size_t)n) {
+			break;
+		}
+		w = 0;
+		while (i + w < (size_t)n && buf[i + w] != ',' && buf[i + w] != ';' && buf[i + w] != ' ' &&
+		    buf[i + w] != '\t' && buf[i + w] != '\r' && buf[i + w] != '\n') {
+			w++;
+		}
+		if ((w == 1 && buf[i] == '*') || (w == 3 && strncasecmp(buf + i, "all", 3) == 0)) {
+			return true;
+		}
+		if (name != NULL && w == nlen && strncmp(buf + i, name, nlen) == 0) {
+			return true;
+		}
+		i += w;
+	}
+	return false;
+}
+
 /*
  * Boot-arg metal_nm=1 (global) or metal_nm_procs=NAME1,NAME2 (per-process): use UniXNU/NativeMetal
  * (direct AIR->NIR->IR3->PM4 on Adreno 840 via /hakios/lib/libNativeAdrenoMetalV2.dylib, zero Vulkan/Turnip).
- * metal_nm=0 forces fallback to metal_m2v=1; metal_nm_not=NAME1,NAME2 excludes specific processes.
- * Sandboxed App Store third-party apps have kern.bootargs denied by Seatbelt: default to NativeMetal V2
- * whenever libNativeAdrenoMetalV2.dylib is present in /hakios/lib (and fall back cleanly to metal2vulkan on nil/error).
+ * metal_nm=0 forces fallback to metal_m2v=1; metal_nm_not=NAME1,NAME2 or /private/var/tmp/hakios_nm_not
+ * excludes specific processes. Sandboxed App Store apps have kern.bootargs denied by Seatbelt: default to
+ * NativeMetal V2 whenever libNativeAdrenoMetalV2.dylib is present (except HM_NM_APP_NOT / hakios_nm_off).
  */
 static bool
 hm_nm_wanted(const char *name)
@@ -2531,6 +2578,13 @@ hm_nm_wanted(const char *name)
 	size_t size = sizeof(args) - 1;
 	const char *at;
 
+	if (hm_nm_not_file_listed(name)) {
+		return false;
+	}
+	/* d95cebd + live bisect (2027-01-01): SpringBoard on NM-V2 hides lockscreen glass clock; apply on both paths. */
+	if (name != NULL && hm_listed(HM_NM_APP_NOT, name)) {
+		return false;
+	}
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		if (access("/private/var/tmp/hakios_nm_off", F_OK) == 0) {
 			return false;

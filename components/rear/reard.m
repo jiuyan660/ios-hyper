@@ -3681,7 +3681,14 @@ apply_options(void)
 	g_opt.front_aod_music = is(@"frontAodMusic", true);
 	g_opt.front_aod_smart_off = is(@"frontAodSmartOff", true);
 	g_opt.front_aod_style = [o[@"frontAodStyle"] isKindOfClass:[NSNumber class]] ? [o[@"frontAodStyle"] intValue] : 0;
-	set_sysctl("hw.backlight.aod", g_opt.front_aod ? 1 : 0);
+	/* lakemonth 3a9d79a + 7e125bb: keep legacy mock overlay off and forward native AOD toggle + auto-off timer. */
+	g_opt.front_aod = false;
+	set_sysctl("hw.backlight.aod", 0);
+	set_sysctl("hw.backlight.native_aod", is(@"nativeFrontAod", true) ? 1 : 0);
+	int front_aod_tmo = [o[@"frontAodTimeout"] isKindOfClass:[NSNumber class]] ? [o[@"frontAodTimeout"] intValue] : 30;
+	if (front_aod_tmo < 0) front_aod_tmo = 0;
+	if (front_aod_tmo > 3600) front_aod_tmo = 3600;
+	set_sysctl("hw.backlight.aod_timeout", front_aod_tmo);
 	NSString *scol = [o[@"screenshotColor"] isKindOfClass:[NSString class]] ? o[@"screenshotColor"] : @"auto";
 	strlcpy(g_opt.shot_color, scol.UTF8String ?: "auto", sizeof(g_opt.shot_color));
 	say("options: pages %d%d%d%d always-on=%d smart=%d shot=%d%d%d(%s) auto=%d sun=%d", g_opt.music, g_opt.power, g_opt.pomo, g_opt.timer,

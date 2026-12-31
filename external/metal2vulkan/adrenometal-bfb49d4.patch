@@ -1623,7 +1623,7 @@ index b0e4293..8024717 100644
  @implementation NBDeviceMethods
  - (NSString *)name {return gName;}
  // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
-@@ -6297,7 +7309,24 @@ static void fillBaseLimits(id device);
+@@ -6297,7 +7309,26 @@ static void fillBaseLimits(id device);
   NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
   if(!handle) {
    if(context)(void)(__bridge_transfer id)context;
@@ -1633,6 +1633,8 @@ index b0e4293..8024717 100644
 +  // Both RenderBox's 16 KB constant table (no deallocator) and QuartzCore's CA::OGL::MetalContext::copy_image_to_texture
 +  // (with deallocator, e.g. 80 KB - 6.4 MB glyph/image uploads) use newBufferWithBytesNoCopy:. Allocate a regular
 +  // shared GPU buffer with a copy of pointer (up to 64 MiB), and invoke deallocator(pointer, length) on buffer dealloc.
++  // upstream d55cf9d: QuartzCore expects nil when no-copy without deallocator is refused, otherwise reused list rows show stale labels.
++  if(!deallocator){Dl_info qi={};if(dladdr(__builtin_return_address(0),&qi)&&qi.dli_fname){const char *qn=strrchr(qi.dli_fname,'/');if(!strcmp(qn?qn+1:qi.dli_fname,"QuartzCore")){NBLOG(@"native-metal: no-copy buffer refused (QuartzCore): %@",why);return nil;}}}
 +  if(pointer && length && length<=(64u<<20) && (handle=nmb_buffer_new(gDevice,length,options,pointer))) {
 +   static std::atomic<unsigned> copied;
 +   if(copied.fetch_add(1)<8)fprintf(stderr,"metal2vulkan: %s no-copy buffer of %lu bytes (%s deallocator) refused: a copy instead\n",getprogname(),(unsigned long)length,deallocator?"with":"no");

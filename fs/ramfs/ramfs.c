@@ -1705,8 +1705,8 @@ ramfs_read(struct vnop_read_args *ap)
 					} else {
 						bzero(dst, PAGE_SIZE);
 					}
-				} else if (r != 0) {
-					bzero(dst, PAGE_SIZE);
+				} else if (r != 0 && rf_io(f, first_blk + k, dst, false) != 0) {
+					bzero(dst, PAGE_SIZE);  /* (upstream 78d0b6e: retry single page so one bad block doesn't zero the run) */
 				}
 			}
 			if (--f->rf_readers == 0 && f->rf_committing) {
@@ -2145,8 +2145,8 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 						} else {
 							bzero(dst, PAGE_SIZE);
 						}
-					} else if (r != 0) {
-						bzero(dst, PAGE_SIZE);
+					} else if (r != 0 && rf_read_nocache(f, first_blk + k, dst, 1) != 0) {
+						bzero(dst, PAGE_SIZE);  /* (upstream 78d0b6e: as ramfs_read, retry single page) */
 					}
 					if (len < PAGE_SIZE) {
 						bzero((char *)dst + len, PAGE_SIZE - len);
