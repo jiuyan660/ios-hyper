@@ -70,7 +70,7 @@ int hakios_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write);
 #define RF_BATCH        64                      /* pages a commit writes in one request, at most (1 MB) */
 #define RF_READ_BATCH   64                      /* pages a batched flash read fetches at most (1 MB) */
 #define RF_RA_PAGES     16                      /* contiguous pages to read ahead on cache miss (256 KB = 1 UFS slot) */
-#define RF_RA_POOL_N    4                       /* preallocated reusable RA scratch slots (4 * 1 MB = 4 MB) */
+#define RF_RA_POOL_N    8                       /* preallocated reusable RA scratch slots (8 * 1 MB = 8 MB) */
 
 struct rf_rcache_ent {
 	uint64_t blk;                           /* 0 = unused; superblocks (0, 1) are never cached */

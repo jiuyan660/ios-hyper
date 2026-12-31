@@ -477,13 +477,13 @@ main(void)
 				break;
 			}
 			/*
-			 * /dev/hakios-usbmux uses eno_select, so poll local sockets with progressive backoff
-			 * (2 ms active -> 10 ms after 20 quiet loops -> 25 ms after 100 quiet loops) when USB
-			 * has no immediate data, keeping wakeups under ~40/s instead of ~875/s.
+			 * /dev/hakios-usbmux uses eno_select, so poll local sockets with bounded backoff
+			 * (2 ms active -> 5 ms after 20 quiet loops -> 8 ms after 100 quiet loops) when USB
+			 * has no immediate data, keeping wakeups under ~125/s while keeping handshake RTT crisp.
 			 */
 			int wait_ms = 0;
 			if (r <= 0 && any_conn()) {
-				wait_ms = (quiet > 100u) ? 25 : (quiet > 20u ? 10 : 2);
+				wait_ms = (quiet > 100u) ? 8 : (quiet > 20u ? 5 : 2);
 			}
 			bool local_io = pump_local_sockets(usb_fd, wait_ms);
 			if (r > 0 || local_io) {

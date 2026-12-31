@@ -235,6 +235,13 @@ if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
 	cp "$SEED"/*.stage "$T/share/hakios-metal-cache/"
 	echo "  Metal: $(ls "$SEED"/*.stage | wc -l) compiled stages from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
+NM_SEED=${NM_IR3_SEED:-$OBJ/nm-ir3-seed}
+if [ -f "$NM_SEED/air-cache.nmpack" ]; then
+	mkdir -p "$T/share/nm-ir3-seed"
+	cp "$NM_SEED/air-cache.nmpack" "$T/share/nm-ir3-seed/air-cache.nmpack"
+	chmod 644 "$T/share/nm-ir3-seed/air-cache.nmpack"
+	echo "  NativeMetal: air-cache.nmpack seed ($(du -sh "$NM_SEED/air-cache.nmpack" | cut -f1))"
+fi
 cp "$OBJ"/*.dylib "$T/lib/"
 # (2026-11-28) the arm64 libraries for the owner's arm64 apps (darwin/userland/opengl27.sh: OpenGL ES + Mesa), kept out of $OBJ (inj26.sh
 # pacstrips every $OBJ/*.dylib, arm64e only)

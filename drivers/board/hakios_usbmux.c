@@ -61,6 +61,10 @@ static void
 usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	int last_active = -1;
+	uint64_t hot_until = 0;
+	uint64_t hot_tail_ticks = 0;
+
+	nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &hot_tail_ticks);
 
 	for (;;) {
 		int active = qcom_usb_mux_active();
@@ -72,14 +76,23 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 		if (active != last_active) {
 			last_active = active;
 			RedwoodUSBMuxNotifyHost(active != 0);
+			if (active != 0) {
+				hot_until = mach_absolute_time() + hot_tail_ticks;
+			}
+		}
+		if (traffic || qcom_usb_mux_rx_pending() > 0 || qcom_usb_mux_tx_pending() > 0 ||
+		    qcom_usb_debug_poll_active()) {
+			hot_until = mach_absolute_time() + hot_tail_ticks;
 		}
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) != 0u) {
+			hot_until = mach_absolute_time() + hot_tail_ticks;
 			continue;
 		}
-		/* Pending traffic: 1 ms pacing; active-but-quiet: 10 ms (woken on I/O); idle: 20 ms; cable out: 250 ms */
+		/* Traffic or 200 ms hot tail: 1 ms pacing; active-but-quiet: 4 ms (woken on I/O); idle: 20 ms; cable out: 250 ms */
 		lck_mtx_lock(&usbmux_worker_lock);
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) == 0u) {
-			long sleep_ms = traffic ? 1 : (active ? 10 : (hakios_cable_seen() == 0 ? 250 : 20));
+			bool hot = traffic || (active && mach_absolute_time() < hot_until);
+			long sleep_ms = hot ? 1 : (active ? 4 : (hakios_cable_seen() == 0 ? 250 : 20));
 			struct timespec ts = { .tv_sec = 0, .tv_nsec = sleep_ms * 1000 * 1000 };
 			(void)msleep((void *)&usbmux_worker_kick, &usbmux_worker_lock, PZERO, "hkusbmux_wk", &ts);
 		}
