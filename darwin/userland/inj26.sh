@@ -151,6 +151,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework Cor
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-gallerytrace.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-gallerytrace.dylib" "$RN/../components/wallpaper/inject_gallerytrace.c"
 # (2026-11-28) poster snapshots as PNG, not ATX (components/wallpaper/inject_snapformat.c): the gallery's tiles
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-snapformat.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-snapformat.dylib" "$RN/../components/wallpaper/inject_snapformat.c"
+# (r80) splashboardd LaunchScreen snapshots as JPEG/PNG, not ATX/ASTC (components/wallpaper/inject_xbsnap.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-xbsnap.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-xbsnap.dylib" "$RN/../components/wallpaper/inject_xbsnap.c"
 # (2026-12-27) Weather down to the astronomy card: an extended-range CAMetalLayer format (552..555) aborts the app
 # (components/weather/inject_weather_xr.c): downgrade those to BGRA8Unorm / BGRA8Unorm_sRGB
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-weather-xr.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-weather-xr.dylib" "$RN/../components/weather/inject_weather_xr.c"
@@ -161,6 +163,10 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-heicpng.dylib -framework Co
 # to source compilation so HakiosMetal's NBFunction -arguments reflection matches FOSL parameter counts,
 # plus optional NSBundle fallback for .scube / .metallib resources (components/wallpaper/inject_photoluts.m)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-photoluts.dylib -framework Foundation -lobjc -o "$O/libhakios-photoluts.dylib" "$RN/../components/wallpaper/inject_photoluts.m"
+# Home Screen Customize sheet weather icon CGImage fallback (SpringBoard)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sbstyle.dylib \
+	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-sbstyle.dylib" "$RN/../components/wallpaper/sb_style_weather_fix.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-posterhost.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-posterhost.dylib" "$RN/../components/wallpaper/inject_posterhost.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-backlight.dylib" "$RN/../components/brightness/inject_backlight.c"

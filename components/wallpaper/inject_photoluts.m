@@ -12,10 +12,31 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 #define SCUBE_DIR    @"/hakios/share/coreimage-scube"
 #define METALLIB_DIR @"/hakios/share/photo-metallibs"
+
+static void
+say_limited(NSString *msg)
+{
+	static int logged = 0;
+	if (logged++ >= 32) {
+		return;
+	}
+	NSString *line = [NSString stringWithFormat:@"hakios-photoluts: %s: %@\n", getprogname(), msg];
+	const char *s = line.UTF8String;
+	fprintf(stderr, "%s", s);
+	fflush(stderr);
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	if (fd >= 0) {
+		(void)write(fd, s, strlen(s));
+		close(fd);
+	}
+}
 
 static NSString *
 fallback_resource_path(NSBundle *bundle, NSString *name, NSString *ext)
@@ -32,8 +53,10 @@ fallback_resource_path(NSBundle *bundle, NSString *name, NSString *ext)
 	if ([effExt caseInsensitiveCompare:@"scube"] == NSOrderedSame) {
 		NSString *cand = [SCUBE_DIR stringByAppendingPathComponent:base];
 		if (access(cand.UTF8String, R_OK) == 0) {
+			say_limited([NSString stringWithFormat:@"served scube %@", base]);
 			return cand;
 		}
+		say_limited([NSString stringWithFormat:@"MISS scube %@ (bundle=%@)", base, bundle.bundlePath.lastPathComponent]);
 		return nil;
 	}
 
@@ -42,13 +65,16 @@ fallback_resource_path(NSBundle *bundle, NSString *name, NSString *ext)
 		if (bname.length) {
 			NSString *cand = [[METALLIB_DIR stringByAppendingPathComponent:bname] stringByAppendingPathComponent:base];
 			if (access(cand.UTF8String, R_OK) == 0) {
+				say_limited([NSString stringWithFormat:@"served metallib %@/%@", bname, base]);
 				return cand;
 			}
 		}
 		NSString *flat = [METALLIB_DIR stringByAppendingPathComponent:base];
 		if (access(flat.UTF8String, R_OK) == 0) {
+			say_limited([NSString stringWithFormat:@"served metallib %@", base]);
 			return flat;
 		}
+		say_limited([NSString stringWithFormat:@"MISS metallib %@/%@", bname, base]);
 		return nil;
 	}
 
@@ -168,6 +194,8 @@ my_ci_kernel_with_str_data(id self, SEL _cmd, NSString *str, NSData *data)
 		if ([self respondsToSelector:s]) {
 			id k = ((id (*)(id, SEL, NSString *))objc_msgSend)(self, s, str);
 			if (k != nil) {
+				say_limited([NSString stringWithFormat:@"CIKernel redirected %@ +kernelWithString:fromMetalLibraryData: -> source (%lu chars)",
+				    NSStringFromClass((Class)self), (unsigned long)str.length]);
 				return k;
 			}
 		}
@@ -184,6 +212,8 @@ my_ci_kernels_with_str_data(id self, SEL _cmd, NSString *str, NSData *data)
 		if ([self respondsToSelector:s]) {
 			NSArray *ks = ((NSArray *(*)(id, SEL, NSString *))objc_msgSend)(self, s, str);
 			if (ks.count > 0) {
+				say_limited([NSString stringWithFormat:@"CIKernel redirected %@ +kernelsWithString:fromMetalLibraryData: -> source (%lu kernels)",
+				    NSStringFromClass((Class)self), (unsigned long)ks.count]);
 				return ks;
 			}
 		}
@@ -228,6 +258,7 @@ hook_cikernel_reflection(void)
 			slot->orig2 = (NSArray *(*)(id, SEL, NSString *, NSData *))imp2;
 			method_setImplementation(m2, (IMP)my_ci_kernels_with_str_data);
 		}
+		say_limited([NSString stringWithFormat:@"hooked +%@ kernelWithString:fromMetalLibraryData: (m1=%d m2=%d)", cname, hook1, hook2]);
 	}
 }
 
@@ -242,4 +273,5 @@ photoluts_init(void)
 	swizzle(b, @selector(URLForResource:withExtension:subdirectory:), (IMP)my_urlForResDir, (IMP *)&orig_urlForResDir);
 	swizzle(b, @selector(URLForResource:withExtension:subdirectory:localization:), (IMP)my_urlForResDirLoc, (IMP *)&orig_urlForResDirLoc);
 	hook_cikernel_reflection();
+	say_limited(@"hooked NSBundle .scube + .metallib lookup + CIKernel reflection fix");
 }
