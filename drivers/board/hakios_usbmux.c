@@ -208,12 +208,6 @@ usbmux_write(__unused dev_t dev, struct uio *uio, int ioflag)
 		}
 		error = 0;
 	}
-	if (error == 0 && total > 0) {
-		uint32_t mps = qcom_usb_mux_max_packet();
-		if (mps > 0 && (total % mps) == 0) {
-			qcom_usb_mux_request_zlp();
-		}
-	}
 	lck_mtx_unlock(&usbmux_lock);
 	usbmux_wake_worker();
 	return error;

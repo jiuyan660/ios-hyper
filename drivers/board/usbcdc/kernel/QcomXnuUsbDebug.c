@@ -3140,6 +3140,13 @@ static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
 /* ---- Wave-5 Apple USB Device Mode (0x05AC:0x12A8) USBMux cross-CPU lock-free pipes ---- */
 static struct qud_mtp_spsc usb_mux_rx_spsc;
 static struct qud_mtp_spsc usb_mux_tx_spsc;
+/*
+ * Where each frame in the send ring ends. A computer takes what comes in one USB transfer for one frame: two that lay in the
+ * ring together and went out as one were lost to it, and every connection they belonged to stood still.
+ */
+#define USB_MUX_TX_FRAMES 256u
+static uint32_t usb_mux_tx_ends[USB_MUX_TX_FRAMES];
+static volatile uint32_t usb_mux_tx_ends_head, usb_mux_tx_ends_tail;
 static volatile uint32_t usb_mux_rx_floor;
 static volatile uint32_t usb_mux_enabled_flag;
 static volatile uint32_t usb_mux_active_flag;
@@ -3177,10 +3184,17 @@ size_t qcom_usb_mux_read(void *bytes, size_t count)
     return got;
 }
 
+/* One frame, whole or not at all (0: no room for it now). One caller at a time. */
 size_t qcom_usb_mux_write(const void *bytes, size_t count)
 {
     size_t put;
+    uint32_t eh = __atomic_load_n(&usb_mux_tx_ends_head, __ATOMIC_RELAXED);
     if (!bytes || !count || !__atomic_load_n(&usb_mux_active_flag, __ATOMIC_ACQUIRE)) return 0u;
+    if (mtp_spsc_free(&usb_mux_tx_spsc) < count ||
+        eh - __atomic_load_n(&usb_mux_tx_ends_tail, __ATOMIC_ACQUIRE) >= USB_MUX_TX_FRAMES) return 0u;
+    /* its end first: who sees the bytes knows where they end */
+    usb_mux_tx_ends[eh % USB_MUX_TX_FRAMES] = __atomic_load_n(&usb_mux_tx_spsc.head, __ATOMIC_RELAXED) + (uint32_t)count;
+    __atomic_store_n(&usb_mux_tx_ends_head, eh + 1u, __ATOMIC_RELEASE);
     put = mtp_spsc_push(&usb_mux_tx_spsc, (const uint8_t *)bytes, count);
     if (put) {
         __atomic_store_n(&usb_mux_tx_idle_flag, 0u, __ATOMIC_RELEASE);
@@ -3272,6 +3286,25 @@ static void mux_mark_down_owned(void)
     usb_mux_tx_commit_retries = 0u;
 }
 
+/* bytes of the first frame in the send ring; ends of frames that were thrown away are passed over */
+static size_t mux_tx_frame_owned(void)
+{
+    uint32_t tail = __atomic_load_n(&usb_mux_tx_spsc.tail, __ATOMIC_RELAXED);
+    uint32_t eh = __atomic_load_n(&usb_mux_tx_ends_head, __ATOMIC_ACQUIRE);
+    uint32_t et = __atomic_load_n(&usb_mux_tx_ends_tail, __ATOMIC_RELAXED);
+    size_t left = 0u;
+
+    for (; et != eh; et++) {
+        int32_t n = (int32_t)(usb_mux_tx_ends[et % USB_MUX_TX_FRAMES] - tail);
+        if (n > 0) {
+            left = (size_t)n;
+            break;
+        }
+    }
+    __atomic_store_n(&usb_mux_tx_ends_tail, et, __ATOMIC_RELEASE);
+    return left;
+}
+
 static unsigned int service_mux_pipe_owned(unsigned int *event_out)
 {
     struct dwc3_mux_stats st;
@@ -3341,12 +3374,17 @@ static unsigned int service_mux_pipe_owned(unsigned int *event_out)
             uint8_t *tx_buf = dwc3_mux_tx_buffer(native.core, &cap);
             if (tx_buf && cap > 0u) {
                 uint32_t t0 = 0u;
-                size_t want = avail < cap ? avail : cap;
+                size_t frame = mux_tx_frame_owned();
+                size_t want = frame < cap ? frame : cap;
                 size_t got = mtp_spsc_peek(&usb_mux_tx_spsc, tx_buf, want, &t0);
                 if (got > 0u) {
                     if (dwc3_mux_tx_commit(native.core, (uint32_t)got) == 0) {
                         __atomic_store_n(&usb_mux_tx_spsc.tail, t0 + (uint32_t)got, __ATOMIC_RELEASE);
                         usb_mux_tx_commit_retries = 0u;
+                        /* only a short packet ends a transfer: an empty one after a frame of whole packets, before the next */
+                        if (got == frame && st.max_packet != 0u && (got % st.max_packet) == 0u) {
+                            (void)dwc3_mux_tx_queue_zlp(native.core);
+                        }
                         moved = 1u;
                         if (event_out) *event_out = 1u;
                     } else if (++usb_mux_tx_commit_retries >= QUD_MTP_COMMIT_MAX_RETRIES) {
