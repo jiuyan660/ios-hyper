@@ -246,6 +246,9 @@ cp "$OBJ"/*.dylib "$T/lib/"
 # (2026-11-28) the arm64 libraries for the owner's arm64 apps (darwin/userland/opengl27.sh: OpenGL ES + Mesa), kept out of $OBJ (inj26.sh
 # pacstrips every $OBJ/*.dylib, arm64e only)
 [ -d "$OBJ/arm64-apps" ] && cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
+if [ "${LEGACY_OPENGL:-1}" = "0" ]; then
+	rm -f "$T/lib/libOSMesa.8.dylib" "$T/lib/libhakios-openglcore.dylib" "$T/lib/libhakios-opengl.dylib"
+fi
 # (11-28) ldid for the installer (external/procursus/build.sh; installerd signs an IPA's Mach-Os: dyld refuses unsigned frameworks)
 [ -f "$OBJ/arm64-bin/ldid" ] && mkdir -p "$T/bin" && cp "$OBJ/arm64-bin/ldid" "$T/bin/ldid" && chmod 755 "$T/bin/ldid"
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
@@ -319,6 +322,9 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-opengl.dylib GeometryJump minecraftpe jetpack SystemCheck
 /hakios/lib/libhakios-followup.dylib SpringBoard Preferences appleaccountd accountsd akd
 CONF
+if [ "${LEGACY_OPENGL:-1}" = "0" ]; then
+	sed -i '/^\/hakios\/lib\/libhakios-opengl\.dylib /d' "$T/etc/inject.conf"
+fi
 # (12-01) libhakios-followup: no "Update Apple Account Settings" follow-up (Settings' main list, its icon's badge), refused
 # in the daemons that may post it, filtered in Settings, cleared by SpringBoard (components/apple-id/src/followup.m)
 # (2026-11-28) libhakios-opengl (darwin/userland/opengl27.sh, arm64): OpenGL ES for the owner's games, named here as 16.5's Enable
@@ -390,9 +396,13 @@ fi
 # FOR NOW TURNIP ONLY (the games' OpenGL: Mesa zink -> Turnip): with the plug-in fat too, kernel + image = 66.9 MB, over the
 # loader's max-download-size 0x3f00000 (66060288); the plug-in's arm64 slice (Metal for arm64 apps) needs a smaller image first
 # (ios-hyper) Turnip, the GPU's Vulkan driver (components/metal/tools: the Mesa build), when it has been built
-[ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 [ -f "$OBJ/libNativeAdrenoMetalV2.dylib" ] && cp "$OBJ/libNativeAdrenoMetalV2.dylib" "$T/lib/libNativeAdrenoMetalV2.dylib"
-python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+if [ "${LEGACY_M2V:-0}" = "1" ] || [ "${LEGACY_OPENGL:-1}" = "1" ]; then
+	[ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
+	[ -f "$T/lib/libvulkan_freedreno.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+else
+	rm -f "$T/lib/libvulkan_freedreno.dylib"
+fi
 [ -f "$T/lib/libhakios-clock.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-clock.dylib"
 [ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
 [ -f "$T/lib/libhakios-weather-xr.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-weather-xr.dylib"

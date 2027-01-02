@@ -87,7 +87,9 @@
 
 #import <Foundation/Foundation.h>
 #include <os/log.h>
+#ifndef HAKIOS_METAL_NO_A6XX
 #include "mtlb_llvm35_upgrade.h"
+#endif
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -108,8 +110,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef HAKIOS_METAL_NO_A6XX
 #include "hakios-metal/hakios_metal.h"
 #include "ca_paths.h"
+#endif
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
 
@@ -402,6 +406,7 @@ hm_adopt(Class cls, Protocol *protocol, const char *name)
 	}
 }
 
+#ifndef HAKIOS_METAL_NO_A6XX
 /* an ivar of Apple's, by name, in the Metal this process runs: never an offset written down */
 static Ivar
 hm_ivar(const char *className, const char *ivarName)
@@ -430,6 +435,7 @@ hm_now(void)
 	}
 	return (double)mach_absolute_time() * timebase.numer / timebase.denom / 1e9;
 }
+#endif /* !HAKIOS_METAL_NO_A6XX */
 
 /* --- the private base classes, by name only ---------------------------------------------------------------- */
 
@@ -440,6 +446,7 @@ hm_now(void)
 - (instancetype)init;
 @end
 
+#ifndef HAKIOS_METAL_NO_A6XX
 @interface _MTLObjectWithLabel : NSObject
 - (instancetype)init;
 - (NSString *)label;   /* the base's own: ivar _label under _labelLock */
@@ -487,6 +494,7 @@ hm_now(void)
 @interface _MTLSamplerState : NSObject
 - (instancetype)initWithDevice:(id)device samplerDescriptor:(id)descriptor;
 @end
+#endif /* !HAKIOS_METAL_NO_A6XX */
 
 /*
  * The one struct Metal reads out of a device by raw pointer. Name and field types are Apple's own, from the type
@@ -531,16 +539,21 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 @end
 
 @interface HakiosMetalDevice : _MTLDevice {
+#ifndef HAKIOS_METAL_NO_A6XX
 	io_service_t _acceleratorService;        /* the IOAcceleratorES service Metal handed us */
 	hakios_metal_device *_gpu;               /* hakios-metal's device: the kernel's HakiosGPU client */
 	struct MTLTargetDeviceArch _target;      /* answered by pointer: see -targetDeviceInfo */
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
+#endif
 }
+#ifndef HAKIOS_METAL_NO_A6XX
 - (hakios_metal_device *)hakiosDevice;
+#endif
 @end
 
+#ifndef HAKIOS_METAL_NO_A6XX
 @interface HakiosMetalBuffer : _MTLResource {
 	HakiosMetalDevice *_device;
 	hakios_metal_buffer *_buffer;
@@ -1480,6 +1493,8 @@ hm_strict(void)
  * the kernel's inject.c); here, when a pipeline is made of one of them, the variant its label names is the one
  * compiled -- by the function's own label, or by the pipeline's (draw label -> vertex and fragment labels).
  */
+#endif /* !HAKIOS_METAL_NO_A6XX */
+
 #define HM_CA_PIPELINELIB "/System/Library/Frameworks/QuartzCore.framework/default.pipelinelib"
 static NSData *hm_ca_functions;                 /* the functions file, mapped */
 static NSMutableDictionary *hm_ca_variants;     /* function label -> NSData of its module (the 0x0B17C0DE wrapper) */
@@ -1701,6 +1716,7 @@ hm_ca_nearest(NSString *frag)
 	return best;
 }
 
+#ifndef HAKIOS_METAL_NO_A6XX
 /* The module to compile for FUNCTION (of the pipeline labelled PIPELINE, vertex stage or not): its variant when
  * CoreAnimation's labels name one, else what the function itself has. */
 static NSData *
@@ -1785,6 +1801,8 @@ hm_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	return variant != nil ? variant : own;
 }
 
+#endif /* !HAKIOS_METAL_NO_A6XX */
+
 /* The same choice for UniXNU's Metal on Vulkan (metal_m2v=1), whose functions are its own objects: by the function's name,
  * its label and the pipeline's (native_bridge_metal_variant_hook, NativeBridgeMetalFrontend.mm: variantFunction()). */
 static const void *
@@ -1829,6 +1847,7 @@ hm_m2v_variant(const char *name, const char *label, const char *pipeline, int ve
 	return [variant bytes];         /* (the dictionary keeps it for good) */
 }
 
+#ifndef HAKIOS_METAL_NO_A6XX
 static void
 hm_dump_function(const char *label, id function, const char *key, const hakios_metal_constant *constants, unsigned count)
 {
@@ -1995,6 +2014,8 @@ static HakiosMetalRenderPipelineReflection *hm_make_render_reflection(hakios_met
 	return [r autorelease];
 }
 
+#endif /* !HAKIOS_METAL_NO_A6XX */
+
 @implementation HakiosMetalDevice
 
 /* Declared at +load because Metal loads this bundle and is therefore already in the process; -initWithAcceleratorPort:
@@ -2012,6 +2033,7 @@ hm_ensure_spi(Class cls)
 
 HM_REFUSES_OUT_LOUD
 
+#ifndef HAKIOS_METAL_NO_A6XX
 /* An argument encoder for buffer INDEX of FUNCTION, from what the function's AIR says the set holds; nil, said, when it has
  * no set there or the front end refused it. */
 static id
@@ -2311,6 +2333,8 @@ ca_prof_start(void)
 	});
 }
 
+#endif /* !HAKIOS_METAL_NO_A6XX */
+
 /* UniXNU's Metal on Vulkan (NativeBridgeMetalFrontend.h), there when the bundle is linked with it (M2V=1) */
 extern id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID,
 				   void (*missing)(const char *, const char *)) __attribute__((weak_import));
@@ -2485,6 +2509,14 @@ hm_shown(const char *name)
  * Adreno 840 (gen8.hpp: command stream, compiler and kernel requests ours, no Vulkan in between) instead of
  * metal2vulkan's. It has buffers, blits of buffers and compute alone so far. Where it does not open, metal2vulkan's as ever.
  */
+#ifdef HAKIOS_METAL_NO_A6XX
+static bool
+hm_native_wanted(const char *name)
+{
+	(void)name;
+	return false;
+}
+#else
 static bool
 hm_native_wanted(const char *name)
 {
@@ -2507,6 +2539,7 @@ hm_native_wanted(const char *name)
 	hm_print("metal_native: hakios-metal's own device on the A8XX\n");
 	return true;
 }
+#endif /* HAKIOS_METAL_NO_A6XX */
 
 static bool
 hm_boot_arg_set(const char *what)
@@ -2517,17 +2550,19 @@ hm_boot_arg_set(const char *what)
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
 }
 
-#define HM_NM_APP_NOT "Aweme,TikTok,AMapiPhone,SpringBoard"
+#define HM_NM_APP_NOT ""
 
 /*
- * Hot-override exclusion list at /private/var/tmp/hakios_nm_not (comma, space, semicolon or newline separated
- * process names, or "*" / "all" to fall back every readable process to metal2vulkan without reflashing boot_b).
+ * Hot-override list reader (comma, space, semicolon or newline separated process names,
+ * or "*" / "all" to match every readable process without reflashing boot_b):
+ * - /private/var/tmp/hakios_nm_not   : force fallback to metal2vulkan (highest priority)
+ * - /private/var/tmp/hakios_nm_force : opt-in NM-V2 testing for processes still in HM_NM_APP_NOT
  */
 static bool
-hm_nm_not_file_listed(const char *name)
+hm_nm_file_listed(const char *path, const char *name)
 {
 	char buf[1024];
-	int fd = open("/private/var/tmp/hakios_nm_not", O_RDONLY);
+	int fd = open(path, O_RDONLY);
 	ssize_t n;
 	size_t i, w, nlen;
 
@@ -2564,12 +2599,114 @@ hm_nm_not_file_listed(const char *name)
 	return false;
 }
 
+static bool
+hm_nm_not_file_listed(const char *name)
+{
+	return hm_nm_file_listed("/private/var/tmp/hakios_nm_not", name);
+}
+
+static bool
+hm_nm_env_key_allowed(const char *k)
+{
+	size_t i;
+	if (k == NULL || k[0] == '\0') {
+		return false;
+	}
+	if (strncmp(k, "NATIVE_METAL_", 13) != 0 &&
+	    strncmp(k, "NM_A840_", 8) != 0 &&
+	    strncmp(k, "NM_", 3) != 0) {
+		return false;
+	}
+	for (i = 0; k[i] != '\0'; i++) {
+		char c = k[i];
+		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+			return false;
+		}
+	}
+	return i <= 64;
+}
+
+/* Optional hot diagnostic overrides: /private/var/tmp/hakios_nm_env
+ * Each line: KEY=VAL (all procs) or procName:KEY=VAL (single proc).
+ * Strict prefix allowlist (NATIVE_METAL_*, NM_A840_*, NM_*), default off when absent. */
+static void
+hm_nm_apply_env_file(void)
+{
+	char buf[4096];
+	int fd = open("/private/var/tmp/hakios_nm_env", O_RDONLY);
+	ssize_t n;
+	char *p, *end;
+	int lines = 0;
+	const char *me = getprogname();
+
+	if (fd < 0) {
+		return;
+	}
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		return;
+	}
+	buf[n] = '\0';
+	p = buf;
+	end = buf + n;
+	while (p < end && lines < 32) {
+		char *nl = strchr(p, '\n');
+		char *eq, *colon;
+		const char *key;
+		const char *val;
+		if (nl != NULL) {
+			*nl = '\0';
+		}
+		while (*p == ' ' || *p == '\t' || *p == '\r') {
+			p++;
+		}
+		if (*p != '\0' && *p != '#') {
+			char *tail = p + strlen(p);
+			while (tail > p && (tail[-1] == ' ' || tail[-1] == '\t' || tail[-1] == '\r')) {
+				*--tail = '\0';
+			}
+			eq = strchr(p, '=');
+			if (eq != NULL) {
+				*eq = '\0';
+				val = eq + 1;
+				colon = strchr(p, ':');
+				key = p;
+				if (colon != NULL) {
+					*colon = '\0';
+					key = colon + 1;
+					if (me == NULL || strcmp(p, me) != 0) {
+						goto next_line;
+					}
+				}
+				if (hm_nm_env_key_allowed(key)) {
+					setenv(key, val, 1);
+				}
+			}
+		}
+		lines++;
+next_line:
+		if (nl == NULL) {
+			break;
+		}
+		p = nl + 1;
+	}
+}
+
+static bool
+hm_nm_force_file_listed(const char *name)
+{
+	return hm_nm_file_listed("/private/var/tmp/hakios_nm_force", name);
+}
+
 /*
  * Boot-arg metal_nm=1 (global) or metal_nm_procs=NAME1,NAME2 (per-process): use UniXNU/NativeMetal
  * (direct AIR->NIR->IR3->PM4 on Adreno 840 via /hakios/lib/libNativeAdrenoMetalV2.dylib, zero Vulkan/Turnip).
  * metal_nm=0 forces fallback to metal_m2v=1; metal_nm_not=NAME1,NAME2 or /private/var/tmp/hakios_nm_not
- * excludes specific processes. Sandboxed App Store apps have kern.bootargs denied by Seatbelt: default to
- * NativeMetal V2 whenever libNativeAdrenoMetalV2.dylib is present (except HM_NM_APP_NOT / hakios_nm_off).
+ * excludes specific processes; /private/var/tmp/hakios_nm_force enables hot-testing of HM_NM_APP_NOT
+ * processes (always overridden by hakios_nm_not, hakios_nm_off, and metal_nm=0). Sandboxed App Store apps
+ * have kern.bootargs denied by Seatbelt: default to NativeMetal V2 whenever libNativeAdrenoMetalV2.dylib
+ * is present (except HM_NM_APP_NOT / hakios_nm_off unless forced).
  */
 static bool
 hm_nm_wanted(const char *name)
@@ -2577,12 +2714,14 @@ hm_nm_wanted(const char *name)
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
 	const char *at;
+	bool forced;
 
 	if (hm_nm_not_file_listed(name)) {
 		return false;
 	}
-	/* d95cebd + live bisect (2027-01-01): SpringBoard on NM-V2 hides lockscreen glass clock; apply on both paths. */
-	if (name != NULL && hm_listed(HM_NM_APP_NOT, name)) {
+	forced = hm_nm_force_file_listed(name);
+	/* 100% NativeMetal V2: HM_NM_APP_NOT is empty; per-process exclusions remain opt-in via metal_nm_not= or hakios_nm_not. */
+	if (!forced && name != NULL && hm_listed(HM_NM_APP_NOT, name)) {
 		return false;
 	}
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
@@ -2594,8 +2733,11 @@ hm_nm_wanted(const char *name)
 	if (strstr(args, "metal_nm=0") != NULL) {
 		return false;
 	}
-	if (name != NULL && (at = strstr(args, "metal_nm_not=")) != NULL && hm_listed(at + 13, name)) {
+	if (!forced && name != NULL && (at = strstr(args, "metal_nm_not=")) != NULL && hm_listed(at + 13, name)) {
 		return false;
+	}
+	if (forced && access("/hakios/lib/libNativeAdrenoMetalV2.dylib", R_OK) == 0) {
+		return true;
 	}
 	if (strstr(args, "metal_nm=1") != NULL) {
 		return true;
@@ -3169,7 +3311,7 @@ hmd_install(void)
 	{
 		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
 
-		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 125 * NSEC_PER_MSEC), 125 * NSEC_PER_MSEC, 15 * NSEC_PER_MSEC);
 		dispatch_source_set_event_handler(timer, ^{ hmd_tick(); });
 		dispatch_resume(timer);
 	}
@@ -3290,6 +3432,7 @@ hm_own_cache_dir(const char *dir)
 		static dispatch_once_t s_nm_once;
 
 		dispatch_once(&s_nm_once, ^{
+			hm_nm_apply_env_file();
 			void *h = dlopen("/hakios/lib/libNativeAdrenoMetalV2.dylib", RTLD_LOCAL | RTLD_NOW);
 			if (h != NULL) {
 				s_nm_create = (nm_v2_create_fn)dlsym(h, "nm_v2_create_device_for_hakios");
@@ -3688,6 +3831,13 @@ hm_own_cache_dir(const char *dir)
 		native_bridge_metal_first_problem(problem, sizeof(problem));
 		hm_print("no metal2vulkan device (%s): hakios-metal's instead\n", problem);
 	}
+#ifdef HAKIOS_METAL_NO_A6XX
+	hm_print("no device: neither NativeMetal V2 nor metal2vulkan opened (A6xx backend stripped)\n");
+	return nil;
+}
+
+@end
+#else /* !HAKIOS_METAL_NO_A6XX */
 	hm_library_stand_ins();
 	ca_prof_start();
 	/* (hakios) the window server's compiled stages kept on disk (hakios-metal: compileStage's cache), so that a
@@ -11273,3 +11423,4 @@ HM_REFUSES_OUT_LOUD
 }
 
 @end
+#endif /* !HAKIOS_METAL_NO_A6XX */

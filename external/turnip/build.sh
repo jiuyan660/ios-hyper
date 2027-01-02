@@ -66,6 +66,25 @@ BUILD_ID=$( (cd "$MESA" && git rev-parse HEAD && git -c core.abbrev=9 diff --no-
 if ! grep -q "TU_BUILD_ID_OVERRIDE=\"$BUILD_ID\"" "$B/tu/build.ninja" 2>/dev/null; then
 	meson configure "$B/tu" -Dtu-build-id="$BUILD_ID" > /dev/null
 fi
+IR3_ONLY=${MESA_IR3_ONLY:-0}
+if [ "${1:-}" = "--ir3-only" ]; then IR3_ONLY=1; fi
+if [ "$IR3_ONLY" = "1" ]; then
+	ninja -C "$B/tu" \
+		src/freedreno/ir3/libfreedreno_ir3.a \
+		src/freedreno/isa/libir3encode.a \
+		src/freedreno/isa/libir3decode.a \
+		src/compiler/isaspec/libisaspec.a \
+		src/freedreno/common/libfreedreno_common.a \
+		src/compiler/nir/libnir.a \
+		src/compiler/libcompiler.a \
+		src/util/libmesa_util.a \
+		src/util/libmesa_util_simd.a \
+		src/util/blake3/libblake3.a \
+		src/c11/impl/libmesa_util_c11.a > "$B/ninja-ir3.log" 2>&1 \
+		|| { grep -A12 FAILED "$B/ninja-ir3.log" | head -40; ext_die "Mesa IR3 archives build failed ($B/ninja-ir3.log)"; }
+	echo "  Mesa IR3 static archives ready in $B/tu (MESA_IR3_ONLY=1; Turnip Vulkan dylib skipped)"
+	exit 0
+fi
 ninja -C "$B/tu" src/freedreno/vulkan/libvulkan_freedreno.dylib > "$B/ninja.log" 2>&1 \
 	|| { grep -A12 FAILED "$B/ninja.log" | head -40; ext_die "the build failed ($B/ninja.log)"; }
 # No flat-namespace imports. Mesa's entry-point tables name every tu_*/vk_common_*/wsi_* entry point weakly; the ones

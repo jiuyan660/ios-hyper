@@ -69,7 +69,7 @@ libc = "0.2"
 sha2 = { version = "0.10", features = ["asm"] }
 [profile.release]
 panic = "unwind"
-debug = 1
+debug = ${M2V_DEBUG:-0}
 lto = "fat"
 codegen-units = 1
 EOF

@@ -138,9 +138,19 @@ step_libraries() {
 }
 
 step_external() {
-	for r in external/turnip/build.sh external/metal2vulkan/build.sh external/nativemetal/build.sh darwin/userland/metal27.sh external/osmesa/build.sh \
-		darwin/userland/opengl27.sh external/procursus/build.sh external/ipatool/build.sh external/unfairplay/build.sh \
-		external/sapd/build.sh external/faceid/build.sh; do
+	local with_m2v=${LEGACY_M2V:-0} with_gl=${LEGACY_OPENGL:-1}
+	local recipes=()
+	if [ "$with_m2v" = "1" ] || [ "$with_gl" = "1" ]; then
+		recipes+=(external/turnip/build.sh)
+	else
+		echo "--- external/turnip/build.sh --ir3-only (LEGACY_M2V=0, LEGACY_OPENGL=0)"
+		MESA_IR3_ONLY=1 bash "$REPO/external/turnip/build.sh" --ir3-only
+	fi
+	[ "$with_m2v" = "1" ] && recipes+=(external/metal2vulkan/build.sh)
+	recipes+=(external/nativemetal/build.sh darwin/userland/metal27.sh)
+	[ "$with_gl" = "1" ] && recipes+=(external/osmesa/build.sh darwin/userland/opengl27.sh)
+	recipes+=(external/procursus/build.sh external/ipatool/build.sh external/unfairplay/build.sh external/sapd/build.sh external/faceid/build.sh)
+	for r in "${recipes[@]}"; do
 		echo "--- $r"
 		bash "$REPO/$r"
 	done
