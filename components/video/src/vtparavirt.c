@@ -46,11 +46,16 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -60,7 +65,12 @@
 
 #include <wels/codec_api.h>
 
+#include "iris_hwdec.h"
+
 void vtpv_say(const char *format, ...) __attribute__((format(printf, 1, 2)));   /* videodec.c's console line */
+struct session;
+static void pixel_buffer_attributes(struct session *s);
+static bool take_pending(struct session *s, int64_t frame, uint64_t *request, bool *sync);
 
 /* ---- the wire format (big endian; VtHost.cpp / VtWire.h) */
 #define CC(a, b, c, d) ((uint32_t)(uint8_t)(a) << 24 | (uint32_t)(uint8_t)(b) << 16 | (uint32_t)(uint8_t)(c) << 8 | (uint8_t)(d))
@@ -303,7 +313,7 @@ struct item {
 	uint8_t uuid[16], pts[24], duration[24];
 };
 
-#define PENDING_MAX 16
+#define PENDING_MAX 64
 
 struct session {
 	struct session *next;
@@ -314,6 +324,9 @@ struct session {
 	pthread_t worker;
 	bool worker_made, stopping;
 	struct item *head, *tail;
+	/* Iris VPU v4.0 hardware decoder (preferred on SM8850 when allowed; NULL -> FFmpeg) */
+	struct iris_hwdec *iris;
+	bool iris_dead;
 	/* FFmpeg */
 	AVCodecContext *ctx;
 	AVPacket *packet;
@@ -385,11 +398,15 @@ host_request(struct session *s, struct writer *w, uint64_t request)
 	pthread_mutex_unlock(&s->lock);
 	send_to_guest(w);
 	pthread_mutex_lock(&s->lock);
-	struct timespec deadline;
-	clock_gettime(CLOCK_REALTIME, &deadline);
-	deadline.tv_sec += 2;
+	uint64_t deadline = now_ms() + 2000;
 	while (!s->replied && !s->stopping) {
-		if (pthread_cond_timedwait(&s->replied_cond, &s->lock, &deadline) != 0) {
+		uint64_t now = now_ms();
+		if (now >= deadline) {
+			break;
+		}
+		uint64_t rem = deadline - now;
+		struct timespec rel = { (time_t)(rem / 1000), (long)((rem % 1000) * 1000000ULL) };
+		if (pthread_cond_timedwait_relative_np(&s->replied_cond, &s->lock, &rel) == ETIMEDOUT) {
 			break;
 		}
 	}
@@ -553,6 +570,133 @@ emit_picture(struct session *s, int64_t frame, uint64_t request, bool sync, cons
 	}
 }
 
+static void
+emit_iris_picture(struct session *s, int64_t frame, uint64_t request, bool sync, int out_w, int out_h)
+{
+	if (now_ms() < s->dbuf_pause_until) {
+		hand_over_dropped(s, frame, request, sync);
+		return;
+	}
+	struct writer w = { 0 };
+	uint64_t id = ++s->next_request;
+
+	w_header(&w, CC('D', 'b', 'u', 'f'), FLAG_HOST_REQUEST, s->uuid, id);
+	w_s64(&w, CC(',', 'f', 'r', 'm'), frame);
+	bool replied = host_request(s, &w, id);
+
+	pthread_mutex_lock(&s->lock);
+	IOSurfaceRef surface = s->reply_surface;
+	s->reply_surface = NULL;
+	bool good = replied && s->reply_error == 0 && s->reply_has_uuid && surface != NULL;
+	uint8_t pixel_buffer[16];
+	memcpy(pixel_buffer, s->reply_uuid, 16);
+	int32_t error = s->reply_error;
+	pthread_mutex_unlock(&s->lock);
+	if (!good) {
+		if (!replied) {
+			s->dbuf_pause_until = now_ms() + 500;
+		}
+		if (s->frames_dropped < 3) {
+			vtpv_say("paravirtual: iris no pixel buffer for frame %lld (%s, error %d)", (long long)frame,
+			    replied ? "answered" : "no answer", (int)error);
+		}
+		if (surface != NULL) {
+			CFRelease(surface);
+		}
+		hand_over_dropped(s, frame, request, sync);
+		return;
+	}
+	bool copied = iris_hwdec_copy_surface(s->iris, surface);
+	CFRelease(surface);
+
+	struct writer e = { 0 };
+	uint64_t emit = ++s->next_request;
+
+	w_header(&e, CC('D', 'e', 'm', 't'), FLAG_HOST_REQUEST, s->uuid, emit);
+	w_s64(&e, CC(',', 'f', 'r', 'm'), frame);
+	w_s32(&e, CC(',', 'e', 'r', 'r'), copied ? 0 : -12911);
+	w_u32(&e, CC(',', 'i', 'n', 'f'), sync ? 0 : 1);
+	w_uuid(&e, CC(',', 'u', 'u', 'i'), pixel_buffer);
+	if (s->frames_out++ == 0) {
+		vtpv_say("paravirtual: iris first picture %dx%d (%d bits, NativeMetal V2 GPU CSC)", out_w, out_h, s->depth);
+	}
+	if (sync) {
+		host_request(s, &e, emit);
+		answer_frame(s, request, frame, 0, true);
+	} else {
+		send_to_guest(&e);
+	}
+}
+
+static bool
+has_pending(const struct session *s, int64_t frame)
+{
+	for (int i = 0; i < s->npending; i++) {
+		if (s->pending[i].frame == frame) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+session_stopping(struct session *s)
+{
+	pthread_mutex_lock(&s->lock);
+	bool st = s->stopping;
+	pthread_mutex_unlock(&s->lock);
+	return st;
+}
+
+static void drop_pending(struct session *s, int keep);
+
+static int
+drain_iris_outputs(struct session *s, uint64_t budget_ms, bool wait_target, int64_t target_frame, bool stop_when_empty)
+{
+	uint64_t deadline = now_ms() + budget_ms;
+	int delivered = 0;
+
+	while (s->iris != NULL && !session_stopping(s)) {
+		int64_t ofrm = 0;
+		int ow = 0, oh = 0;
+		int rr = iris_hwdec_poll(s->iris, &ofrm, &ow, &oh);
+		if (rr == 1) {
+			int nw = 0, nh = 0;
+			if (iris_hwdec_size_changed(s->iris, &nw, &nh)) {
+				s->width = nw;
+				s->height = nh;
+				pixel_buffer_attributes(s);
+			}
+			uint64_t req = 0;
+			bool sy = false;
+			if (take_pending(s, ofrm, &req, &sy)) {
+				emit_iris_picture(s, ofrm, req, sy, ow, oh);
+				delivered++;
+			}
+			continue;
+		}
+		if (rr < 0) {
+			vtpv_say("paravirtual: iris poll error, closing HW session");
+			iris_hwdec_close(s->iris);
+			s->iris = NULL;
+			s->iris_dead = true;
+			drop_pending(s, 0);
+			break;
+		}
+		if (wait_target && !has_pending(s, target_frame)) {
+			break;
+		}
+		if (stop_when_empty && s->npending == 0) {
+			break;
+		}
+		if (budget_ms == 0 || now_ms() >= deadline) {
+			break;
+		}
+		usleep(3000);
+	}
+	return delivered;
+}
+
 static bool
 take_pending(struct session *s, int64_t frame, uint64_t *request, bool *sync)
 {
@@ -607,16 +751,37 @@ static void *
 worker_main(void *argument)
 {
 	struct session *s = argument;
+	int idle_polls = 0;
 
 	pthread_setname_np("vtpv decoder");
 	for (;;) {
+		bool timed_poll = false;
 		pthread_mutex_lock(&s->lock);
 		while (s->head == NULL && !s->stopping) {
-			pthread_cond_wait(&s->wake, &s->lock);
+			if (s->iris != NULL && s->npending > 0 && idle_polls < 250) {
+				struct timespec rel = { 0, 4000000L }; /* 4 ms relative; immune to NTP jumps */
+				if (pthread_cond_timedwait_relative_np(&s->wake, &s->lock, &rel) == ETIMEDOUT) {
+					timed_poll = true;
+					break;
+				}
+			} else {
+				pthread_cond_wait(&s->wake, &s->lock);
+			}
 		}
 		if (s->stopping) {
 			pthread_mutex_unlock(&s->lock);
 			break;
+		}
+		if (timed_poll && s->head == NULL) {
+			pthread_mutex_unlock(&s->lock);
+			if (s->iris != NULL && s->npending > 0) {
+				if (drain_iris_outputs(s, 0, false, 0, false) > 0) {
+					idle_polls = 0;
+				} else {
+					idle_polls++;
+				}
+			}
+			continue;
 		}
 		struct item *it = s->head;
 		s->head = it->next;
@@ -624,49 +789,102 @@ worker_main(void *argument)
 			s->tail = NULL;
 		}
 		pthread_mutex_unlock(&s->lock);
+		idle_polls = 0;
 
 		if (it->kind == ITEM_FRAME) {
 			if (s->npending == PENDING_MAX) {
-				drop_pending(s, PENDING_MAX - 1);
+				drop_pending(s, PENDING_MAX - 8);
 			}
 			s->pending[s->npending].frame = it->frame;
 			s->pending[s->npending].request = it->request;
 			s->pending[s->npending].sync = it->sync;
 			s->npending++;
-			s->packet->data = it->data;
-			s->packet->size = (int)it->size;
-			s->packet->opaque = (void *)(intptr_t)it->frame;
-			int r = avcodec_send_packet(s->ctx, s->packet);
-			s->packet->data = NULL;
-			s->packet->size = 0;
-			if (r < 0 && r != AVERROR(EAGAIN)) {
+			if (s->iris_dead || (s->ctx == NULL && s->iris == NULL)) {
+				uint64_t req = 0;
+				bool sy = false;
+				if (take_pending(s, it->frame, &req, &sy)) {
+					hand_over_dropped(s, it->frame, req, sy);
+				}
+			} else if (s->iris != NULL) {
+				int64_t ofrm = 0;
+				int ow = 0, oh = 0;
+				int ir = iris_hwdec_submit(s->iris, it->frame, it->data, it->size, &ofrm, &ow, &oh);
+				if (ir == 1) {
+					int nw = 0, nh = 0;
+					if (iris_hwdec_size_changed(s->iris, &nw, &nh)) {
+						s->width = nw;
+						s->height = nh;
+						pixel_buffer_attributes(s);
+					}
+					uint64_t req = 0;
+					bool sy = false;
+					if (take_pending(s, ofrm, &req, &sy)) {
+						emit_iris_picture(s, ofrm, req, sy, ow, oh);
+					}
+					(void)drain_iris_outputs(s, 0, false, 0, false);
+				} else if (ir < 0) {
+					vtpv_say("paravirtual: iris submit failed for frame %lld, dropping", (long long)it->frame);
+					uint64_t req = 0;
+					bool sy = false;
+					if (take_pending(s, it->frame, &req, &sy)) {
+						hand_over_dropped(s, it->frame, req, sy);
+					}
+				}
+				/* Always ensure a sync frame is answered even if ir==1 emitted an earlier pipelined frame. */
+				if (it->sync && has_pending(s, it->frame) && s->iris != NULL) {
+					uint64_t budget = (s->frames_out == 0) ? 500u : 300u;
+					(void)drain_iris_outputs(s, budget, true, it->frame, false);
+				}
+				if (it->sync) {
+					uint64_t req = 0;
+					bool sy = false;
+					if (take_pending(s, it->frame, &req, &sy)) {
+						hand_over_dropped(s, it->frame, req, sy);
+					}
+				}
+				drop_pending(s, 32);
+			} else {
+				s->packet->data = it->data;
+				s->packet->size = (int)it->size;
+				s->packet->opaque = (void *)(intptr_t)it->frame;
+				int r = avcodec_send_packet(s->ctx, s->packet);
+				s->packet->data = NULL;
+				s->packet->size = 0;
+				if (r < 0 && r != AVERROR(EAGAIN)) {
+					uint64_t request = 0;
+					bool sync = false;
+
+					if (take_pending(s, it->frame, &request, &sync)) {
+						hand_over_dropped(s, it->frame, request, sync);
+					}
+				}
+				receive_pictures(s);
+				/*
+				 * Our FFmpeg gives each picture out in decode order, at once: a frame that gave none now (parameter sets
+				 * only, an error) never will. A synchronous one is handed over dropped at once -- its sender waits for the
+				 * answer before it sends the next -- and asynchronous ones left behind long are given up too.
+				 */
 				uint64_t request = 0;
 				bool sync = false;
-
-				if (take_pending(s, it->frame, &request, &sync)) {
+				if (it->sync && take_pending(s, it->frame, &request, &sync)) {
 					hand_over_dropped(s, it->frame, request, sync);
 				}
+				drop_pending(s, 8);
 			}
-			receive_pictures(s);
-			/*
-			 * Our FFmpeg gives each picture out in decode order, at once: a frame that gave none now (parameter sets
-			 * only, an error) never will. A synchronous one is handed over dropped at once -- its sender waits for the
-			 * answer before it sends the next -- and asynchronous ones left behind long are given up too.
-			 */
-			uint64_t request = 0;
-			bool sync = false;
-			if (it->sync && take_pending(s, it->frame, &request, &sync)) {
-				hand_over_dropped(s, it->frame, request, sync);
-			}
-			drop_pending(s, 8);
 		} else {
 			/*
 			 * dfin: every frame given so far out, then the answer. Our FFmpeg gives each picture out at once, so nothing is
 			 * left inside it to drain. (2026-12-26: it was drained and flushed here, which forgets the pictures the next ones
 			 * are made from: a player asks this after the first picture, and showed nothing more until the next key frame.)
 			 */
-			receive_pictures(s);
-			drop_pending(s, 0);
+			if (s->iris != NULL) {
+				(void)drain_iris_outputs(s, 300u, false, 0, true);
+			} else if (s->iris_dead || s->ctx == NULL) {
+				drop_pending(s, 0);
+			} else {
+				receive_pictures(s);
+				drop_pending(s, 0);
+			}
 			struct header h = { .type = CC('d', 'f', 'i', 'n'), .request = it->request };
 			memcpy(h.uuid, s->uuid, 16);
 			reply_status(&h, 0);
@@ -722,6 +940,11 @@ teardown(struct session *s)
 		}
 	}
 	s->npending = 0;
+	if (s->iris != NULL) {
+		iris_hwdec_close(s->iris);
+		s->iris = NULL;
+	}
+	s->iris_dead = false;
 	if (s->ctx != NULL) {
 		avcodec_free_context(&s->ctx);
 	}
@@ -1774,6 +1997,23 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 		return -12906;
 	}
 	teardown(s);
+	if (has_record && (id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC || id == AV_CODEC_ID_VP9 || id == AV_CODEC_ID_AV1)) {
+		s->iris = iris_hwdec_open(codec, record.body, record.size, (int)width, (int)height, depth, vtpv_say);
+		if (s->iris != NULL) {
+			s->width = (int)width;
+			s->height = (int)height;
+			s->depth = depth;
+			s->dbuf_pause_until = 0;
+			if (pthread_create(&s->worker, NULL, worker_main, s) != 0) {
+				teardown(s);
+				return -12904;
+			}
+			s->worker_made = true;
+			vtpv_say("paravirtual: session %s %ux%u, %d bits (Iris VPU v4.0 HW)", cname, width, height, depth);
+			pixel_buffer_attributes(s);
+			return 0;
+		}
+	}
 	const AVCodec *decoder = avcodec_find_decoder(id);
 	s->ctx = decoder != NULL ? avcodec_alloc_context3(decoder) : NULL;
 	s->packet = av_packet_alloc();

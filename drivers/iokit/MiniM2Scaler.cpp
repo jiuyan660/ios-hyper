@@ -1125,6 +1125,153 @@ m2Rgb32ToRgb32(const uint8_t * sp0, uint32_t sw0, uint32_t sh0, uint32_t sbpr0, 
 	return true;
 }
 
+
+static inline uint32_t
+m2ClampU8(int32_t v)
+{
+	return (uint32_t)v <= 255u ? (uint32_t)v : (v < 0 ? 0u : 255u);
+}
+
+static inline int32_t
+m2P010ToU8(uint16_t v)
+{
+	int32_t x = ((int32_t)v + 128) >> 8;
+	return x > 255 ? 255 : x;
+}
+
+template <bool kWide, bool kFull, bool kBGRA>
+static inline uint32_t
+m2PackYuvToRgb32(int32_t y8, int32_t rOff, int32_t gOff, int32_t bOff, uint32_t alphaShift)
+{
+	uint32_t r, g, b;
+	if (kFull) {
+		r = m2ClampU8(y8 + rOff);
+		g = m2ClampU8(y8 - gOff);
+		b = m2ClampU8(y8 + bOff);
+	} else {
+		int32_t yy = 298 * (y8 - 16);
+		r = m2ClampU8((yy + rOff) >> 8);
+		g = m2ClampU8((yy + gOff) >> 8);
+		b = m2ClampU8((yy + bOff) >> 8);
+	}
+	return kBGRA ? (b | (g << 8) | (r << 16) | alphaShift)
+	             : (r | (g << 8) | (b << 16) | alphaShift);
+}
+
+/*
+ * Fast 1:1 unrotated integer YUV 4:2:0 biplanar -> BGRA/RGBA path
+ * (420v/420f/x420/xf20 -> BGRA/RGBA). Processes 2x2 luma blocks sharing one chroma
+ * pair using the exact BT.601 fixed-point coefficients from m2SampleRGBA16 under
+ * -mgeneral-regs-only (no FP/NEON). For 10-bit P010 ('x420'/'xf20') MSB-aligned
+ * samples are rounded with clamp to [0..255] to avoid 0xffc0+128 wrapping to 0.
+ */
+template <bool kWide, bool kFull, bool kBGRA>
+static bool
+m2Yuv420ToRgb32FastImpl(const uint8_t * sp0, uint32_t sbpr0,
+    const uint8_t * sp1, uint32_t sbpr1,
+    uint8_t * dp0, uint32_t dbpr0,
+    uint32_t sx0, uint32_t sy0, uint32_t dx0, uint32_t dy0, uint32_t dw, uint32_t dh,
+    uint32_t alphaByte, const volatile uint32_t * abortGen, uint32_t startGen)
+{
+	const uint32_t alphaShift = (alphaByte & 0xffu) << 24;
+	const uint32_t csx0 = sx0 >> 1;
+	const uint32_t csy0 = sy0 >> 1;
+	const uint32_t halfW = dw >> 1;
+
+	for (uint32_t y = 0; y < dh; y += 2u) {
+		if (m2Aborted(abortGen, startGen)) {
+			return false;
+		}
+		const uint8_t * yRow0 = sp0 + (size_t)(sy0 + y) * sbpr0 + (size_t)sx0 * (kWide ? 2u : 1u);
+		const uint8_t * yRow1 = yRow0 + sbpr0;
+		const uint8_t * cRow = sp1 + (size_t)(csy0 + (y >> 1)) * sbpr1 + (size_t)csx0 * (kWide ? 4u : 2u);
+		uint32_t * dRow0 = (uint32_t *)(dp0 + (size_t)(dy0 + y) * dbpr0) + dx0;
+		uint32_t * dRow1 = (uint32_t *)(dp0 + (size_t)(dy0 + y + 1u) * dbpr0) + dx0;
+
+		if (kWide) {
+			const uint16_t * y0 = (const uint16_t *)yRow0;
+			const uint16_t * y1 = (const uint16_t *)yRow1;
+			const uint16_t * uv = (const uint16_t *)cRow;
+			for (uint32_t cx = 0; cx < halfW; cx++) {
+				int32_t cb = m2P010ToU8(uv[0]) - 128;
+				int32_t cr = m2P010ToU8(uv[1]) - 128;
+				uv += 2;
+				int32_t rOff, gOff, bOff;
+				if (kFull) {
+					rOff = (359 * cr + 128) >> 8;
+					gOff = (88 * cb + 183 * cr + 128) >> 8;
+					bOff = (454 * cb + 128) >> 8;
+				} else {
+					rOff = 409 * cr + 128;
+					gOff = -100 * cb - 208 * cr + 128;
+					bOff = 516 * cb + 128;
+				}
+				uint32_t x2 = cx << 1;
+				dRow0[x2]      = m2PackYuvToRgb32<kWide, kFull, kBGRA>(m2P010ToU8(y0[0]), rOff, gOff, bOff, alphaShift);
+				dRow0[x2 + 1u] = m2PackYuvToRgb32<kWide, kFull, kBGRA>(m2P010ToU8(y0[1]), rOff, gOff, bOff, alphaShift);
+				dRow1[x2]      = m2PackYuvToRgb32<kWide, kFull, kBGRA>(m2P010ToU8(y1[0]), rOff, gOff, bOff, alphaShift);
+				dRow1[x2 + 1u] = m2PackYuvToRgb32<kWide, kFull, kBGRA>(m2P010ToU8(y1[1]), rOff, gOff, bOff, alphaShift);
+				y0 += 2;
+				y1 += 2;
+			}
+		} else {
+			const uint8_t * y0 = yRow0;
+			const uint8_t * y1 = yRow1;
+			const uint8_t * uv = cRow;
+			for (uint32_t cx = 0; cx < halfW; cx++) {
+				int32_t cb = (int32_t)uv[0] - 128;
+				int32_t cr = (int32_t)uv[1] - 128;
+				uv += 2;
+				int32_t rOff, gOff, bOff;
+				if (kFull) {
+					rOff = (359 * cr + 128) >> 8;
+					gOff = (88 * cb + 183 * cr + 128) >> 8;
+					bOff = (454 * cb + 128) >> 8;
+				} else {
+					rOff = 409 * cr + 128;
+					gOff = -100 * cb - 208 * cr + 128;
+					bOff = 516 * cb + 128;
+				}
+				uint32_t x2 = cx << 1;
+				dRow0[x2]      = m2PackYuvToRgb32<kWide, kFull, kBGRA>((int32_t)y0[0], rOff, gOff, bOff, alphaShift);
+				dRow0[x2 + 1u] = m2PackYuvToRgb32<kWide, kFull, kBGRA>((int32_t)y0[1], rOff, gOff, bOff, alphaShift);
+				dRow1[x2]      = m2PackYuvToRgb32<kWide, kFull, kBGRA>((int32_t)y1[0], rOff, gOff, bOff, alphaShift);
+				dRow1[x2 + 1u] = m2PackYuvToRgb32<kWide, kFull, kBGRA>((int32_t)y1[1], rOff, gOff, bOff, alphaShift);
+				y0 += 2;
+				y1 += 2;
+			}
+		}
+	}
+	return true;
+}
+
+static bool
+m2Yuv420ToRgb32Fast(bool swide, bool sfull, bool isBGRA,
+    const uint8_t * sp0, uint32_t sbpr0, const uint8_t * sp1, uint32_t sbpr1,
+    uint8_t * dp0, uint32_t dbpr0,
+    uint32_t sx0, uint32_t sy0, uint32_t dx0, uint32_t dy0, uint32_t dw, uint32_t dh,
+    uint32_t alphaByte, const volatile uint32_t * abortGen, uint32_t startGen)
+{
+	if (swide) {
+		if (sfull) {
+			return isBGRA
+			    ? m2Yuv420ToRgb32FastImpl<true, true, true>(sp0, sbpr0, sp1, sbpr1, dp0, dbpr0, sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen)
+			    : m2Yuv420ToRgb32FastImpl<true, true, false>(sp0, sbpr0, sp1, sbpr1, dp0, dbpr0, sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen);
+		}
+		return isBGRA
+		    ? m2Yuv420ToRgb32FastImpl<true, false, true>(sp0, sbpr0, sp1, sbpr1, dp0, dbpr0, sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen)
+		    : m2Yuv420ToRgb32FastImpl<true, false, false>(sp0, sbpr0, sp1, sbpr1, dp0, dbpr0, sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen);
+	}
+	if (sfull) {
+		return isBGRA
+		    ? m2Yuv420ToRgb32FastImpl<false, true, true>(sp0, sbpr0, sp1, sbpr1, dp0, dbpr0, sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen)
+		    : m2Yuv420ToRgb32FastImpl<false, true, false>(sp0, sbpr0, sp1, sbpr1, dp0, dbpr0, sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen);
+	}
+	return isBGRA
+	    ? m2Yuv420ToRgb32FastImpl<false, false, true>(sp0, sbpr0, sp1, sbpr1, dp0, dbpr0, sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen)
+	    : m2Yuv420ToRgb32FastImpl<false, false, false>(sp0, sbpr0, sp1, sbpr1, dp0, dbpr0, sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen);
+}
+
 static IOReturn
 m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, uint8_t * srcRaw,
     MiniIOSurface * dst, uint8_t * dstRaw,
@@ -1253,6 +1400,30 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, uint8_t 
 			return kIOReturnAborted;
 		}
 		return kIOReturnSuccess;
+	}
+
+	/* Fast 1:1 unrotated YUV 4:2:0 biplanar -> BGRA/RGBA path (420v/420f/x420/xf20). */
+	if (sbi && !dbi && shsub == 2u && svsub == 2u && xform == 0u &&
+	    (dfmt == FOURCC('B', 'G', 'R', 'A') || dfmt == FOURCC('R', 'G', 'B', 'A')) &&
+	    sbpe0 == (swide ? 2u : 1u) && sbpe1 == (swide ? 4u : 2u) && dbpe0 == 4u &&
+	    (sx16 & 0xffffu) == 0u && (sy16 & 0xffffu) == 0u &&
+	    (sw16 & 0xffffu) == 0u && (sh16 & 0xffffu) == 0u &&
+	    (sw16 >> 16) == dw && (sh16 >> 16) == dh &&
+	    (((uintptr_t) dp0 | dbpr0) & 3u) == 0u &&
+	    (!swide || (((uintptr_t) sp0 | sbpr0 | (uintptr_t) sp1 | sbpr1) & 1u) == 0u)) {
+		uint32_t sx0 = (uint32_t)(sx16 >> 16), sy0 = (uint32_t)(sy16 >> 16);
+		if (((sx0 | sy0 | dw | dh) & 1u) == 0u &&
+		    sx0 <= sw0 && dw <= sw0 - sx0 && sy0 <= sh0 && dh <= sh0 - sy0 &&
+		    (sx0 >> 1) <= sw1p && (dw >> 1) <= sw1p - (sx0 >> 1) &&
+		    (sy0 >> 1) <= sh1p && (dh >> 1) <= sh1p - (sy0 >> 1)) {
+			uint32_t alphaByte = ((req->flags & kM2FlagAlphaOverride) != 0) ? (req->alphaOverride & 0xffu) : 0xffu;
+			if (!m2Yuv420ToRgb32Fast(swide, sfull, dfmt == FOURCC('B', 'G', 'R', 'A'),
+			    sp0, sbpr0, sp1, sbpr1, dp0, dbpr0,
+			    sx0, sy0, dx0, dy0, dw, dh, alphaByte, abortGen, startGen)) {
+				return kIOReturnAborted;
+			}
+			return kIOReturnSuccess;
+		}
 	}
 
 	/*

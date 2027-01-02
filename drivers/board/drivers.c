@@ -38,6 +38,7 @@ extern void hakios_peach_init(void);            /* bsd/dev/board/nw.c */
 extern void hakios_cam8_init(void);             /* bsd/dev/board/camera_sm8850.c */
 extern void hakios_haptic_cs40l26_init(void);   /* bsd/dev/board/haptic_cs40l26.c */
 extern void hakios_ir_init(void);               /* bsd/dev/board/ir.c */
+extern void hakios_iris_init(void);             /* bsd/dev/board/iris_sm8850.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -234,6 +235,7 @@ hakios_drivers_init(void)
 	hakios_smci_probe(); /* boot-arg smci_probe=1: read-only SM8850 SMCInvoke availability probe (opt-in) */
 	hakios_qtee_sm8850_init(); /* boot-arg gfus_probe=1|2: read-only SM8850 QTEE/gfus_v1 probe (opt-in) */
 	hakios_ir_init(); /* SM8850 QUP1 SE0 /dev/hakios-ir (lazy; disable via ir=0) */
+	hakios_iris_init(); /* SM8850 Iris VPU v4.0 /dev/hakios-iris (opt-in: iris=1) */
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}
