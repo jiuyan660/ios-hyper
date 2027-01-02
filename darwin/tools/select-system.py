@@ -79,7 +79,9 @@ VISION = 'System/Library/Frameworks/Vision.framework/'
 FACE_MODELS = re.compile(r'^[^/]*(anod|face|landmark|fingerprint_144|goldilocks_144)', re.I)
 # Non-ANE general segmentation/subject-lifting/matting models for Lock Screen 2D Depth Effect (excludes .hwx/.e5).
 # shotflow-8k6zuzd9wy_46860_opt_quantized & pet_v1_md2_fp16 weights come from iOS 16.5 (mkimage26.py DEPTH_V165).
-DEPTH_MODELS = re.compile(r'^[^/]*(personsegmentation-si-01|subject_lifting_gen1_rev5|bodynet_v1\.0|saliency_attention_box_head|saliency_objectness_boxes_head|shotflow-8k6zuzd9wy_46860_opt_quantized|pet_v1_md2_fp16|learned-matting-1512x2016|learnedmatting-f16-v2).*\.espresso\.(net|shape|weights|weights_nonane)$', re.I)
+DEPTH_MODELS = re.compile(r'^[^/]*(personsegmentation-si-01|subject_lifting_gen1_rev5|bodynet_v1\.0|saliency_attention_box_head|saliency_objectness_boxes_head|shotflow-8k6zuzd9wy_46860_opt_quantized|pet_v1_md2_fp16|learned-matting-1512x2016|learnedmatting-f16-v2|gazefollowingflow-u67ev5hbea_50540_fp16).*\.espresso\.(net|shape|weights|weights_nonane)$', re.I)
+VISION_CORE = 'System/Library/PrivateFrameworks/VisionCore.framework/'
+VISION_CORE_MODELS = re.compile(r'^[^/]+\.espresso\.(net|shape|weights|weights_nonane)$')
 # ... and whole, models included: (2026-12-01) Spotlight's ranking models -- typing in the home screen's search ranks the
 # results with -[L3ModelManager loadModel] (SpotlightServices), which makes an NSURL of the path of
 # RequiredAssets_root.bundle/AssetData/spotlightservices/spotlight_l3_ios.mlmodelc: without it the path is nil, "-[NSURL
@@ -281,6 +283,10 @@ def wanted_file(path, size):
         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
     if path.startswith(FRAMEWORKS):
         if path.startswith(VISION) and not path.endswith(('.hwx', '.e5')) and (FACE_MODELS.search(path[len(VISION):]) or DEPTH_MODELS.search(path[len(VISION):])):
+            return True
+        if (path.startswith(VISION_CORE) and not path.endswith(('.hwx', '.e5')) and '.e5.' not in path
+                and path[len(VISION_CORE):] != 'HyperDETR-u8-v1.1.H12.espresso.weights'
+                and VISION_CORE_MODELS.match(path[len(VISION_CORE):])):
             return True
         if path.startswith(WHOLE_MODELS):
             return True
