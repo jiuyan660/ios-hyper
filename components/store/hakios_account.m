@@ -279,7 +279,7 @@ redeem_image(void)
 	UITextField *_email, *_password, *_code;
 	UIButton *_help, *_continue;
 	UIActivityIndicatorView *_spin;
-	BOOL _asksCode, _busy;
+	BOOL _asksCode, _busy, _warned;
 	NSString *_keptEmail, *_keptPassword;
 }
 
@@ -505,8 +505,54 @@ redeem_image(void)
 	}
 }
 
+/*
+ * (2026-12-30, #73) Apple answers a wrong password as it answers one that needs a code, so a wrong one goes on to the code
+ * page, where no code ever comes; and an account can be locked after many tries. Tries that did not end signed in are
+ * counted for an hour, a code asked for among them; after TRIES_MOST we ask first. The count alone is kept, no name.
+ */
+#define TRIES_KEY    @"HakiosSignInTries"
+#define TRIES_MOST   3
+#define TRIES_FOR_S  3600.0
+
+static NSArray<NSNumber *> *
+recent_tries(void)
+{
+	NSMutableArray<NSNumber *> *kept = [NSMutableArray array];
+	double now = NSDate.date.timeIntervalSince1970;
+
+	for (id t in [NSUserDefaults.standardUserDefaults arrayForKey:TRIES_KEY]) {
+		if ([t isKindOfClass:NSNumber.class] && [t doubleValue] <= now && now - [t doubleValue] < TRIES_FOR_S) {
+			[kept addObject:t];
+		}
+	}
+	return kept;
+}
+
+static void
+note_try(BOOL signed_in)
+{
+	NSArray *tries = signed_in ? nil : [recent_tries() arrayByAddingObject:@(NSDate.date.timeIntervalSince1970)];
+
+	[NSUserDefaults.standardUserDefaults setObject:tries forKey:TRIES_KEY];
+}
+
 - (void)go
 {
+	if (!_busy && !_warned && recent_tries().count >= TRIES_MOST + (_asksCode ? 1 : 0)) {
+		UIAlertController *a = [UIAlertController alertControllerWithTitle:HTEXT(@"请稍后再试", @"Better to Wait")
+		    message:HTEXT(@"多次登录均未成功。继续尝试可能会导致 Apple 锁定你的账户。请先在 account.apple.com 确认密码，一小时后再试。",
+		    @"Several sign-ins did not work. More tries can make Apple lock your account. Check your password at account.apple.com first, and try again in an hour.")
+		    preferredStyle:UIAlertControllerStyleAlert];
+
+		[a addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+		[a addAction:[UIAlertAction actionWithTitle:HTEXT(@"仍要继续", @"Try Anyway") style:UIAlertActionStyleDestructive
+		    handler:^(UIAlertAction *x) {
+			self->_warned = YES;
+			[self go];
+		}]];
+		[self presentViewController:a animated:YES completion:nil];
+		return;
+	}
 	NSString *email = _asksCode ? _keptEmail : [_email.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
 	NSString *password = _asksCode ? _keptPassword : _password.text;
 	NSString *code = _asksCode ? [self verificationCode] : @"";
@@ -548,7 +594,9 @@ redeem_image(void)
 {
 	_code.text = @"";
 	[self setBusy:NO];
+	_warned = NO;
 	if ([answer hasPrefix:@"done"]) {
+		note_try(YES);
 		hakios_say(@"account: signed in");
 		_keptEmail = _keptPassword = nil;
 		account_refresh();
@@ -561,12 +609,14 @@ redeem_image(void)
 		}
 		hakios_alert(HTEXT(@"已登录", @"Signed In"), HTEXT(@"现在可以下载应用了。", @"You can download apps now."));
 	} else if ([answer hasPrefix:@"need2fa"]) {
+		note_try(NO);                   /* (forgotten once a code gets in) */
 		_keptEmail = email;
 		_keptPassword = password;
 		_asksCode = YES;
 		[self showTexts];
 		[_code becomeFirstResponder];
 	} else {
+		note_try(NO);
 		NSString *why = answer.length > 6 ? [answer substringFromIndex:6] : HTEXT(@"安装服务未响应，请稍后重试。", @"The installer gave no answer. Try again later.");
 
 		hakios_say(@"account: sign-in failed");
