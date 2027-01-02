@@ -296,7 +296,7 @@ printf 'd\t755\t0\t0\t/private/var/hakios_sapd\nd\t700\t0\t0\t/private/var/hakio
 cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
-/hakios/lib/libhakios-island.dylib SpringBoard
+/hakios/lib/libhakios-island.dylib SpringBoard Siri
 /hakios/lib/libhakios-cellular.dylib SpringBoard Preferences MobilePhone
 /hakios/lib/libhakios-volume.dylib SpringBoard
 /hakios/lib/libhakios-installer.dylib SpringBoard
