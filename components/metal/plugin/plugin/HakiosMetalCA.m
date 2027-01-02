@@ -3214,7 +3214,8 @@ hmd_tick(void)
 		blocked_ms = hmd_us(now - since) / 1000;
 		for (uint64_t m = blocked_ms; m >= 1000; m >>= 1) bucket++;     /* 1, 2, 4, 8 ... s */
 	}
-	if (hmd_unstick_on && blocked_ms >= 400 && hmd_us(now - last_unstick) >= 1000000) {
+	/* lakemonth r96 (b5a0ea6): catch stalled CAImageQueue sooner (200 ms vs 400 ms, cooldown 600 ms vs 1000 ms). */
+	if (hmd_unstick_on && blocked_ms >= 200 && hmd_us(now - last_unstick) >= 600000) {
 		last_unstick = now;
 		hmd_unstick(layer, blocked_ms);
 	}

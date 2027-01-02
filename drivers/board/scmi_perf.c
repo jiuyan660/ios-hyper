@@ -540,6 +540,9 @@ hakios_scmi_perf_quiesce(void)
 #define GOV_IDLE_UPTIME_S       120
 static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = GOV_MAIN_LEAST_KHZ;
 static uint32_t gov_prime_idle_khz = GOV_PRIME_IDLE_KHZ;
+/* lakemonth r96 (b5a0ea6): prime touch/launch floor (only when display on, guard==0, scmi_power_save!=0; 0 disables). */
+static uint32_t gov_prime_touch_khz = GOV_PRIME_ACTIVE_KHZ;
+static uint32_t gov_prime_touch_ms = 800;
 #define GOV_FAILURES    5
 
 extern uint64_t hakios_cpu_idle_mach(int cpu);
@@ -695,22 +698,28 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			if (busiest >= jump) {
 				want = cap;
 			}
-			/* 2026-12-31: 300 ms touch-boost floor for main cluster only (>=2.4 GHz); let prime scale by real load to avoid 2s thermal trip & 12s prime parking */
-			if (!prime && !screen_off && scmi_power_save != 0 && &hakios_touch_boost_last != NULL) {
-				uint64_t tb = __atomic_load_n(&hakios_touch_boost_last, __ATOMIC_ACQUIRE);
+			/* Main cluster: 300 ms >=2.4 GHz touch boost. Prime cluster (lakemonth r96): 800 ms 1.98 GHz floor strictly when display on & guard==0. */
+			{
+				uint32_t t_khz = prime ? gov_prime_touch_khz : 2400000u;
+				uint64_t t_ms = prime ? (uint64_t)gov_prime_touch_ms : 300ull;
 
-				if (tb != 0 && now > tb) {
-					uint64_t age_ns = 0;
+				if (!screen_off && scmi_power_save != 0 && (!prime || guard == 0) &&
+				    t_khz != 0 && t_ms != 0 && &hakios_touch_boost_last != NULL) {
+					uint64_t tb = __atomic_load_n(&hakios_touch_boost_last, __ATOMIC_ACQUIRE);
 
-					absolutetime_to_nanoseconds(now - tb, &age_ns);
-					if (age_ns < 300000000ull) {
-						uint32_t boost_lvl = govern_level_under(d, 2400000);
+					if (tb != 0 && now > tb) {
+						uint64_t age_ns = 0;
 
-						if (boost_lvl < scmi_found[d]) {
-							boost_lvl = scmi_found[d];
-						}
-						if (want < boost_lvl) {
-							want = MIN(boost_lvl, cap);
+						absolutetime_to_nanoseconds(now - tb, &age_ns);
+						if (age_ns < t_ms * NSEC_PER_MSEC) {
+							uint32_t boost_lvl = govern_level_under(d, t_khz);
+
+							if (!prime && boost_lvl < scmi_found[d]) {
+								boost_lvl = scmi_found[d];
+							}
+							if (want < boost_lvl) {
+								want = MIN(boost_lvl, cap);
+							}
 						}
 					}
 				}
@@ -783,6 +792,8 @@ scmi_govern_start(void)
 	(void)PE_parse_boot_argn("scmi_prime_least", &gov_prime_least_khz, sizeof(gov_prime_least_khz));
 	(void)PE_parse_boot_argn("scmi_prime_idle", &gov_prime_idle_khz, sizeof(gov_prime_idle_khz));
 	(void)PE_parse_boot_argn("scmi_main_least", &gov_main_least_khz, sizeof(gov_main_least_khz));
+	(void)PE_parse_boot_argn("scmi_prime_touch_khz", &gov_prime_touch_khz, sizeof(gov_prime_touch_khz));
+	(void)PE_parse_boot_argn("scmi_prime_touch_ms", &gov_prime_touch_ms, sizeof(gov_prime_touch_ms));
 	{
 		extern uint64_t hakios_fast_cores(void);
 		extern uint32_t hakios_fast_cores_pri(void);

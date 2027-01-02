@@ -273,6 +273,7 @@ static struct th_policy guard_policy = { 860, 790, 1000 }; /* 2026-12-30: restor
 static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
 static uint32_t guard_crit_streak;              /* consecutive looks at/above guard_policy.critical */
+static uint32_t guard_hot_streak;               /* consecutive hot looks (lakemonth r94 debounce) */
 static bool guard_may_park, guard_parked;
 
 /*
@@ -373,15 +374,26 @@ guard_look(int32_t t, unsigned silent)
 	if (guard_crit_streak == 1 || guard_crit_streak == 2) {
 		/* Brief 1-2 look junction spike (e.g. cold app launch): step normally rather than jumping to step 9 & parking prime cores */
 		next = guard < TH_GUARD_MOST ? guard + 1 : TH_GUARD_MOST;
+		guard_hot_streak = 0;
 	} else {
 		next = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
-		/* Fast recovery once clearly cool (>= 7 C below clear) so a transient spike does not hold clocks for 10 s */
-		if (silent == 0 && t != TH_NONE && t <= guard_policy.clear - 70 && guard > 1 && next == guard - 1) {
+		/* lakemonth r94: require 2 consecutive hot looks before stepping up (non-critical), avoiding 1 s cold-launch spikes */
+		if (next > guard && t < guard_policy.critical) {
+			if (++guard_hot_streak < 2) {
+				next = guard;
+			} else {
+				guard_hot_streak = 0;
+			}
+		} else {
+			guard_hot_streak = 0;
+		}
+		/* Fast recovery once clearly cool (>= 6 C below clear) so a transient spike does not hold clocks for 10 s */
+		if (silent == 0 && t != TH_NONE && t <= guard_policy.clear - 60 && guard > 1 && next == guard - 1) {
 			next = guard - 2;
 		}
 	}
-	if (next == 0 && guard == 0) {
-		guard_unpark_when_due(t);       /* (parked, the guard back at 0 earlier than TH_GUARD_PARK_S after) */
+	if (next <= 1 && guard_parked && t != TH_NONE && t <= guard_policy.trip - 30) {
+		guard_unpark_when_due(t);       /* lakemonth r95: break long prime-core lock at guard<=1 once below trip-3C */
 	}
 	if (next == guard || (silent != 0 && next < guard)) {
 		return;
@@ -393,7 +405,7 @@ guard_look(int32_t t, unsigned silent)
 			guard_parked_at = mach_absolute_time();
 		}
 		guard_park(true);
-	} else if (next == 0) {
+	} else if (next <= 1 && t != TH_NONE && t <= guard_policy.trip - 30) {
 		guard_unpark_when_due(t);
 	}
 }
