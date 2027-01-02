@@ -66,6 +66,7 @@
   # Simple Frame Buffer
   #
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|1200
+  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|0            # (ios-hyper 2027-01-01) no 3 s for the "Boot Manager" key
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|1000          # (ios-hyper 12-13) 10 ms per debug line was ~18 s of black at boot
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|2608
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
