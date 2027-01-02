@@ -64,7 +64,7 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 	uint64_t hot_until = 0;
 	uint64_t hot_tail_ticks = 0;
 
-	nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &hot_tail_ticks);
+	nanoseconds_to_absolutetime(1000ULL * NSEC_PER_MSEC, &hot_tail_ticks);
 
 	for (;;) {
 		int active = qcom_usb_mux_active();
@@ -88,11 +88,11 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 			hot_until = mach_absolute_time() + hot_tail_ticks;
 			continue;
 		}
-		/* Traffic or 200 ms hot tail: 1 ms pacing; active-but-quiet: 4 ms (woken on I/O); idle: 20 ms; cable out: 250 ms */
+		/* Traffic or 1 s hot tail: 1 ms pacing; active-but-quiet: 10 ms (upstream 6fc3f8b); idle: 20 ms; cable out: 250 ms */
 		lck_mtx_lock(&usbmux_worker_lock);
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) == 0u) {
 			bool hot = traffic || (active && mach_absolute_time() < hot_until);
-			long sleep_ms = hot ? 1 : (active ? 4 : (hakios_cable_seen() == 0 ? 250 : 20));
+			long sleep_ms = hot ? 1 : (active ? 10 : (hakios_cable_seen() == 0 ? 250 : 20));
 			struct timespec ts = { .tv_sec = 0, .tv_nsec = sleep_ms * 1000 * 1000 };
 			(void)msleep((void *)&usbmux_worker_kick, &usbmux_worker_lock, PZERO, "hkusbmux_wk", &ts);
 		}
