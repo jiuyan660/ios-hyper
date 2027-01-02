@@ -11,7 +11,7 @@
 # uefi/patches/mu-silicium.patch (the XNU loader hook: BootShim's payload copy, Sec, BootManager, XnuLoader,
 # popsicle.toml) and mu-basecore.patch; uefi/popsiclePkg (this port's device package). From Silicium's Device-Binaries:
 # the OnePlus 15's UFSDxe.patched.efi, the one UFS driver that sees this phone's storage (the phone's own crashes).
-# Built DEBUG: Silicium's RELEASE build of this package shows no storage; the debug text is drawn off the screen
+# Built DEBUG: Silicium's RELEASE build of this package shows no storage; the debug text goes nowhere
 # (popsiclePkg/Library/SilentFrameBufferSerialPortLib). Needs: git, python3 with venv, clang, lld, aarch64-linux-gnu
 # binutils (Ubuntu: clang lld binutils-aarch64-linux-gnu), make, nasm/acpica are not needed on ARM64.
 set -euo pipefail
