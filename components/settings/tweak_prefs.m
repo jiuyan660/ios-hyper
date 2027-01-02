@@ -152,6 +152,83 @@ my_from_entry(id self, SEL _cmd, id entry, id path, id title)
 	return ((id (*)(id, SEL, id, id, id))orig_from_entry)(self, _cmd, entry, path, title);
 }
 
+// (2027-01-01) Settings > Accessibility > Touch > Tap to Wake. Apple's page has the row, its text and its switch
+// (-[AXTouchAndReachability tapToWake:], SpringBoard's SBSupportTapToWake), but shows it only where MobileGestalt says
+// DeviceSupportsTapToWake, and here it says no. Said only to this page: the row goes where Apple puts it, after Touch
+// Accommodations. backboardd (inject.c: tap_to_wake()) asks the switch at a tap on the dark screen.
+static IMP orig_touch_specifiers;
+
+// A text of Accessibility's own bundle, by its path: asked of the page's class (bundleForClass:) the texts were not found
+// (the row said its key, and went to the end of the page). `english' where the bundle has none.
+static NSString *
+touch_text(NSString *key, NSString *english)
+{
+	static NSBundle *b;
+
+	if (b == nil) {
+		b = [NSBundle bundleWithPath:@"/System/Library/PreferenceBundles/AccessibilitySettings.bundle"];
+	}
+	NSString *s = [b localizedStringForKey:key value:key table:@"Accessibility"];
+
+	return s.length > 0 && ![s isEqualToString:key] ? s : english;
+}
+
+static NSArray *
+my_touch_specifiers(id self, SEL _cmd)
+{
+	NSArray *all = ((id (*)(id, SEL))orig_touch_specifiers)(self, _cmd);
+	SEL get = sel_registerName("tapToWake:"), set = sel_registerName("setTapToWake:specifier:");
+	SEL make = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
+	SEL group = sel_registerName("emptyGroupSpecifier"), property = sel_registerName("setProperty:forKey:");
+	Class spec = objc_getClass("PSSpecifier");
+	NSString *title = touch_text(@"TAP_TO_WAKE_TITLE", @"Tap to Wake");
+	NSString *before = touch_text(@"TOUCH_ACCOMMODATIONS", @"Touch Accommodations");
+	NSUInteger at = NSNotFound, i = 0;
+
+	if (![all isKindOfClass:[NSArray class]] || all.count == 0 || ![self respondsToSelector:get] || ![self respondsToSelector:set] ||
+	    ![spec respondsToSelector:make] || ![spec respondsToSelector:group]) {
+		return all;
+	}
+	for (id s in all) {
+		NSString *name = ((id (*)(id, SEL))objc_msgSend)(s, sel_registerName("name"));
+		if ([name isEqual:title]) {
+			return all;                                     // there already
+		}
+		i++;
+		if ([name isEqual:before]) {
+			at = i;
+		}
+	}
+	id g = ((id (*)(id, SEL))objc_msgSend)(spec, group);
+	((void (*)(id, SEL, id, id))objc_msgSend)(g, property,
+	    touch_text(@"TAP_TO_WAKE_TITLE_FOOTER", @"Wake the screen when you tap on the display."), @"footerText");
+	id row = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long, Class))objc_msgSend)(spec, make, title, self, set, get, Nil,
+	    6 /* PSSwitchCell */, Nil);
+	if (g == nil || row == nil) {
+		return all;
+	}
+	NSMutableArray *more = [all mutableCopy];
+	NSUInteger to = at != NSNotFound ? at : all.count;
+	[more insertObject:g atIndex:to];
+	[more insertObject:row atIndex:to + 1];
+	set_ivar(self, objc_getClass("PSListController"), "_specifiers", more);
+	say(@"Touch: Tap to Wake at %lu of %lu%s", (unsigned long)to, (unsigned long)all.count, at == NSNotFound ? " (Touch Accommodations not found)" : "");
+	return more;
+}
+
+static void
+hook_touch_page(id list)
+{
+	static BOOL done;
+	Class c = object_getClass(list);
+
+	if (!done && strcmp(class_getName(c), "AXTouchAndReachability") == 0) {
+		done = YES;
+		say(@"Touch: specifiers %s", replace(c, sel_registerName("specifiers"), (IMP)my_touch_specifiers, &orig_touch_specifiers) ?
+		    "hooked" : "MISSING");
+	}
+}
+
 // tweaks that call SpecifiersFromPlist themselves with &_bundleControllers (Shuffle's shuffle.dylib dlsyms
 // "SpecifiersFromPlist" and names "_bundleControllers") get the same: every list whose class is not Apple's (not in
 // /System, /usr/lib or /Applications, or made at run time like ours) starts with a retained array. -[PSListController init] is the
@@ -163,6 +240,9 @@ my_list_init(id __attribute__((ns_consumed)) self, SEL _cmd)
 {
 	id me = orig_list_init(self, _cmd);
 	const char *img = me != nil ? class_getImageName(object_getClass(me)) : NULL;
+	if (me != nil) {
+		hook_touch_page(me);
+	}
 	if (me != nil && (img == NULL || (strncmp(img, "/System/", 8) != 0 && strncmp(img, "/usr/lib/", 9) != 0 &&
 	    strncmp(img, "/Applications/", 14) != 0))) {
 		keep_bundle_controllers(me);
